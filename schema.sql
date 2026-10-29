@@ -81,3 +81,19 @@ CREATE TABLE IF NOT EXISTS login_fails (
   count INTEGER NOT NULL DEFAULT 0,
   locked_until TEXT
 );
+
+-- feed URLs pulled daily (url contains an access token: never commit real values)
+CREATE TABLE IF NOT EXISTS feed_sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('own','wholesale')),
+  competitor_id INTEGER REFERENCES competitors(id),
+  url TEXT NOT NULL,
+  format TEXT,            -- csv | xml | json (auto-detected if null)
+  mapping TEXT,           -- JSON: our field -> feed column/tag
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_pulled_at TEXT,
+  last_status TEXT,
+  last_count INTEGER,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
