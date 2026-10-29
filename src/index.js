@@ -86,10 +86,12 @@ async function dashboard(env, url) {
   const day = url.searchParams.get('day') || today();
   const q = url.searchParams.get('q');
   const like = q ? `%${q}%` : null;
+  // all=1 also lists manual products that have no own price for this day (own = null)
+  const all = url.searchParams.get('all') === '1';
   const prods = await env.DB
     .prepare(
-      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, o.price AS own
-       FROM products p JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
+      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, o.price AS own
+       FROM products p ${all ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2)
        ORDER BY p.name LIMIT 500`
     )
@@ -111,12 +113,23 @@ async function dashboard(env, url) {
       ...p,
       web: ws, wholesale: hs,
       // undercutting: someone on the web is cheaper than us
-      webUndercut: ws.low != null && ws.low < p.own,
-      wholesaleUndercut: hs.low != null && hs.low < p.own,
+      webUndercut: p.own != null && ws.low != null && ws.low < p.own,
+      wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
   return json({ day, products: out });
 }
+
+// specs are stored as JSON text; hand them out as an object
+const parseSpecs = (s) => {
+  try {
+    const v = JSON.parse(s);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+};
+const productRow = (p) => ({ ...p, specs: parseSpecs(p.specs) });
 
 async function productDetail(env, id, url) {
   const day = url.searchParams.get('day') || today();
@@ -140,7 +153,7 @@ async function productDetail(env, id, url) {
       .bind(id).all(),
     env.DB.prepare('SELECT id, name, kind, domain, recipe FROM competitors ORDER BY name').all(),
   ]);
-  return json({ day, product: p, own: own.results, web: web.results, wholesale: whole.results, competitors: comps.results });
+  return json({ day, product: productRow(p), own: own.results, web: web.results, wholesale: whole.results, competitors: comps.results });
 }
 
 // ---------- web price checker ----------
@@ -773,6 +786,330 @@ async function checkPrice(env, productId, competitorId) {
   }
 }
 
+// ---------- login and session ----------
+// cookie: session=<expiryMs>.<hmacSHA256hex(expiryMs, secret)>
+const SESSION_MS = 30 * 24 * 3600 * 1000;
+const MAX_FAILS = 5;
+const LOCK_MS = 15 * 60 * 1000;
+const enc = new TextEncoder();
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const digest = async (s) => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(String(s ?? ''))));
+// constant-time byte comparison
+const sameBytes = (a, b) => {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+};
+
+async function sign(env, msg) {
+  const secret = env.SESSION_SECRET || hex(await digest(`session:${env.APP_PASSWORD}`));
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return hex(await crypto.subtle.sign('HMAC', key, enc.encode(String(msg))));
+}
+
+async function validSession(env, request) {
+  if (!env.APP_PASSWORD) return false;
+  const m = (request.headers.get('cookie') || '').match(/(?:^|;\s*)session=([^;]+)/);
+  if (!m) return false;
+  const [exp, sig = ''] = m[1].split('.');
+  if (!/^\d+$/.test(exp) || Number(exp) <= Date.now()) return false;
+  return sameBytes(enc.encode(sig), enc.encode(await sign(env, exp)));
+}
+
+let loginTableReady = false;
+async function ensureLoginTable(env) {
+  if (loginTableReady) return;
+  await env.DB
+    .prepare('CREATE TABLE IF NOT EXISTS login_fails (ip TEXT PRIMARY KEY, count INTEGER, locked_until TEXT)')
+    .run();
+  loginTableReady = true;
+}
+
+async function login(env, request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  await ensureLoginTable(env);
+  const row = await env.DB.prepare('SELECT count, locked_until FROM login_fails WHERE ip = ?').bind(ip).first();
+  if (row?.locked_until && Date.parse(row.locked_until) > Date.now()) {
+    return json({ error: 'too many failed attempts, try again later' }, 429);
+  }
+  const b = await request.json().catch(() => ({}));
+  if (sameBytes(await digest(b?.password), await digest(env.APP_PASSWORD))) {
+    await env.DB.prepare('DELETE FROM login_fails WHERE ip = ?').bind(ip).run();
+    const exp = Date.now() + SESSION_MS;
+    const res = json({ ok: true });
+    res.headers.set(
+      'set-cookie',
+      `session=${exp}.${await sign(env, exp)}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`
+    );
+    return res;
+  }
+  const count = (row?.count || 0) + 1;
+  const lock = count >= MAX_FAILS ? new Date(Date.now() + LOCK_MS).toISOString() : null;
+  await env.DB
+    .prepare('INSERT OR REPLACE INTO login_fails (ip, count, locked_until) VALUES (?,?,?)')
+    .bind(ip, lock ? 0 : count, lock)
+    .run();
+  if (lock) return json({ error: 'too many failed attempts, try again later' }, 429);
+  return json({ error: 'wrong password' }, 401);
+}
+
+function logout() {
+  const res = json({ ok: true });
+  res.headers.set('set-cookie', 'session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0');
+  return res;
+}
+
+// ---------- manual products and enrichment ----------
+const str = (v) => (typeof v === 'string' || typeof v === 'number' ? clean(v) : null);
+const abs = (u, base) => {
+  try {
+    return u ? new URL(u, base).href : null;
+  } catch {
+    return null;
+  }
+};
+
+async function addProduct(env, request) {
+  const b = await request.json().catch(() => ({}));
+  const r = { ean: clean(b.ean), mpn: clean(b.mpn), sku: clean(b.sku), name: clean(b.name), brand: clean(b.brand) };
+  const hasPrice = b.price != null && String(b.price).trim() !== '';
+  const price = hasPrice ? num(b.price) : null;
+  if (!(r.ean || r.mpn || r.sku)) return json({ error: 'ean, mpn or sku required' }, 400);
+  if (hasPrice && price == null) return json({ error: 'price must be a number' }, 400);
+  const id = await upsertProduct(env.DB, r, true);
+  if (price != null) {
+    await env.DB
+      .prepare('INSERT OR REPLACE INTO own_prices (product_id, day, price) VALUES (?,?,?)')
+      .bind(id, today(), price)
+      .run();
+  }
+  return json(await enrichedBody(env, id));
+}
+
+async function enrichedBody(env, id) {
+  const enriched = await enrichProduct(env, id);
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  return { id, enriched, product: productRow(p) };
+}
+
+async function updateProduct(env, id, request) {
+  const b = await request.json().catch(() => ({}));
+  const specs = b.specs && typeof b.specs === 'object' && !Array.isArray(b.specs) ? JSON.stringify(b.specs) : null;
+  const r = await env.DB
+    .prepare(
+      `UPDATE products SET name = COALESCE(?, name), brand = COALESCE(?, brand),
+       description = COALESCE(?, description), specs = COALESCE(?, specs) WHERE id = ?`
+    )
+    .bind(clean(b.name), clean(b.brand), clean(b.description), specs, id)
+    .run();
+  if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  return json({ ok: true, product: productRow(p) });
+}
+
+// a stored product page from any competitor, matched like findSitePage but across all competitors
+async function findAnySitePage(env, p) {
+  const gtin = normGtin(p.ean), mpn = normText(p.mpn), sku = normText(p.sku);
+  const hit = await env.DB
+    .prepare(
+      `SELECT competitor_id, url FROM site_pages WHERE
+         (?1 IS NOT NULL AND gtin = ?1) OR (?2 IS NOT NULL AND mpn = ?2) OR (?3 IS NOT NULL AND sku = ?3)
+       LIMIT 1`
+    )
+    .bind(gtin, mpn, sku)
+    .first();
+  if (hit) return hit;
+  for (const term of [p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 4)) {
+    const like = term.replace(/[\\%_]/g, '\\$&');
+    const row = await env.DB
+      .prepare("SELECT competitor_id, url FROM site_pages WHERE url LIKE ? ESCAPE '\\' LIMIT 1")
+      .bind(`%${like}%`)
+      .first();
+    if (row) return row;
+  }
+  return null;
+}
+
+// a paced, robots-aware fetcher for one competitor; resolves to html or null (never throws)
+async function fetcherFor(env, c) {
+  if (!c?.domain || activeBlock(c)) return null;
+  try {
+    const robots = await loadRobots(env, c, baseOf(c));
+    const pace = throttle(robots);
+    let stopped = false;
+    return async (url) => {
+      if (stopped || !allowed(robots, url)) return null;
+      await pace();
+      try {
+        return (await get(env, url)).html;
+      } catch (e) {
+        if (e.blocked) {
+          stopped = true;
+          await saveBlock(env, c.id, e);
+        }
+        return null;
+      }
+    };
+  } catch (e) {
+    if (e.blocked) await saveBlock(env, c.id, e);
+    return null;
+  }
+}
+
+// same search guesses as checkPrice; a search page counts only if it is itself a product page
+async function findOnCompetitor(env, c, term) {
+  const fetchPage = await fetcherFor(env, c);
+  if (!fetchPage) return null;
+  const recipe = c.recipe ? JSON.parse(c.recipe) : null;
+  const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => baseOf(c) + s);
+  for (const tpl of searches) {
+    const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
+    const html = await fetchPage(searchUrl);
+    if (!html) continue;
+    if (html.includes(term) && /"@type"\s*:\s*\[?\s*"Product"/.test(html)) return { url: searchUrl, html };
+    for (const link of productLinks(html, searchUrl, recipe?.linkPattern)) {
+      const page = await fetchPage(link);
+      if (page && page.includes(term)) return { url: link, html: page };
+    }
+  }
+  return null;
+}
+
+// product details from a competitor page: JSON-LD Product, og meta, two-cell spec tables
+const SPEC_SKIP = new Set([
+  'name', 'description', 'image', 'url', 'sku', 'mpn', 'gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'ean',
+  'brand', 'offers', 'price', 'lowprice', 'highprice', 'pricecurrency', 'availability', 'aggregaterating',
+  'review', 'additionalproperty', 'itemcondition', 'category',
+]);
+
+const metaTag = (html, prop) => {
+  const m =
+    html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]*content=["']([^"']*)`, 'i')) ||
+    html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]*(?:property|name)=["']${prop}["']`, 'i'));
+  return clean(m?.[1]);
+};
+
+const firstUrl = (v) => {
+  if (!v) return null;
+  if (typeof v === 'string') return clean(v);
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      const u = firstUrl(x);
+      if (u) return u;
+    }
+    return null;
+  }
+  return typeof v === 'object' ? firstUrl(v.url ?? v.contentUrl ?? null) : null;
+};
+
+function detailsFromHtml(html) {
+  const pf = productFromHtml(html);
+  const products = [];
+  for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const walk = (o) => {
+        if (!o || typeof o !== 'object') return;
+        if (Array.isArray(o)) return o.forEach(walk);
+        if (/Product/i.test([].concat(o['@type'] || []).join(' '))) products.push(o);
+        Object.values(o).forEach(walk);
+      };
+      walk(JSON.parse(m[1]));
+    } catch {}
+  }
+  const ld = products[0] || {};
+
+  const specs = new Map();
+  const addSpec = (k, v) => {
+    const key = str(k), val = str(v);
+    if (!key || val == null || specs.has(key) || specs.size >= 40) return;
+    specs.set(key, val.slice(0, 200));
+  };
+  for (const ap of [].concat(ld.additionalProperty || [])) {
+    if (ap && typeof ap === 'object') addSpec(ap.name, ap.value);
+  }
+  for (const [k, v] of Object.entries(ld)) {
+    if (!k.startsWith('@') && !SPEC_SKIP.has(k.toLowerCase())) addSpec(k, v);
+  }
+  // rows of two cells (th/td) in a table inside an element whose class or id contains "spec"
+  for (const open of html.matchAll(/<[a-z][^>]*\b(?:class|id)=["'][^"']*spec[^"']*["'][^>]*>/gi)) {
+    const table = html.slice(open.index, open.index + 20000).match(/<table[\s\S]*?<\/table>/i);
+    if (!table) continue;
+    for (const row of table[0].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)) {
+      const cells = [...row[1].matchAll(/<(th|td)[^>]*>([\s\S]*?)<\/\1>/gi)].map((c) =>
+        c[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      );
+      if (cells.length === 2) addSpec(cells[0], cells[1]);
+    }
+  }
+
+  const brand = typeof ld.brand === 'string' ? ld.brand : ld.brand?.name;
+  return {
+    name: str(ld.name) || metaTag(html, 'og:title') || pf.name,
+    brand: str(brand),
+    description: str(ld.description) || metaTag(html, 'og:description'),
+    image: firstUrl(ld.image) || metaTag(html, 'og:image'),
+    gtin: pf.gtin,
+    mpn: pf.mpn,
+    specs: Object.fromEntries(specs),
+  };
+}
+
+// a value we may write to products.col without colliding with another product
+async function freeValue(db, col, val, productId) {
+  if (!val) return null;
+  const hit = await db.prepare(`SELECT id FROM products WHERE ${col} = ? AND id != ?`).bind(val, productId).first();
+  return hit ? null : val;
+}
+
+// fills blank product fields from a competitor page. A competitor price is never saved as ours.
+async function enrichProduct(env, productId) {
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(productId).first();
+  if (!p) return false;
+  const term = [p.ean, p.mpn, p.sku].map(clean).find(Boolean);
+  if (!term) return false;
+
+  // 1. a stored page from any competitor carrying one of our identifiers
+  let page = null;
+  const sp = await findAnySitePage(env, p);
+  if (sp) {
+    const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(sp.competitor_id).first();
+    const fetchPage = await fetcherFor(env, c);
+    const html = fetchPage ? await fetchPage(sp.url) : null;
+    if (html) page = { url: sp.url, html };
+  }
+  // 2. otherwise search the web competitors (max 5)
+  if (!page) {
+    const webs = (await env.DB
+      .prepare("SELECT * FROM competitors WHERE kind = 'web' AND domain IS NOT NULL ORDER BY id LIMIT 5")
+      .all()).results;
+    for (const c of webs) {
+      page = await findOnCompetitor(env, c, term);
+      if (page) break;
+    }
+  }
+  if (!page) return false;
+
+  const d = detailsFromHtml(page.html);
+  const ean = await freeValue(env.DB, 'ean', d.gtin, p.id);
+  const mpn = await freeValue(env.DB, 'mpn', d.mpn, p.id);
+  // existing (manual) specs win over page specs
+  const merged = { ...d.specs, ...(parseSpecs(p.specs) || {}) };
+  await env.DB
+    .prepare(
+      `UPDATE products SET ean = COALESCE(ean, ?), mpn = COALESCE(mpn, ?), name = COALESCE(name, ?),
+       brand = COALESCE(brand, ?), description = COALESCE(description, ?), image = COALESCE(image, ?),
+       specs = ?, source_url = ?, enriched_at = ? WHERE id = ?`
+    )
+    .bind(
+      ean, mpn, d.name, d.brand, d.description, abs(d.image, page.url),
+      Object.keys(merged).length ? JSON.stringify(merged) : null,
+      page.url, new Date().toISOString(), p.id
+    )
+    .run();
+  return true;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -780,10 +1117,30 @@ export default {
     const method = request.method;
     if (!path.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
+      if (path === '/api/session' && method === 'GET') {
+        return json({ authed: await validSession(env, request), configured: !!env.APP_PASSWORD });
+      }
+      // fail closed: no password configured means no API at all
+      if (!env.APP_PASSWORD) return json({ error: 'APP_PASSWORD not set' }, 503);
+      if (path === '/api/login' && method === 'POST') return await login(env, request);
+      if (!(await validSession(env, request))) return json({ error: 'login required' }, 401);
+      if (['POST', 'PUT', 'DELETE'].includes(method) && request.headers.get('x-requested-with') !== 'fetch') {
+        return json({ error: 'x-requested-with: fetch header required' }, 403);
+      }
+      if (path === '/api/logout' && method === 'POST') return logout();
+
       if (path === '/api/dashboard') return await dashboard(env, url);
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
-      if ((m = path.match(/^\/api\/products\/(\d+)$/))) return await productDetail(env, +m[1], url);
+      if (path === '/api/products' && method === 'POST') return await addProduct(env, request);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/enrich$/)) && method === 'POST') {
+        if (!(await env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(+m[1]).first())) {
+          return json({ error: 'not found' }, 404);
+        }
+        return json(await enrichedBody(env, +m[1]));
+      }
+      if ((m = path.match(/^\/api\/products\/(\d+)$/)) && method === 'PUT') return await updateProduct(env, +m[1], request);
+      if ((m = path.match(/^\/api\/products\/(\d+)$/)) && method === 'GET') return await productDetail(env, +m[1], url);
       if (path === '/api/competitors' && method === 'GET') {
         return json((await env.DB.prepare('SELECT * FROM competitors ORDER BY kind, name').all()).results);
       }

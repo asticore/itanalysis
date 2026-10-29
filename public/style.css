@@ -382,6 +382,56 @@ ul.list li:last-child { border-bottom: none; }
 
 .preview-wrap { margin-top: 12px; }
 
+/* Hidden attribute must win over component display rules */
+[hidden] { display: none !important; }
+
+/* Login, logout, tabs */
+.login { max-width: 360px; margin: 40px auto; }
+.stack-form { display: grid; gap: 12px; }
+.stack-form .field { color: var(--muted); }
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+.login-error { color: var(--bad); min-height: 1.2em; margin: 4px 0; font-size: 0.9em; }
+.nav-logout {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+.nav-logout:hover { color: var(--text); }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
+.tab {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 8px 12px;
+  cursor: pointer;
+  color: var(--muted);
+}
+.tab.active, .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.bulk-results { margin: 12px 0 0; padding-left: 24px; }
+.bulk-results li { margin: 4px 0; overflow-wrap: anywhere; }
+.bulk-results li.bad { color: var(--bad); }
+
+/* Dashboard thumbnails and checkbox */
+.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.9em; color: var(--muted); }
+.thumb-cell { width: 52px; }
+.thumb { display: block; width: 40px; height: 40px; object-fit: contain; border-radius: 4px; background: var(--bg); }
+
+/* Product details */
+.product-top { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; margin-bottom: 12px; }
+.product-img { display: block; max-width: 240px; max-height: 240px; width: auto; height: auto; border-radius: 6px; }
+.product-desc { flex: 1 1 260px; min-width: 0; }
+.desc { white-space: pre-line; overflow-wrap: anywhere; }
+table.specs td:first-child { color: var(--muted); width: 35%; }
+details.edit { margin-top: 16px; }
+details.edit summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+
 /* Small screens */
 @media (max-width: 640px) {
   body { font-size: 14px; }

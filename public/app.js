@@ -86,7 +86,7 @@ class ApiError extends Error {
 }
 
 async function api(path, { method = 'GET', body } = {}) {
-  const init = { method, headers: {} };
+  const init = { method, headers: { 'x-requested-with': 'fetch' } };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -103,6 +103,8 @@ async function api(path, { method = 'GET', body } = {}) {
     try { data = JSON.parse(text); } catch { data = text; }
   }
   if (!res.ok) {
+    // Session expired: go back to the login screen. Login itself reports its error inline.
+    if (res.status === 401 && state.authed === true && path !== '/api/login') onLoggedOut();
     let msg = '';
     if (data && typeof data === 'object' && data.error) msg = String(data.error);
     else if (typeof data === 'string' && data.trim()) msg = data.trim().slice(0, 300);
@@ -149,6 +151,7 @@ function paintAlerts() {
 }
 
 function notify(kind, text, details) {
+  if (state.authed === false) return; // nothing to show behind the login screen
   alerts.push({ kind, text, details: details || null });
   if (alerts.length > 5) alerts.shift();
   paintAlerts();
@@ -159,10 +162,13 @@ function notify(kind, text, details) {
    ========================================================================== */
 
 const state = {
+  authed: null,      // null until /api/session answers
+  configured: true,
   dash: {
     day: todayStr(),
     q: '',
     onlyUndercut: false,
+    includeNoPrice: false,
     sort: { key: 'name', dir: 1 },
     products: [],
     req: 0,
@@ -194,9 +200,12 @@ const ROUTES = [
   { test: /^\/product\/([^/]+)$/, nav: 'dashboard', view: viewProduct },
   { test: /^\/upload$/, nav: 'upload', view: viewUpload },
   { test: /^\/competitors$/, nav: 'competitors', view: viewCompetitors },
+  { test: /^\/add$/, nav: 'add', view: viewAdd },
 ];
 
 let renderSeq = 0;
+// Message to show on the next page after a hash change (e.g. after adding a product).
+let flash = null;
 
 function parseHash() {
   const raw = location.hash.replace(/^#/, '');
@@ -209,6 +218,7 @@ function parseHash() {
 }
 
 async function render() {
+  if (state.authed !== true) { showLogin(); return; }
   const seq = ++renderSeq;
   const { path, params } = parseHash();
   let route = null;
@@ -230,9 +240,9 @@ async function render() {
   appEl.replaceChildren(el('p', { class: 'muted', text: 'Loading…' }));
   try {
     const node = await route.view(match, params);
-    if (seq === renderSeq) appEl.replaceChildren(node);
+    if (seq === renderSeq && state.authed === true) appEl.replaceChildren(node);
   } catch (e) {
-    if (seq !== renderSeq) return;
+    if (seq !== renderSeq || state.authed !== true) return;
     notify('error', e.message || String(e), e.details);
     appEl.replaceChildren(el('p', { class: 'empty', text: 'This page could not be loaded.' }));
   }
@@ -240,7 +250,13 @@ async function render() {
 
 window.addEventListener('hashchange', () => {
   alerts.length = 0;
-  paintAlerts();
+  if (flash) {
+    const f = flash;
+    flash = null;
+    notify(f.kind, f.text);
+  } else {
+    paintAlerts();
+  }
   render();
 });
 
@@ -249,6 +265,15 @@ window.addEventListener('hashchange', () => {
    ========================================================================== */
 
 const DASH_COLS = [
+  {
+    key: 'image', label: 'Image', num: false,
+    get: p => safeUrl(p.image) || '',
+    cell: p => {
+      const src = safeUrl(p.image);
+      return el('td', { class: 'thumb-cell' },
+        src ? el('img', { class: 'thumb', src, alt: p.name || '', loading: 'lazy', width: 40, height: 40 }) : null);
+    },
+  },
   {
     key: 'name', label: 'Product', num: false,
     get: p => (p.name || '').toLowerCase(),
@@ -346,7 +371,17 @@ function viewDashboard() {
     el('div', { class: 'toolbar' },
       el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
       el('label', { class: 'field grow' }, el('span', { text: 'Search' }), searchInput),
-      toggle),
+      toggle,
+      el('label', { class: 'check' },
+        el('input', {
+          type: 'checkbox',
+          checked: s.includeNoPrice,
+          onchange: e => {
+            s.includeNoPrice = e.target.checked;
+            loadDashboard();
+          },
+        }),
+        ' Include products without our price')),
     cards,
     table);
 
@@ -358,7 +393,7 @@ async function loadDashboard() {
   const s = state.dash;
   const seq = ++s.req;
   try {
-    const data = await api('/api/dashboard?' + qs({ day: s.day, q: s.q }));
+    const data = await api('/api/dashboard?' + qs({ day: s.day, q: s.q, all: s.includeNoPrice ? '1' : '' }));
     if (seq !== s.req || !dashUI) return;
     s.products = data.products || [];
     renderDashSummary();
@@ -564,6 +599,8 @@ async function viewProduct(match, params) {
       el('div', { class: 'ours' },
         el('div', { class: 'muted small', text: `Our price on ${day}` }),
         el('div', { class: 'big', text: hasOwn ? money(ownPrice) : 'No price' }))),
+
+    productDetails(id, product),
 
     el('section', { class: 'card-block' },
       el('div', { class: 'section-head' },
@@ -1427,4 +1464,345 @@ function websiteSection(list) {
    Start
    ========================================================================== */
 
-render();
+/* ==========================================================================
+   Login and session
+   ========================================================================== */
+
+const navEl = $('.nav');
+
+function setNavVisible(on) {
+  navEl.hidden = !on;
+}
+
+function onLoggedOut() {
+  state.authed = false;
+  alerts.length = 0;
+  showLogin();
+}
+
+function showLogin() {
+  state.authed = false;
+  setNavVisible(false);
+  alerts.length = 0;
+  paintAlerts();
+
+  const pw = el('input', {
+    type: 'password',
+    name: 'password',
+    autocomplete: 'current-password',
+    required: true,
+    disabled: !state.configured,
+    'aria-label': 'Password',
+  });
+  const err = el('p', { class: 'login-error', role: 'alert' });
+  const btn = el('button', { type: 'submit', class: 'btn', disabled: !state.configured }, 'Sign in');
+
+  const form = el('form', {
+    class: 'stack-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      err.textContent = '';
+      const password = pw.value;
+      if (!password) { err.textContent = 'Enter the password.'; return; }
+      pw.disabled = true;
+      btn.disabled = true;
+      btn.replaceChildren(spinner(), ' Signing in…');
+      try {
+        await api('/api/login', { method: 'POST', body: { password } });
+        state.authed = true;
+        setNavVisible(true);
+        render();
+      } catch (ex) {
+        err.textContent = ex.message || 'Sign in failed.';
+        pw.disabled = false;
+        btn.disabled = false;
+        btn.replaceChildren('Sign in');
+        pw.select();
+      }
+    },
+  },
+  el('label', { class: 'field' }, el('span', { text: 'Password' }), pw),
+  err,
+  el('div', { class: 'actions' }, btn));
+
+  appEl.replaceChildren(el('section', { class: 'login card-block' },
+    el('h1', { text: 'Sign in' }),
+    state.configured
+      ? null
+      : el('p', { class: 'alert error', role: 'alert', text: 'Site not configured: APP_PASSWORD secret missing' }),
+    form));
+  if (state.configured) pw.focus();
+}
+
+async function logout() {
+  try {
+    await api('/api/logout', { method: 'POST' });
+  } catch {
+    // Whatever happened server-side, this browser shows the login screen.
+  }
+  onLoggedOut();
+}
+
+async function boot() {
+  $('.nav-logout').addEventListener('click', logout);
+  try {
+    const s = await api('/api/session');
+    state.configured = s.configured !== false;
+    if (!s.authed) { showLogin(); return; }
+    state.authed = true;
+  } catch (e) {
+    appEl.replaceChildren(el('p', { class: 'alert error', role: 'alert', text: `Could not reach the server: ${e.message}` }));
+    return;
+  }
+  setNavVisible(true);
+  render();
+}
+
+/* ==========================================================================
+   Add product
+   ========================================================================== */
+
+const productLink = id => `#/product/${encodeURIComponent(id)}`;
+
+function addSinglePanel() {
+  const ids = [
+    ['sku', 'SKU'],
+    ['ean', 'EAN'],
+    ['mpn', 'MPN'],
+  ];
+  const optional = [
+    ['name', 'Name (optional)'],
+    ['brand', 'Brand (optional)'],
+  ];
+  const inputs = {};
+  for (const [k, label] of [...ids, ...optional]) {
+    inputs[k] = el('input', { type: 'text', name: k, autocomplete: 'off', 'aria-label': label });
+  }
+  const priceIn = el('input', {
+    type: 'number', name: 'price', step: '0.01', min: '0', inputmode: 'decimal',
+    'aria-label': 'Our price (optional)',
+  });
+  const err = el('p', { class: 'login-error', role: 'alert' });
+  const btn = el('button', { type: 'submit', class: 'btn' }, 'Add product');
+
+  const setBusy = on => {
+    for (const i of Object.values(inputs)) i.disabled = on;
+    priceIn.disabled = on;
+    btn.disabled = on;
+    btn.replaceChildren(...(on ? [spinner(), ' Looking up details…'] : ['Add product']));
+  };
+
+  const form = el('form', {
+    class: 'stack-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      err.textContent = '';
+      const body = {};
+      for (const k of ['sku', 'ean', 'mpn', 'name', 'brand']) {
+        const v = inputs[k].value.trim();
+        if (v) body[k] = v;
+      }
+      if (!body.sku && !body.ean && !body.mpn) {
+        err.textContent = 'Enter at least one of SKU, EAN or MPN.';
+        return;
+      }
+      const priceRaw = priceIn.value.trim();
+      if (priceRaw !== '') {
+        const n = Number(priceRaw);
+        if (!Number.isFinite(n) || n < 0) {
+          err.textContent = 'Our price must be a positive number.';
+          return;
+        }
+        body.price = n;
+      }
+      setBusy(true);
+      try {
+        const r = await api('/api/products', { method: 'POST', body });
+        flash = r.enriched
+          ? { kind: 'ok', text: 'Product added and details found.' }
+          : { kind: 'warn', text: 'Product added, but no details were found. Try Re-lookup details.' };
+        location.hash = productLink(r.id);
+      } catch (ex) {
+        err.textContent = ex.message + (ex.details ? ` (${detailText(ex.details)})` : '');
+        setBusy(false);
+      }
+    },
+  },
+  el('div', { class: 'form-grid' },
+    ...[...ids, ...optional].map(([k, label]) => el('label', { class: 'field' }, el('span', { text: label }), inputs[k])),
+    el('label', { class: 'field' }, el('span', { text: 'Our price (optional)' }), priceIn)),
+  err,
+  el('div', { class: 'actions' }, btn));
+
+  return el('section', { class: 'card-block' }, form);
+}
+
+function addBulkPanel() {
+  const ta = el('textarea', { rows: 8, spellcheck: 'false', 'aria-label': 'SKUs, one per line', placeholder: 'One SKU per line' });
+  const btn = el('button', { type: 'button', class: 'btn' }, 'Add all');
+  const status = el('p', { class: 'muted', role: 'status' });
+  const list = el('ol', { class: 'bulk-results' });
+
+  btn.addEventListener('click', async () => {
+    const skus = [...new Set(ta.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
+    list.replaceChildren();
+    if (!skus.length) {
+      status.textContent = 'Enter at least one SKU.';
+      return;
+    }
+    const total = skus.length;
+    let done = 0;
+    let ok = 0;
+    btn.disabled = true;
+    ta.disabled = true;
+    status.replaceChildren(spinner(), ` ${done}/${total}`);
+    try {
+      for (const sku of skus) {
+        try {
+          const r = await api('/api/products', { method: 'POST', body: { sku } });
+          ok++;
+          list.append(el('li', {},
+            el('a', { href: productLink(r.id), text: sku }),
+            r.enriched ? ' — ok, enriched' : ' — ok, not enriched'));
+        } catch (ex) {
+          list.append(el('li', { class: 'bad' }, `${sku} — error: ${ex.message}`));
+        }
+        done++;
+        status.replaceChildren(spinner(), ` ${done}/${total}`);
+      }
+      status.textContent = `Done: ${ok} added, ${total - ok} failed.`;
+    } finally {
+      btn.disabled = false;
+      ta.disabled = false;
+    }
+  });
+
+  return el('section', { class: 'card-block' },
+    el('label', { class: 'field' },
+      el('span', { text: 'SKUs' }),
+      ta),
+    el('div', { class: 'actions' }, btn, status),
+    list);
+}
+
+function viewAdd() {
+  const tabs = [
+    { id: 'single', label: 'Single product' },
+    { id: 'bulk', label: 'Bulk SKUs' },
+  ];
+  const tabBtns = {};
+  const panels = {
+    single: addSinglePanel(),
+    bulk: addBulkPanel(),
+  };
+  const select = id => {
+    for (const t of tabs) {
+      const on = t.id === id;
+      tabBtns[t.id].setAttribute('aria-selected', String(on));
+      tabBtns[t.id].classList.toggle('active', on);
+      panels[t.id].hidden = !on;
+    }
+  };
+  for (const t of tabs) {
+    tabBtns[t.id] = el('button', {
+      type: 'button',
+      role: 'tab',
+      class: 'tab',
+      onclick: () => select(t.id),
+    }, t.label);
+  }
+  select('single');
+  return el('div', {},
+    el('h1', { text: 'Add product' }),
+    el('div', { class: 'tabs', role: 'tablist' }, tabBtns.single, tabBtns.bulk),
+    panels.single,
+    panels.bulk);
+}
+
+/* ==========================================================================
+   Product details (image, description, specs, edit, re-lookup)
+   ========================================================================== */
+
+function specValue(v) {
+  if (v === null || v === undefined || v === '') return '—';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+function productDetails(id, product) {
+  const img = safeUrl(product.image);
+  const src = safeUrl(product.source_url);
+  const specs = product.specs && typeof product.specs === 'object' && !Array.isArray(product.specs)
+    ? Object.entries(product.specs)
+    : [];
+
+  const relookBtn = el('button', { type: 'button', class: 'btn' }, 'Re-lookup details');
+  relookBtn.addEventListener('click', async () => {
+    relookBtn.disabled = true;
+    relookBtn.replaceChildren(spinner(), ' Looking up…');
+    try {
+      await api(`/api/products/${encodeURIComponent(id)}/enrich`, { method: 'POST' });
+      notify('ok', 'Details refreshed.');
+    } catch (e) {
+      notify('error', e.message, e.details);
+    }
+    render();
+  });
+
+  const nameIn = el('input', { type: 'text', name: 'name', value: product.name || '', 'aria-label': 'Name' });
+  const brandIn = el('input', { type: 'text', name: 'brand', value: product.brand || '', 'aria-label': 'Brand' });
+  const descIn = el('textarea', { rows: 5, name: 'description', 'aria-label': 'Description', text: product.description || '' });
+  const saveBtn = el('button', { type: 'submit', class: 'btn' }, 'Save details');
+  const editForm = el('form', {
+    class: 'stack-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      saveBtn.disabled = true;
+      try {
+        await api(`/api/products/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: {
+            name: nameIn.value.trim(),
+            brand: brandIn.value.trim(),
+            description: descIn.value.trim(),
+          },
+        });
+        notify('ok', 'Saved.');
+        render();
+      } catch (ex) {
+        notify('error', ex.message, ex.details);
+        saveBtn.disabled = false;
+      }
+    },
+  },
+  el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
+  el('label', { class: 'field' }, el('span', { text: 'Brand' }), brandIn),
+  el('label', { class: 'field' }, el('span', { text: 'Description' }), descIn),
+  el('div', { class: 'actions' }, saveBtn));
+
+  return el('section', { class: 'card-block' },
+    el('div', { class: 'product-top' },
+      img ? el('img', { class: 'product-img', src: img, alt: product.name || 'Product image', loading: 'lazy' }) : null,
+      el('div', { class: 'product-desc' },
+        product.description
+          ? el('p', { class: 'desc', text: product.description })
+          : el('p', { class: 'muted', text: 'No description yet.' }),
+        el('p', { class: 'muted small' },
+          src ? el('span', {}, 'Source: ', el('a', { href: src, target: '_blank', rel: 'noopener noreferrer', text: hostOf(src) }), ' · ') : null,
+          product.enriched_at ? `Details enriched ${fmtWhen(product.enriched_at)}` : 'Not enriched yet'),
+        el('div', { class: 'actions' }, relookBtn))),
+    el('h2', { text: 'Specs' }),
+    specs.length
+      ? el('div', { class: 'table-wrap' },
+        el('table', { class: 'data specs' },
+          el('thead', {}, el('tr', {}, el('th', { text: 'Name' }), el('th', { text: 'Value' }))),
+          el('tbody', {}, specs.map(([k, v]) => el('tr', {},
+            el('td', { text: k }),
+            el('td', { text: specValue(v) }))))))
+      : el('p', { class: 'muted', text: 'No specs yet.' }),
+    el('details', { class: 'edit' },
+      el('summary', { text: 'Edit details' }),
+      editForm));
+}
+
+boot();
