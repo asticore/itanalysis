@@ -1,4 +1,6 @@
 const today = () => new Date().toISOString().slice(0, 10);
+// the business day that price rows are stamped with (site timezone, not UTC)
+const feedDay = (env) => new Date().toLocaleDateString('en-CA', { timeZone: env.TZ || 'Australia/Sydney' });
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 
@@ -54,7 +56,7 @@ async function upsertProduct(db, r, create) {
 
 async function upload(env, body) {
   const { kind, competitor_id, rows } = body;
-  const day = body.day || today();
+  const day = body.day || feedDay(env);
   if (!['own', 'wholesale'].includes(kind)) return json({ error: 'kind must be own|wholesale' }, 400);
   if (kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
   let ok = 0, skipped = 0, unmatched = 0;
@@ -83,7 +85,7 @@ async function upload(env, body) {
 }
 
 async function dashboard(env, url) {
-  const day = url.searchParams.get('day') || today();
+  const day = url.searchParams.get('day') || feedDay(env);
   const q = url.searchParams.get('q');
   const like = q ? `%${q}%` : null;
   // all=1 also lists manual products that have no own price for this day (own = null)
@@ -132,7 +134,7 @@ const parseSpecs = (s) => {
 const productRow = (p) => ({ ...p, specs: parseSpecs(p.specs) });
 
 async function productDetail(env, id, url) {
-  const day = url.searchParams.get('day') || today();
+  const day = url.searchParams.get('day') || feedDay(env);
   const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
   if (!p) return json({ error: 'not found' }, 404);
   const [own, web, whole, comps] = await Promise.all([
@@ -304,7 +306,7 @@ const markFetched = (env, id) =>
 const saveWebPrice = (env, productId, competitorId, price, url) =>
   env.DB
     .prepare('INSERT OR REPLACE INTO web_prices (product_id, competitor_id, day, price, url) VALUES (?,?,?,?,?)')
-    .bind(productId, competitorId, today(), price, url)
+    .bind(productId, competitorId, feedDay(env), price, url)
     .run();
 
 function priceFromHtml(html, recipe) {
@@ -881,7 +883,7 @@ async function addProduct(env, request) {
   if (price != null) {
     await env.DB
       .prepare('INSERT OR REPLACE INTO own_prices (product_id, day, price) VALUES (?,?,?)')
-      .bind(id, today(), price)
+      .bind(id, feedDay(env), price)
       .run();
   }
   return json(await enrichedBody(env, id));
@@ -1110,6 +1112,454 @@ async function enrichProduct(env, productId) {
   return true;
 }
 
+// ---------- feed parsers ----------
+// parseFeed(text, formatHint) -> { format, headers, rows: [{ col: "value" }] }
+const isScalar = (v) => v == null || typeof v !== 'object';
+const uniqueHeaders = (rows) => {
+  const set = new Set();
+  for (const r of rows) for (const k of Object.keys(r)) set.add(k);
+  return [...set];
+};
+
+const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const decodeEntities = (s) =>
+  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, e) => {
+    if (e[0] === '#') {
+      const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return n <= 0x10ffff ? String.fromCodePoint(n) : all;
+    }
+    const k = e.toLowerCase();
+    return Object.hasOwn(ENT, k) ? ENT[k] : all;
+  });
+
+function detectFormat(body, hint) {
+  if (['csv', 'json', 'xml'].includes(hint)) return hint;
+  const t = body.trimStart();
+  if (t.startsWith('<')) return 'xml';
+  if (t.startsWith('[') || t.startsWith('{')) return 'json';
+  return 'csv';
+}
+
+// CSV: delimiter is the most common of , ; tab | outside quotes in the header line
+const DELIMS = [',', ';', '\t', '|'];
+function sniffDelimiter(text) {
+  const first = text.split('\n', 1)[0] || '';
+  const n = Object.fromEntries(DELIMS.map((d) => [d, 0]));
+  let q = false;
+  for (const ch of first) {
+    if (ch === '"') q = !q;
+    else if (!q && Object.hasOwn(n, ch)) n[ch]++;
+  }
+  return DELIMS.reduce((best, d) => (n[d] > n[best] ? d : best), ',');
+}
+
+// RFC 4180 style tokenizer: "" escapes, quoted newlines, CRLF or LF or CR line ends
+function csvTable(text, d) {
+  const out = [];
+  let row = [], field = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else q = false;
+      } else field += c;
+    } else if (c === '"' && !field) q = true;
+    else if (c === d) { row.push(field); field = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); out.push(row); row = []; field = '';
+    } else field += c;
+  }
+  if (field || row.length) { row.push(field); out.push(row); }
+  return out.filter((r) => r.some((v) => v.trim() !== ''));
+}
+
+function csvRows(text) {
+  const table = csvTable(text, sniffDelimiter(text));
+  if (!table.length) return { headers: [], rows: [] };
+  const headers = table[0].map((h, i) => clean(h) || `column${i + 1}`);
+  const rows = table.slice(1).map((cells) => {
+    const o = Object.create(null);
+    headers.forEach((h, i) => { if (!(h in o)) o[h] = (cells[i] ?? '').trim(); });
+    return o;
+  });
+  return { headers: [...new Set(headers)], rows };
+}
+
+// JSON: a top-level array, or an object holding the first array of objects; one level of nesting flattens to a.b
+const flatRow = (obj) => {
+  const o = Object.create(null);
+  for (const [k, v] of Object.entries(obj)) {
+    if (isScalar(v)) o[k] = v == null ? '' : String(v);
+    else if (!Array.isArray(v)) {
+      for (const [k2, v2] of Object.entries(v)) if (isScalar(v2)) o[`${k}.${k2}`] = v2 == null ? '' : String(v2);
+    }
+  }
+  return o;
+};
+
+function jsonRows(data) {
+  let list = Array.isArray(data) ? data : null;
+  if (!list) {
+    list = Object.values(data || {}).find((v) => Array.isArray(v) && v.some((x) => x && typeof x === 'object')) || [];
+  }
+  const rows = list.filter((x) => x && typeof x === 'object' && !Array.isArray(x)).map(flatRow);
+  return { headers: uniqueHeaders(rows), rows };
+}
+
+// XML: small tokenizer into a tree; the item is the most repeated element that has child elements
+const XML_TOKEN =
+  /<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<![^>]*>|<\/([^\s>]+)\s*>|<([^\s/>]+)((?:\s+[^\s=/>]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>|([^<]+)/g;
+const XML_ATTR = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+
+function parseAttrs(s = '') {
+  const o = Object.create(null);
+  for (const m of s.matchAll(XML_ATTR)) o[m[1]] = decodeEntities(m[2] ?? m[3] ?? '');
+  return o;
+}
+
+function parseXml(xml) {
+  const root = { name: '', attrs: {}, children: [], text: '' };
+  const stack = [root];
+  for (const m of xml.matchAll(XML_TOKEN)) {
+    const top = stack[stack.length - 1];
+    if (m[1] !== undefined) top.text += m[1];
+    else if (m[6] !== undefined) top.text += decodeEntities(m[6]);
+    else if (m[2] !== undefined) { if (stack.length > 1) stack.pop(); }
+    else if (m[3] !== undefined) {
+      const node = { name: m[3], attrs: parseAttrs(m[4]), children: [], text: '' };
+      top.children.push(node);
+      if (!m[5]) stack.push(node);
+    }
+  }
+  return root;
+}
+
+// a child's leaf text and attributes become columns; one nested level becomes child.grandchild
+function itemRow(n) {
+  const row = Object.create(null);
+  const put = (k, v) => { if (!(k in row)) row[k] = v; };
+  for (const [k, v] of Object.entries(n.attrs)) put(k, v);
+  for (const c of n.children) {
+    if (!c.children.length) put(c.name, c.text.trim());
+    else for (const g of c.children) if (!g.children.length) put(`${c.name}.${g.name}`, g.text.trim());
+    for (const [k, v] of Object.entries(c.attrs)) put(`${c.name}.${k}`, v);
+  }
+  return row;
+}
+
+function xmlRows(root) {
+  const counts = new Map(), nodes = [];
+  const walk = (n) => {
+    for (const c of n.children) {
+      if (c.children.length) { counts.set(c.name, (counts.get(c.name) || 0) + 1); nodes.push(c); }
+      walk(c);
+    }
+  };
+  walk(root);
+  if (!counts.size) return { headers: [], rows: [] };
+  const item = [...counts].sort((a, b) => b[1] - a[1])[0][0];
+  const rows = nodes.filter((n) => n.name === item).map(itemRow);
+  return { headers: uniqueHeaders(rows), rows };
+}
+
+function parseFeed(text, formatHint) {
+  const body = String(text ?? '').replace(/^﻿/, '');
+  const format = detectFormat(body, formatHint);
+  const { headers, rows } =
+    format === 'json' ? jsonRows(JSON.parse(body)) : format === 'xml' ? xmlRows(parseXml(body)) : csvRows(body);
+  return { format, headers, rows };
+}
+
+// ---------- feed column mapping ----------
+// our field -> header-name hints, most specific first; processed in MAP_FIELDS order so identifiers claim their columns first
+const MAP_FIELDS = ['mpn', 'ean', 'sku', 'price', 'name', 'brand', 'image', 'description', 'weight', 'unit', 'status', 'stock'];
+const MAP_HINTS = {
+  mpn: [/\b(mpn|manufacturer part|vendor part|mfr part|mfg part)\b/],
+  ean: [/\b(ean|gtin|upc|barcode|bar code|bc)\b/],
+  sku: [/\b(sku|code|part|item (no|number|num|code)|product code|stock code|article)\b/],
+  price: [/\bex (gst|tax)\b/, /\bprice\b/, /\bcost\b/, /\bsell\b/, /\brrp\b/],
+  name: [/^(product |item )?(name|title)$/, /\bshort description\b|\bdescription short\b/, /\bproduct name\b|\btitle\b/],
+  brand: [/\b(brand|manufacturer|vendor|supplier|make)\b/],
+  image: [/\blarge image\b/, /\bstandard image\b/, /\bimage url\b/, /\bthumbnail\b/, /\bimage\b/, /\bpicture\b/],
+  description: [/\bdot points?\b/, /\blong description\b/, /\bfeatures?\b/, /\bdescription\b/],
+  weight: [/\b(weight|wt)\b/],
+  unit: [/\b(unit measure|unit of measure|uom|um)\b/, /^unit$/],
+  status: [/\b(status|availability)\b/],
+  stock: [/\b(stock|qty|quantity|available|inventory|on hand)\b/],
+};
+
+// our field -> feed header, matched case-insensitively on the header's words
+function guessMapping(headers) {
+  const used = new Set(), out = {};
+  const norm = headers.map((h) => [h, String(h).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()]);
+  for (const f of MAP_FIELDS) {
+    for (const re of MAP_HINTS[f]) {
+      const hit = norm.find(([h, n]) => !used.has(h) && re.test(n));
+      if (hit) { out[f] = hit[0]; used.add(hit[0]); break; }
+    }
+  }
+  return out;
+}
+
+const cleanMapping = (m) => {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return null;
+  const o = {};
+  for (const f of MAP_FIELDS) if (typeof m[f] === 'string' && m[f] !== '') o[f] = m[f];
+  return Object.keys(o).length ? JSON.stringify(o) : null;
+};
+
+// ---------- feed sources: fetching, masking, routes ----------
+const SECRET_PARAMS = new Set(['tk', 'token', 'key', 'apikey', 'password', 'secret', 'auth']);
+// safe to return: no userinfo, no fragment, secret query values replaced
+function maskUrl(u) {
+  try {
+    const x = new URL(u);
+    x.username = '';
+    x.password = '';
+    x.hash = '';
+    for (const k of new Set(x.searchParams.keys())) if (SECRET_PARAMS.has(k.toLowerCase())) x.searchParams.set(k, '***');
+    return x.href;
+  } catch {
+    return '***';
+  }
+}
+
+// error text with every url reduced to scheme, host and path
+const safeError = (e) =>
+  String(e?.message || e).replace(/https?:\/\/[^\s'"]+/g, (u) => u.replace(/[?#].*$/, '').replace(/^(https?:\/\/)[^/@]*@/, '$1'));
+
+const validUrl = (u) => {
+  try {
+    return new URL(u).protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+const feedHeaders = (env) => ({
+  'user-agent': `ITAnalysisPriceBot/1.0 (feed import; contact: ${env.CONTACT || 'set CONTACT var'})`,
+  accept: 'text/csv, application/json, application/xml, text/xml;q=0.9, */*;q=0.5',
+});
+
+async function fetchFeedText(env, url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000);
+  try {
+    const r = await fetch(url, { headers: feedHeaders(env), redirect: 'follow', signal: ctrl.signal, cf: { cacheTtl: 0 } });
+    if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+    const text = await r.text();
+    if (!text.trim()) throw new Error('empty response body');
+    return text;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('timed out after 60s');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function listFeeds(env) {
+  const rows = (await env.DB
+    .prepare(
+      `SELECT f.id, f.name, f.kind, f.competitor_id, f.url, f.format, f.mapping, f.enabled,
+         f.last_pulled_at, f.last_status, f.last_count, c.name AS competitor_name
+       FROM feed_sources f LEFT JOIN competitors c ON c.id = f.competitor_id ORDER BY f.kind, f.name`
+    )
+    .all()).results;
+  return json(rows.map((f) => ({ ...f, url: maskUrl(f.url), mapping: parseSpecs(f.mapping), enabled: !!f.enabled })));
+}
+
+async function createFeed(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const name = clean(b.name), url = clean(b.url);
+  const competitor_id = b.competitor_id ? +b.competitor_id : null;
+  if (!name) return json({ error: 'name required' }, 400);
+  if (!['own', 'wholesale'].includes(b.kind)) return json({ error: 'kind must be own|wholesale' }, 400);
+  if (b.kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
+  if (!validUrl(url)) return json({ error: 'url must be https' }, 400);
+  const r = await env.DB
+    .prepare('INSERT INTO feed_sources (name, kind, competitor_id, url, enabled) VALUES (?,?,?,?,1)')
+    .bind(name, b.kind, b.kind === 'own' ? null : competitor_id, url)
+    .run();
+  return json({ id: r.meta.last_row_id });
+}
+
+async function updateFeed(env, id, request) {
+  const cur = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
+  if (!cur) return json({ error: 'not found' }, 404);
+  const b = (await request.json().catch(() => null)) || {};
+  const url = clean(b.url);
+  if (url && !validUrl(url)) return json({ error: 'url must be https' }, 400);
+  const competitor_id =
+    cur.kind === 'own' ? null : b.competitor_id !== undefined ? (+b.competitor_id || null) : cur.competitor_id;
+  if (cur.kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
+  const mapping = b.mapping === undefined ? cur.mapping : cleanMapping(b.mapping);
+  await env.DB
+    .prepare('UPDATE feed_sources SET name = ?, url = ?, mapping = ?, enabled = ?, competitor_id = ? WHERE id = ?')
+    .bind(
+      clean(b.name) ?? cur.name,
+      url ?? cur.url,
+      mapping,
+      b.enabled === undefined ? cur.enabled : b.enabled ? 1 : 0,
+      competitor_id,
+      id
+    )
+    .run();
+  return json({ ok: true });
+}
+
+async function deleteFeed(env, id) {
+  const r = await env.DB.prepare('DELETE FROM feed_sources WHERE id = ?').bind(id).run();
+  return r.meta.changes ? json({ ok: true }) : json({ error: 'not found' }, 404);
+}
+
+async function previewFeed(env, id) {
+  const feed = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
+  if (!feed) return json({ error: 'not found' }, 404);
+  try {
+    const p = parseFeed(await fetchFeedText(env, feed.url));
+    if (!p.rows.length) return json({ error: 'no rows found' }, 422);
+    return json({
+      format: p.format,
+      headers: p.headers,
+      sample: p.rows.slice(0, 5),
+      guessedMapping: guessMapping(p.headers),
+      rowCount: p.rows.length,
+    });
+  } catch (e) {
+    return json({ error: safeError(e) }, 422);
+  }
+}
+
+async function pullFeedById(env, id) {
+  const feed = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
+  if (!feed) return json({ error: 'not found' }, 404);
+  return json(await pullFeed(env, feed));
+}
+
+// same rules as upload(), run for a whole feed: product ids are preloaded, unknown own products are created,
+// blank product fields are filled but never overwritten, and writes go out in batches of 100 rows
+async function pullFeed(env, feed) {
+  const finish = (status, count = null, format = null) =>
+    env.DB
+      .prepare(
+        'UPDATE feed_sources SET last_pulled_at = ?, last_status = ?, last_count = COALESCE(?, last_count), format = COALESCE(?, format) WHERE id = ?'
+      )
+      .bind(new Date().toISOString(), status.slice(0, 300), count, format, feed.id)
+      .run()
+      .then(
+        () => ({ ok: status.startsWith('ok'), status }),
+        () => ({ ok: false, status })
+      );
+  try {
+    if (feed.kind === 'wholesale' && !feed.competitor_id) return await finish('error: competitor not set');
+    let parsed;
+    try {
+      parsed = parseFeed(await fetchFeedText(env, feed.url));
+    } catch (e) {
+      return await finish(`error: ${safeError(e)}`);
+    }
+    if (!parsed.rows.length) return await finish('error: no rows found', null, parsed.format);
+    const saved = parseSpecs(feed.mapping);
+    const mapping = saved && Object.keys(saved).length ? saved : guessMapping(parsed.headers);
+    const missing = Object.values(mapping).filter((h) => !parsed.headers.includes(h));
+    if (missing.length) return await finish(`error: mapped column missing from feed: ${missing.join(', ')}`, null, parsed.format);
+    if (!mapping.price) return await finish('error: no price column mapped', null, parsed.format);
+    if (!mapping.ean && !mapping.mpn && !mapping.sku) {
+      return await finish('error: no ean, mpn or sku column mapped', null, parsed.format);
+    }
+
+    const day = feedDay(env);
+    const own = feed.kind === 'own';
+    const val = (raw, f) => (mapping[f] ? raw[mapping[f]] : null);
+    // "e:ean" | "m:mpn" | "s:sku" -> product ref { id }; id stays null until a pending new product is inserted
+    const idx = new Map();
+    const keysOf = (r) => [r.ean && `e:${r.ean}`, r.mpn && `m:${r.mpn}`, r.sku && `s:${r.sku}`].filter(Boolean);
+    const find = (r) => {
+      for (const k of keysOf(r)) if (idx.has(k)) return idx.get(k);
+      return null;
+    };
+    const register = (ref, r) => {
+      for (const k of keysOf(r)) if (!idx.has(k)) idx.set(k, ref);
+    };
+    for (const p of (await env.DB.prepare('SELECT id, ean, mpn, sku FROM products').all()).results) {
+      register({ id: p.id }, { ean: p.ean, mpn: p.mpn, sku: p.sku });
+    }
+
+    const rows = parsed.rows;
+    let matched = 0, skipped = 0;
+    for (let i = 0; i < rows.length; i += 100) {
+      const writes = [], created = [], priced = [];
+      for (const raw of rows.slice(i, i + 100)) {
+        const price = num(val(raw, 'price'));
+        const r = {
+          ean: clean(val(raw, 'ean')), mpn: clean(val(raw, 'mpn')), sku: clean(val(raw, 'sku')),
+          name: clean(val(raw, 'name')), brand: clean(val(raw, 'brand')),
+        };
+        if (price == null || !(r.ean || r.mpn || r.sku)) { skipped++; continue; }
+        const img = clean(val(raw, 'image'));
+        const specs = {};
+        for (const [f, key] of [['weight', 'weight'], ['unit', 'unit_of_measure'], ['status', 'status'], ['stock', 'stock']]) {
+          const v = clean(val(raw, f));
+          if (v != null) specs[key] = v;
+        }
+        const x = {
+          image: img && /^https?:\/\//i.test(img) ? img : null,
+          description: clean(val(raw, 'description')),
+          specs: JSON.stringify(specs),
+        };
+        let ref = find(r);
+        if (!ref && !own) { skipped++; continue; } // competitor feeds only attach to known products
+        if (!ref) {
+          ref = { id: null, ins: { ...r, ...x, specs: x.specs === '{}' ? null : x.specs } };
+          created.push(ref);
+        } else if (ref.id != null) {
+          writes.push(
+            env.DB
+              .prepare(
+                `UPDATE products SET ean = COALESCE(ean, ?1), mpn = COALESCE(mpn, ?2), sku = COALESCE(sku, ?3),
+                 name = COALESCE(name, ?4), brand = COALESCE(brand, ?5), image = COALESCE(image, ?6),
+                 description = COALESCE(description, ?7),
+                 specs = CASE WHEN specs IS NULL THEN NULLIF(?8, '{}')
+                              WHEN json_valid(specs) THEN NULLIF(json_patch(?8, specs), '{}')
+                              ELSE specs END
+                 WHERE id = ?9`
+              )
+              .bind(r.ean, r.mpn, r.sku, r.name, r.brand, x.image, x.description, x.specs, ref.id)
+          );
+        }
+        register(ref, r);
+        priced.push({ ref, price });
+      }
+
+      const inserts = created.map((ref) => {
+        const i = ref.ins;
+        return env.DB
+          .prepare('INSERT INTO products (ean, mpn, sku, name, brand, image, description, specs) VALUES (?,?,?,?,?,?,?,?)')
+          .bind(i.ean, i.mpn, i.sku, i.name, i.brand, i.image, i.description, i.specs);
+      });
+      if (writes.length || inserts.length) {
+        const res = await env.DB.batch([...writes, ...inserts]);
+        created.forEach((ref, j) => { ref.id = res[writes.length + j].meta.last_row_id; });
+      }
+      const prices = priced.map(({ ref, price }) =>
+        own
+          ? env.DB.prepare('INSERT OR REPLACE INTO own_prices (product_id, day, price) VALUES (?,?,?)').bind(ref.id, day, price)
+          : env.DB
+              .prepare('INSERT OR REPLACE INTO wholesale_prices (product_id, competitor_id, day, price) VALUES (?,?,?,?)')
+              .bind(ref.id, feed.competitor_id, day, price)
+      );
+      if (prices.length) await env.DB.batch(prices);
+      matched += prices.length;
+    }
+    return await finish(`ok: ${rows.length} rows, ${matched} matched, ${skipped} skipped`, matched, parsed.format);
+  } catch (e) {
+    return await finish(`error: ${safeError(e)}`);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1141,6 +1591,12 @@ export default {
       }
       if ((m = path.match(/^\/api\/products\/(\d+)$/)) && method === 'PUT') return await updateProduct(env, +m[1], request);
       if ((m = path.match(/^\/api\/products\/(\d+)$/)) && method === 'GET') return await productDetail(env, +m[1], url);
+      if (path === '/api/feeds' && method === 'GET') return await listFeeds(env);
+      if (path === '/api/feeds' && method === 'POST') return await createFeed(env, request);
+      if ((m = path.match(/^\/api\/feeds\/(\d+)$/)) && method === 'PUT') return await updateFeed(env, +m[1], request);
+      if ((m = path.match(/^\/api\/feeds\/(\d+)$/)) && method === 'DELETE') return await deleteFeed(env, +m[1]);
+      if ((m = path.match(/^\/api\/feeds\/(\d+)\/preview$/)) && method === 'POST') return await previewFeed(env, +m[1]);
+      if ((m = path.match(/^\/api\/feeds\/(\d+)\/pull$/)) && method === 'POST') return await pullFeedById(env, +m[1]);
       if (path === '/api/competitors' && method === 'GET') {
         return json((await env.DB.prepare('SELECT * FROM competitors ORDER BY kind, name').all()).results);
       }
@@ -1192,5 +1648,30 @@ export default {
     } catch (e) {
       return json({ error: String(e.message || e) }, 500);
     }
+  },
+
+  // every enabled feed, sequentially: own feeds first, then wholesale
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          const feeds = (
+            await env.DB
+              .prepare("SELECT * FROM feed_sources WHERE enabled = 1 ORDER BY CASE kind WHEN 'own' THEN 0 ELSE 1 END, id")
+              .all()
+          ).results;
+          for (const f of feeds) {
+            try {
+              const r = await pullFeed(env, f);
+              console.log(`feed ${f.id}: ${r.status}`);
+            } catch (e) {
+              console.error(`feed ${f.id}: ${safeError(e)}`);
+            }
+          }
+        } catch (e) {
+          console.error(`feeds: ${safeError(e)}`);
+        }
+      })()
+    );
   },
 };

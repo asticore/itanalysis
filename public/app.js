@@ -200,6 +200,7 @@ const ROUTES = [
   { test: /^\/product\/([^/]+)$/, nav: 'dashboard', view: viewProduct },
   { test: /^\/upload$/, nav: 'upload', view: viewUpload },
   { test: /^\/competitors$/, nav: 'competitors', view: viewCompetitors },
+  { test: /^\/feeds$/, nav: 'feeds', view: viewFeeds },
   { test: /^\/add$/, nav: 'add', view: viewAdd },
 ];
 
@@ -1803,6 +1804,440 @@ function productDetails(id, product) {
     el('details', { class: 'edit' },
       el('summary', { text: 'Edit details' }),
       editForm));
+}
+
+/* ==========================================================================
+   Feeds (our own feed and wholesale competitor feeds)
+   ========================================================================== */
+
+const FEED_FIELDS = [
+  ['sku', 'SKU'],
+  ['ean', 'EAN / GTIN'],
+  ['mpn', 'MPN'],
+  ['name', 'Name'],
+  ['brand', 'Brand'],
+  ['price', 'Price'],
+  ['image', 'Image URL'],
+  ['description', 'Description'],
+  ['weight', 'Weight'],
+  ['unit', 'Unit'],
+  ['status', 'Status'],
+  ['stock', 'Stock'],
+];
+
+const feedsState = {
+  list: [],
+  competitors: [],
+  results: new Map(),   // feed id -> { ok, text } from the last pull; survives re-renders
+  pulling: new Set(),   // feed ids with a pull in progress
+  mapping: null,        // Test & map panel: { id, feed, loading, error, headers, sample, rowCount, format, values, saved, saving }
+};
+
+let feedsUI = null;
+
+const feedOk = s => typeof s === 'string' && s.startsWith('ok');
+
+// Cell text from a preview row, which may be an array (by position) or an object (by header).
+function feedCellText(row, header, index) {
+  const v = Array.isArray(row) ? row[index] : (row ? row[header] : null);
+  if (v === null || v === undefined) return '';
+  return typeof v === 'object' ? JSON.stringify(v) : String(v);
+}
+
+async function viewFeeds() {
+  const kindName = 'feed-kind-new';
+  const ownRadio = el('input', { type: 'radio', name: kindName, value: 'own', checked: true });
+  const wlRadio = el('input', { type: 'radio', name: kindName, value: 'wholesale' });
+  const nameIn = el('input', { type: 'text', name: 'name', required: true, autocomplete: 'off', 'aria-label': 'Feed name' });
+  const urlIn = el('input', {
+    type: 'text', name: 'url', required: true, autocomplete: 'off', spellcheck: 'false',
+    inputmode: 'url', 'aria-label': 'Feed URL', 'aria-describedby': 'feed-url-help',
+  });
+  const compSel = el('select', { 'aria-label': 'Wholesale competitor' });
+  const quickIn = el('input', {
+    type: 'text', autocomplete: 'off', placeholder: 'New competitor name', 'aria-label': 'New wholesale competitor name',
+  });
+  const quickBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Add competitor');
+  const submitBtn = el('button', { type: 'submit', class: 'btn' }, 'Add feed');
+  const compBox = el('div', { class: 'form-row', hidden: true },
+    el('label', { class: 'field grow' }, el('span', { text: 'Competitor' }), compSel),
+    el('div', { class: 'inline-form' }, quickIn, quickBtn));
+
+  const addHost = el('section', { class: 'card-block', hidden: true },
+    el('form', {
+      class: 'stack-form',
+      onsubmit: e => { e.preventDefault(); submitFeed(); },
+    },
+    el('h2', { text: 'New feed' }),
+    el('div', { class: 'form-row' },
+      el('label', { class: 'field grow' }, el('span', { text: 'Name' }), nameIn)),
+    el('fieldset', { class: 'radios' },
+      el('legend', { text: 'Type' }),
+      el('label', { class: 'radio' }, ownRadio, el('span', { text: 'Our feed' })),
+      el('label', { class: 'radio' }, wlRadio, el('span', { text: 'Wholesale competitor' }))),
+    compBox,
+    el('label', { class: 'field' }, el('span', { text: 'Feed URL' }), urlIn),
+    el('p', {
+      id: 'feed-url-help', class: 'muted small',
+      text: 'Paste the full feed URL. It may contain an access token; it is stored server-side only and shown masked.',
+    }),
+    el('div', { class: 'actions' }, submitBtn)));
+
+  const addBtn = el('button', { type: 'button', class: 'btn', 'aria-expanded': 'false' }, 'New feed');
+  addBtn.addEventListener('click', () => {
+    const opening = addHost.hidden;
+    addHost.hidden = !opening;
+    addBtn.setAttribute('aria-expanded', String(opening));
+    addBtn.textContent = opening ? 'Cancel' : 'New feed';
+    if (opening) nameIn.focus();
+  });
+
+  const onKindChange = () => { compBox.hidden = !wlRadio.checked; };
+  ownRadio.addEventListener('change', onKindChange);
+  wlRadio.addEventListener('change', onKindChange);
+  quickBtn.addEventListener('click', () => quickAddCompetitor());
+  quickIn.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); quickAddCompetitor(); }
+  });
+
+  feedsUI = {
+    addHost, addBtn, nameIn, urlIn, ownRadio, wlRadio, compSel, compBox, quickIn, quickBtn, submitBtn,
+    mapHost: el('div', {}),
+    listHost: el('div', {}),
+  };
+
+  try {
+    const comps = await api('/api/competitors');
+    feedsState.competitors = (Array.isArray(comps) ? comps : []).filter(c => c.kind === 'wholesale');
+  } catch (e) {
+    notify('error', `Could not load competitors: ${e.message}`, e.details);
+    feedsState.competitors = [];
+  }
+  fillCompetitorSelect();
+  feedsState.mapping = null;
+  await loadFeeds();
+
+  return el('div', {},
+    el('div', { class: 'header-row' },
+      el('div', {},
+        el('h1', { text: 'Feeds' }),
+        el('p', { class: 'muted small', text: 'Daily automatic pull runs at 17:00 UTC.' })),
+      addBtn),
+    addHost,
+    feedsUI.mapHost,
+    feedsUI.listHost);
+}
+
+function fillCompetitorSelect() {
+  const sel = feedsUI.compSel;
+  const current = sel.value;
+  sel.replaceChildren(
+    el('option', { value: '', text: '— choose —' }),
+    feedsState.competitors.map(c => el('option', { value: String(c.id), text: c.name })));
+  sel.value = current;
+}
+
+async function quickAddCompetitor() {
+  const f = feedsUI;
+  const name = f.quickIn.value.trim();
+  if (!name) { notify('error', 'Enter a competitor name.'); return; }
+  f.quickBtn.disabled = true;
+  try {
+    await api('/api/competitors', { method: 'POST', body: { name, kind: 'wholesale' } });
+    const list = await api('/api/competitors');
+    feedsState.competitors = (Array.isArray(list) ? list : []).filter(c => c.kind === 'wholesale');
+    fillCompetitorSelect();
+    const added = feedsState.competitors.find(c => c.name === name);
+    if (added) f.compSel.value = String(added.id);
+    f.quickIn.value = '';
+    notify('ok', `Added competitor “${name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  f.quickBtn.disabled = false;
+}
+
+async function loadFeeds() {
+  try {
+    const list = await api('/api/feeds');
+    feedsState.list = Array.isArray(list) ? list : [];
+  } catch (e) {
+    notify('error', `Could not load feeds: ${e.message}`, e.details);
+  }
+  paintFeedList();
+}
+
+function paintFeedList() {
+  const host = feedsUI.listHost;
+  if (!feedsState.list.length) {
+    host.replaceChildren(el('p', { class: 'muted', text: 'No feeds yet. Add your own feed or a wholesale competitor feed.' }));
+    return;
+  }
+  host.replaceChildren(el('div', { class: 'feed-grid' }, feedsState.list.map(feedCard)));
+}
+
+function feedCard(f) {
+  const key = String(f.id);
+  const isOwn = f.kind === 'own';
+  const pulling = feedsState.pulling.has(key);
+  const result = feedsState.results.get(key);
+  const status = f.last_status ? String(f.last_status) : '';
+  const bad = status !== '' && !feedOk(status);
+
+  const enabledText = el('span', { text: f.enabled ? 'Enabled' : 'Disabled' });
+  const enabledBox = el('input', {
+    type: 'checkbox', role: 'switch', checked: !!f.enabled, 'aria-label': `Enabled: ${f.name}`,
+  });
+  enabledBox.addEventListener('change', () => setFeedEnabled(f, enabledBox, enabledText));
+
+  const pullBtn = el('button', { type: 'button', class: 'btn small', disabled: pulling }, pulling ? [spinner(), ' Pulling…'] : 'Pull now');
+  pullBtn.addEventListener('click', () => pullFeed(f));
+  const mapBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Test & map');
+  mapBtn.addEventListener('click', () => openMapping(f));
+  const delBtn = el('button', { type: 'button', class: 'btn danger small' }, 'Delete');
+  delBtn.addEventListener('click', () => deleteFeed(f));
+
+  return el('article', { class: 'card-block feed-card' },
+    el('div', { class: 'section-head' },
+      el('h3', { text: f.name || `Feed #${f.id}` }),
+      el('span', { class: `feed-type ${isOwn ? 'own' : 'wholesale'}`, text: isOwn ? 'Our feed' : 'Wholesale' })),
+    el('p', { class: 'muted small', text: isOwn ? 'Our own catalogue' : `Competitor: ${f.competitor_name || '—'}` }),
+    el('code', { class: 'feed-url', text: f.url || '' }),
+    el('label', { class: 'switch' }, enabledBox, enabledText),
+    el('dl', { class: 'meta feed-meta' },
+      el('div', {},
+        el('dt', { text: 'Last pulled' }),
+        el('dd', { text: f.last_pulled_at ? fmtWhen(f.last_pulled_at) : 'Never' })),
+      el('div', {},
+        el('dt', { text: 'Last status' }),
+        el('dd', {},
+          el('span', { class: `feed-status ${bad ? 'bad' : ''}`, text: status || 'Not pulled yet' }),
+          f.last_count !== null && f.last_count !== undefined
+            ? el('span', { class: 'muted small', text: ` · ${f.last_count} rows` })
+            : null))),
+    el('div', { class: 'actions' },
+      pullBtn, mapBtn, delBtn,
+      result ? el('span', { class: `feed-result ${result.ok ? 'ok' : 'bad'}`, role: 'status', text: result.text }) : null));
+}
+
+async function setFeedEnabled(f, box, label) {
+  const want = box.checked;
+  box.disabled = true;
+  try {
+    await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body: { enabled: want } });
+    f.enabled = want;
+    label.textContent = want ? 'Enabled' : 'Disabled';
+    notify('ok', `${f.name}: ${want ? 'enabled' : 'disabled'}.`);
+  } catch (e) {
+    box.checked = !want;
+    notify('error', e.message, e.details);
+  }
+  box.disabled = false;
+}
+
+async function pullFeed(f) {
+  const key = String(f.id);
+  feedsState.pulling.add(key);
+  feedsState.results.delete(key);
+  paintFeedList();
+  paintMapping();
+  try {
+    const r = await api(`/api/feeds/${encodeURIComponent(f.id)}/pull`, { method: 'POST' });
+    const failed = !!(r && r.error) || (r && r.ok === false);
+    const text = failed
+      ? `Failed: ${r.error || r.last_status || 'unknown error'}`
+      : `Pulled: ${(r && r.last_status) || 'ok'}`;
+    feedsState.results.set(key, { ok: !failed, text });
+  } catch (e) {
+    feedsState.results.set(key, { ok: false, text: `Failed: ${e.message}` });
+  }
+  feedsState.pulling.delete(key);
+  await loadFeeds();
+  paintMapping();
+}
+
+async function deleteFeed(f) {
+  if (!confirm(`Delete feed “${f.name}”? This cannot be undone.`)) return;
+  try {
+    await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+    feedsState.results.delete(String(f.id));
+    if (feedsState.mapping && feedsState.mapping.id === String(f.id)) feedsState.mapping = null;
+    notify('ok', `Deleted “${f.name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  await loadFeeds();
+  paintMapping();
+}
+
+async function submitFeed() {
+  const f = feedsUI;
+  const name = f.nameIn.value.trim();
+  const url = f.urlIn.value.trim();
+  const kind = f.wlRadio.checked ? 'wholesale' : 'own';
+  if (!name) { notify('error', 'Enter a feed name.'); return; }
+  if (!url) { notify('error', 'Enter the feed URL.'); return; }
+  const body = { name, kind, url };
+  if (kind === 'wholesale') {
+    if (!f.compSel.value) { notify('error', 'Choose a wholesale competitor.'); return; }
+    body.competitor_id = numOrStr(f.compSel.value);
+  }
+  f.submitBtn.disabled = true;
+  f.submitBtn.replaceChildren(spinner(), ' Saving…');
+  try {
+    const created = await api('/api/feeds', { method: 'POST', body });
+    notify('ok', `Feed “${name}” added.`);
+    f.nameIn.value = '';
+    f.urlIn.value = '';
+    f.addHost.hidden = true;
+    f.addBtn.setAttribute('aria-expanded', 'false');
+    f.addBtn.textContent = 'New feed';
+    await loadFeeds();
+    const feed = created && created.id !== undefined && created.id !== null
+      ? { ...created, mapping: created.mapping ?? null }
+      : feedsState.list.find(x => x.name === name);
+    if (feed) await openMapping(feed);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  } finally {
+    f.submitBtn.disabled = false;
+    f.submitBtn.replaceChildren('Add feed');
+  }
+}
+
+// Test & map: reads the feed through the server, then lets the user map columns.
+async function openMapping(feed) {
+  feedsState.mapping = {
+    id: String(feed.id), feed, loading: true, error: null,
+    headers: [], sample: [], rowCount: null, format: '', values: {}, saved: false, saving: false,
+  };
+  paintMapping();
+  feedsUI.mapHost.scrollIntoView({ block: 'start' });
+  const m = feedsState.mapping;
+  try {
+    const p = await api(`/api/feeds/${encodeURIComponent(feed.id)}/preview`, { method: 'POST' });
+    const headers = Array.isArray(p?.headers) ? p.headers.map(String) : [];
+    const saved = feed.mapping && typeof feed.mapping === 'object' ? feed.mapping : {};
+    const guessed = p?.guessedMapping && typeof p.guessedMapping === 'object' ? p.guessedMapping : {};
+    const values = {};
+    for (const [k] of FEED_FIELDS) {
+      const pick = [saved[k], guessed[k]].find(c => c && headers.includes(String(c)));
+      values[k] = pick ? String(pick) : '';
+    }
+    Object.assign(m, {
+      loading: false,
+      headers,
+      sample: Array.isArray(p?.sample) ? p.sample : [],
+      rowCount: p?.rowCount ?? null,
+      format: p?.format || '',
+      values,
+    });
+  } catch (e) {
+    Object.assign(m, { loading: false, error: e.details ? `${e.message} (${detailText(e.details)})` : e.message });
+  }
+  if (feedsState.mapping === m) paintMapping();
+}
+
+function paintMapping() {
+  const host = feedsUI.mapHost;
+  const m = feedsState.mapping;
+  if (!m) { host.replaceChildren(); return; }
+
+  const close = el('button', {
+    type: 'button', class: 'btn ghost small',
+    onclick: () => { feedsState.mapping = null; paintMapping(); },
+  }, 'Close');
+  const head = el('div', { class: 'section-head' },
+    el('h2', { text: `Test & map: ${m.feed.name || `Feed #${m.id}`}` }),
+    close);
+
+  if (m.loading) {
+    host.replaceChildren(el('section', { class: 'card-block' }, head,
+      el('p', { class: 'muted' }, spinner(), ' Reading feed…')));
+    return;
+  }
+  if (m.error) {
+    const retry = el('button', { type: 'button', class: 'btn small', onclick: () => openMapping(m.feed) }, 'Retry');
+    host.replaceChildren(el('section', { class: 'card-block' }, head,
+      el('p', { class: 'recipe-msg bad', role: 'alert', text: `Could not read this feed: ${m.error}` }),
+      el('div', { class: 'actions' }, retry)));
+    return;
+  }
+
+  const v = m.values;
+  const problems = [];
+  if (!v.price) problems.push('Choose a price column (required).');
+  if (!(v.sku || v.ean || v.mpn)) problems.push('Map at least one identifier: SKU, EAN or MPN.');
+
+  const previewRows = m.sample.slice(0, 5);
+  const previewTable = previewRows.length
+    ? el('div', { class: 'table-wrap' },
+      el('table', { class: 'data' },
+        el('thead', {}, el('tr', {}, m.headers.map(h => el('th', { text: h })))),
+        el('tbody', {}, previewRows.map(row => el('tr', {},
+          m.headers.map((h, i) => el('td', { text: feedCellText(row, h, i) })))))))
+    : el('p', { class: 'muted', text: 'The feed has no rows to preview.' });
+
+  const mappingGrid = el('div', { class: 'mapping' }, FEED_FIELDS.map(([key, label]) =>
+    el('label', { class: 'field' },
+      el('span', { text: key === 'price' ? `${label} *` : label }),
+      el('select', {
+        'aria-label': `${label} column`,
+        onchange: e => {
+          v[key] = e.target.value;
+          m.saved = false;
+          paintMapping();
+        },
+      },
+        el('option', { value: '', text: '— none —' }),
+        m.headers.map(h => el('option', { value: h, selected: v[key] === h, text: h }))))));
+
+  const saveBtn = el('button', {
+    type: 'button', class: 'btn',
+    disabled: m.saving || problems.length > 0,
+    onclick: () => saveFeedMapping(),
+  }, m.saving ? [spinner(), ' Saving…'] : 'Save mapping');
+
+  const pulling = feedsState.pulling.has(m.id);
+  const pullBtn = m.saved
+    ? el('button', { type: 'button', class: 'btn', disabled: pulling }, pulling ? [spinner(), ' Pulling…'] : 'Pull now')
+    : null;
+  if (pullBtn) pullBtn.addEventListener('click', () => pullFeed(m.feed));
+  const pullResult = feedsState.results.get(m.id);
+
+  host.replaceChildren(el('section', { class: 'card-block' },
+    head,
+    el('p', { class: 'muted small', text: `${m.format || 'Format unknown'} · ${m.rowCount ?? '?'} rows` }),
+    el('h3', { text: 'Sample (first 5 rows)' }),
+    el('div', { class: 'preview-wrap' }, previewTable),
+    el('h3', { text: 'Column mapping' }),
+    el('p', { class: 'muted small', text: 'Each field takes a column from this feed. * = required. Price, plus at least one of SKU, EAN or MPN.' }),
+    mappingGrid,
+    problems.length ? el('div', { class: 'problems' }, el('ul', {}, problems.map(p => el('li', { text: p })))) : null,
+    el('div', { class: 'actions' },
+      saveBtn,
+      m.saved ? el('span', { class: 'muted small', role: 'status', text: 'Mapping saved.' }) : null,
+      pullBtn,
+      pullResult ? el('span', { class: `feed-result ${pullResult.ok ? 'ok' : 'bad'}`, role: 'status', text: pullResult.text }) : null)));
+}
+
+async function saveFeedMapping() {
+  const m = feedsState.mapping;
+  if (!m) return;
+  const mapping = {};
+  for (const [k] of FEED_FIELDS) if (m.values[k]) mapping[k] = m.values[k];
+  m.saving = true;
+  paintMapping();
+  try {
+    await api(`/api/feeds/${encodeURIComponent(m.id)}`, { method: 'PUT', body: { mapping } });
+    m.feed.mapping = mapping;
+    m.saved = true;
+    notify('ok', `Mapping saved for “${m.feed.name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  m.saving = false;
+  if (feedsState.mapping === m) paintMapping();
 }
 
 boot();

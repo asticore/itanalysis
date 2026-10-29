@@ -11,3 +11,6 @@ run_worker_first = ["/api/*"]
 binding = "DB"
 database_name = "itanalysis"
 database_id = "9eda59c7-4859-4d02-b55a-11cb0bfaed51"
+
+[triggers]
+crons = ["0 17 * * *"]   # daily 17:00 UTC (early morning Australia/Sydney)

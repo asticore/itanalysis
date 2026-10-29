@@ -432,6 +432,25 @@ table.specs td:first-child { color: var(--muted); width: 35%; }
 details.edit { margin-top: 16px; }
 details.edit summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
 
+/* Feeds */
+.feed-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+.feed-card { margin: 0; }
+.feed-card .section-head h3 { margin: 0; overflow-wrap: anywhere; }
+.feed-url { display: block; margin: 6px 0; font-size: 0.85em; overflow-wrap: anywhere; color: var(--muted); }
+.feed-meta { margin: 12px 0; }
+.feed-type { font-size: 0.75em; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--bg); white-space: nowrap; }
+.feed-type.wholesale { background: var(--warn-bg); }
+.feed-type.own { background: var(--good-bg); color: var(--good); }
+.feed-status { font-weight: 600; overflow-wrap: anywhere; }
+.feed-status.bad { color: var(--bad); }
+.feed-result { font-size: 0.9em; overflow-wrap: anywhere; }
+.feed-result.ok { color: var(--good); }
+.feed-result.bad { color: var(--bad); }
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 0.9em; color: var(--muted); }
+.switch input { width: 40px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.switch input:disabled { cursor: wait; }
+.feed-card h3, .feed-card .meta dd { font-size: 1em; }
+
 /* Small screens */
 @media (max-width: 640px) {
   body { font-size: 14px; }
