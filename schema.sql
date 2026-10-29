@@ -67,3 +67,17 @@ CREATE TABLE IF NOT EXISTS site_pages (
 CREATE INDEX IF NOT EXISTS idx_site_pages_gtin ON site_pages(competitor_id, gtin);
 CREATE INDEX IF NOT EXISTS idx_site_pages_mpn ON site_pages(competitor_id, mpn);
 CREATE INDEX IF NOT EXISTS idx_site_pages_sku ON site_pages(competitor_id, sku);
+
+-- manual product add + enrichment (applied via ALTER on the live DB)
+-- ALTER TABLE products ADD COLUMN description TEXT;
+-- ALTER TABLE products ADD COLUMN image TEXT;
+-- ALTER TABLE products ADD COLUMN specs TEXT;        -- JSON object
+-- ALTER TABLE products ADD COLUMN source_url TEXT;
+-- ALTER TABLE products ADD COLUMN enriched_at TEXT;
+
+-- login throttling
+CREATE TABLE IF NOT EXISTS login_fails (
+  ip TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0,
+  locked_until TEXT
+);
