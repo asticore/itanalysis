@@ -1238,34 +1238,113 @@ function siteIndexBlock(c) {
   const statusEl = el('div', { class: 'muted small', role: 'status', text: 'Loading index status…' });
   const resultEl = el('div', { class: 'muted small', role: 'status' });
   const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
+  const pauseText = el('span', {});
+  const clearBtn = el('button', { type: 'button', class: 'btn small' }, 'Clear pause');
+  const pauseEl = el('div', { class: 'recipe-msg bad', role: 'alert', hidden: true }, pauseText, ' ', clearBtn);
   const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
   const crawlBtn = el('button', { type: 'button', class: 'btn small' }, 'Crawl pages');
+  const refreshBtn = el('button', { type: 'button', class: 'btn small' }, 'Refresh prices');
+  const allBox = el('input', { type: 'checkbox', 'aria-label': `Crawl all pages for ${c.name}` });
+  const allLabel = el('label', { class: 'muted small' }, allBox, ' Crawl all pages (not just ones matching my products)');
   const base = `/api/sites/${encodeURIComponent(c.id)}`;
-  let indexing = false;
-  let crawling = false;
-  let cancel = false;
+  const BATCH = 15;
+
+  let running = null;   // 'index' | 'crawl' | 'refresh' | null
+  let cancel = false;   // Stop was pressed for the running crawl/refresh loop
+  let pause = null;     // { until: epoch ms | null } while the site has asked us to slow down
 
   const fmt = n => Number(n || 0).toLocaleString();
   const showError = e => { errEl.textContent = e.message || String(e); if (e.details) errEl.textContent += ` (${detailText(e.details)})`; };
 
+  // Accepts epoch seconds, epoch milliseconds, or an ISO date string.
+  function toMs(v) {
+    if (v === null || v === undefined || v === '') return null;
+    if (typeof v === 'number' || /^\d+$/.test(String(v))) {
+      const n = Number(v);
+      return n < 1e12 ? n * 1000 : n;
+    }
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : t;
+  }
+
+  function applyPause(untilRaw) {
+    pause = { until: toMs(untilRaw) };
+    paintPause();
+  }
+
+  function paintPause() {
+    if (!pause) { pauseEl.hidden = true; return; }
+    pauseText.textContent = pause.until
+      ? `Site asked us to slow down. Paused until ${new Date(pause.until).toLocaleString()}`
+      : 'Site asked us to slow down. Paused for now.';
+    pauseEl.hidden = false;
+  }
+
   function paintButtons() {
-    indexBtn.disabled = indexing || crawling;
-    crawlBtn.disabled = indexing || (crawling && cancel);
-    crawlBtn.textContent = crawling ? (cancel ? 'Stopping…' : 'Stop') : 'Crawl pages';
+    const busy = running !== null;
+    indexBtn.disabled = busy;
+    crawlBtn.disabled = (busy && running !== 'crawl') || (running === 'crawl' && cancel);
+    refreshBtn.disabled = (busy && running !== 'refresh') || (running === 'refresh' && cancel);
+    crawlBtn.textContent = running === 'crawl' ? (cancel ? 'Stopping…' : 'Stop') : 'Crawl pages';
+    refreshBtn.textContent = running === 'refresh' ? (cancel ? 'Stopping…' : 'Stop') : 'Refresh prices';
   }
 
   async function refresh() {
     try {
       const s = await api(base);
-      statusEl.textContent = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
+      let text = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
+      if (s.skipped !== undefined && s.skipped !== null) text += ` · ${fmt(s.skipped)} skipped (robots.txt)`;
+      statusEl.textContent = text;
+      const until = toMs(s.blockedUntil);
+      if (until && until > Date.now()) applyPause(until);
+      else if (pause && pause.until && pause.until <= Date.now()) { pause = null; paintPause(); }
     } catch (e) {
       statusEl.textContent = '';
       showError(e);
     }
   }
 
+  // Shared loop for Crawl and Refresh prices: runs batches until nothing remains,
+  // Stop is pressed, or the site asks us to slow down.
+  async function runBatches(kind) {
+    const isCrawl = kind === 'crawl';
+    const path = isCrawl ? '/crawl' : '/refresh';
+    const body = isCrawl
+      ? { limit: BATCH, ...(allBox.checked ? { all: true } : {}) }
+      : { limit: BATCH };
+    running = kind; cancel = false; paintButtons();
+    errEl.textContent = ''; resultEl.textContent = '';
+    let done = 0;
+    let skipped = 0;
+    let blockedHit = false;
+    try {
+      let r;
+      do {
+        r = await api(`${base}${path}`, { method: 'POST', body });
+        done += Number(isCrawl ? r.crawled : r.refreshed) || 0;
+        skipped += Number(r.skipped) || 0;
+        const until = toMs(r.until ?? r.blockedUntil);
+        if (r.blocked === true || (until && until > Date.now())) {
+          blockedHit = true;
+          applyPause(r.until ?? r.blockedUntil);
+          break;
+        }
+        await refresh();
+      } while (r && r.remaining > 0 && !cancel);
+      const label = isCrawl ? 'Crawl' : 'Refresh';
+      const verb = isCrawl ? 'crawled' : 'refreshed';
+      const head = blockedHit ? `${label} paused by site.` : cancel ? `${label} stopped.` : `${label} finished.`;
+      resultEl.textContent = `${head} ${fmt(done)} ${verb}${skipped ? `, ${fmt(skipped)} skipped (robots.txt)` : ''}.`;
+    } catch (e) {
+      showError(e);
+    } finally {
+      running = null; cancel = false; paintButtons();
+      await refresh();
+    }
+  }
+
   indexBtn.addEventListener('click', async () => {
-    indexing = true; paintButtons();
+    running = 'index'; paintButtons();
     errEl.textContent = ''; resultEl.textContent = '';
     try {
       const r = await api(`${base}/index`, { method: 'POST' });
@@ -1273,27 +1352,32 @@ function siteIndexBlock(c) {
     } catch (e) {
       showError(e);
     } finally {
-      indexing = false; paintButtons();
+      running = null; paintButtons();
       await refresh();
     }
   });
 
-  crawlBtn.addEventListener('click', async () => {
-    if (crawling) { cancel = true; paintButtons(); return; }
-    crawling = true; cancel = false; paintButtons();
-    errEl.textContent = ''; resultEl.textContent = '';
+  crawlBtn.addEventListener('click', () => {
+    if (running === 'crawl') { cancel = true; paintButtons(); return; }
+    runBatches('crawl');
+  });
+
+  refreshBtn.addEventListener('click', () => {
+    if (running === 'refresh') { cancel = true; paintButtons(); return; }
+    runBatches('refresh');
+  });
+
+  clearBtn.addEventListener('click', async () => {
+    clearBtn.disabled = true;
+    errEl.textContent = '';
     try {
-      let r;
-      do {
-        r = await api(`${base}/crawl`, { method: 'POST', body: { limit: 40 } });
-        await refresh();
-      } while (r && r.remaining > 0 && !cancel);
-      resultEl.textContent = cancel ? 'Crawl stopped.' : 'Crawl finished.';
+      await api(`${base}/unblock`, { method: 'POST' });
+      pause = null; paintPause();
+      await refresh();
     } catch (e) {
       showError(e);
     } finally {
-      crawling = false; cancel = false; paintButtons();
-      await refresh();
+      clearBtn.disabled = false;
     }
   });
 
@@ -1304,7 +1388,10 @@ function siteIndexBlock(c) {
     el('h4', { text: 'Site index' }),
     el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl opens pages to learn EAN/MPN/SKU so price checks can go straight to the right page.' }),
     statusEl,
-    el('div', { class: 'actions' }, indexBtn, crawlBtn),
+    pauseEl,
+    el('div', { class: 'actions' }, indexBtn, crawlBtn, refreshBtn),
+    el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
+    allLabel,
     resultEl,
     errEl);
 }

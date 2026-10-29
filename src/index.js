@@ -146,15 +146,153 @@ async function productDetail(env, id, url) {
 // ---------- web price checker ----------
 // A recipe is learned per domain and saved on competitors.recipe:
 // { searchUrl: "https://x.com/search?q={q}", linkPattern: "/product", priceSelector?: "regex", method: "jsonld|meta|regex" }
+// It also carries robots: {fetchedAt, disallow, crawlDelay} and blockedUntil (ISO) after a back-off.
 
-const UA = { 'user-agent': 'Mozilla/5.0 (compatible; PriceCheck/1.0)', accept: 'text/html,application/xhtml+xml' };
 const SEARCH_GUESSES = ['/search?q={q}', '/search?query={q}', '/?s={q}&post_type=product', '/catalogsearch/result/?q={q}', '/search?type=product&q={q}'];
+const BLOCK_STATUS = [429, 403, 503];
+const DEFAULT_BLOCK_MS = 6 * 3600 * 1000;
+const ROBOTS_TTL_MS = 24 * 3600 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function get(url) {
-  const r = await fetch(url, { headers: UA, redirect: 'follow', cf: { cacheTtl: 0 } });
+// honest identification: who we are and how to reach the operator
+const uaHeaders = (env) => ({
+  'user-agent': `ITAnalysisPriceBot/1.0 (price comparison; contact: ${env.CONTACT || 'set CONTACT var'})`,
+  accept: 'text/html,application/xhtml+xml',
+});
+
+// thrown when a site signals it does not want us right now
+class Blocked extends Error {
+  constructor(status, ms) {
+    super(`blocked: HTTP ${status}`);
+    this.blocked = true;
+    this.ms = ms;
+  }
+}
+
+const retryMs = (ra) => {
+  if (ra == null) return DEFAULT_BLOCK_MS;
+  const ms = /^\s*\d+\s*$/.test(ra) ? +ra * 1000 : Date.parse(ra) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_BLOCK_MS;
+};
+
+function checkBlock(r) {
+  if (BLOCK_STATUS.includes(r.status) || r.headers.has('retry-after')) {
+    throw new Blocked(r.status, retryMs(r.headers.get('retry-after')));
+  }
+}
+
+async function get(env, url) {
+  const r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+  checkBlock(r);
   if (!r.ok) throw new Error(`${r.status} ${url}`);
   return { html: await r.text(), url: r.url };
 }
+
+// the active back-off until (ISO) for a competitor, or null
+const activeBlock = (c) => {
+  const until = c.recipe ? JSON.parse(c.recipe).blockedUntil : null;
+  return until && Date.parse(until) > Date.now() ? until : null;
+};
+
+async function saveBlock(env, competitorId, e) {
+  const until = new Date(Date.now() + e.ms).toISOString();
+  const row = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
+  const recipe = { ...(row?.recipe ? JSON.parse(row.recipe) : {}), blockedUntil: until };
+  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
+  return until;
+}
+
+// wraps a one-shot fetch step so a block is saved and reported instead of thrown
+async function guard(env, competitorId, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (!e.blocked) throw e;
+    return { blocked: true, until: await saveBlock(env, competitorId, e) };
+  }
+}
+
+const baseOf = (c) => (c.domain.startsWith('http') ? c.domain : `https://${c.domain}`);
+
+// robots.txt rules for our bot and for *; the cached copy is refreshed after 24h
+function parseRobots(txt) {
+  const disallow = [];
+  let crawlDelay = 0, active = false, lastWasAgent = false;
+  for (const raw of txt.split(/\r?\n/)) {
+    const line = raw.replace(/#.*/, '').trim();
+    const i = line.indexOf(':');
+    if (i < 0) continue;
+    const key = line.slice(0, i).trim().toLowerCase();
+    const val = line.slice(i + 1).trim();
+    if (key === 'user-agent') {
+      const ua = val.toLowerCase();
+      active = ua === '*' || ua === 'itanalysispricebot' || (lastWasAgent && active);
+      lastWasAgent = true;
+      continue;
+    }
+    lastWasAgent = false;
+    if (!active) continue;
+    if (key === 'disallow' && val) disallow.push(val);
+    if (key === 'crawl-delay') crawlDelay = Math.max(crawlDelay, parseFloat(val) || 0);
+  }
+  return { disallow, crawlDelay };
+}
+
+async function loadRobots(env, comp, base) {
+  const recipe = comp.recipe ? JSON.parse(comp.recipe) : {};
+  if (recipe.robots && Date.now() - Date.parse(recipe.robots.fetchedAt) < ROBOTS_TTL_MS) return recipe.robots;
+  let robots;
+  try {
+    const r = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+    checkBlock(r);
+    if (r.status === 404 || r.status === 410) robots = { disallow: [], crawlDelay: 0 };
+    // unreadable robots.txt: fail closed for the cache period
+    else if (!r.ok) robots = { disallow: ['/'], crawlDelay: 0 };
+    else robots = parseRobots(await r.text());
+  } catch (e) {
+    if (e.blocked) throw e;
+    robots = { disallow: ['/'], crawlDelay: 0 };
+  }
+  robots = { fetchedAt: new Date().toISOString(), ...robots };
+  recipe.robots = robots;
+  comp.recipe = JSON.stringify(recipe); // keep the in-memory row in step with the saved one
+  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(comp.recipe, comp.id).run();
+  return robots;
+}
+
+// Google-style rule: prefix match, '*' wildcard, trailing '$' anchors the end
+const ruleToRe = (rule) => {
+  const end = rule.endsWith('$');
+  const body = end ? rule.slice(0, -1) : rule;
+  const src = body.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp('^' + src + (end ? '$' : ''));
+};
+
+function allowed(robots, url) {
+  if (!robots) return true;
+  const u = new URL(url);
+  const path = u.pathname + u.search;
+  return !robots.disallow.some((rule) => ruleToRe(rule).test(path));
+}
+
+// sequential pacing: at least crawlDelay (min 2s) plus 0-1.5s jitter before each request after the first
+function throttle(robots) {
+  const wait = Math.max((robots?.crawlDelay || 0) * 1000, 2000);
+  let first = true;
+  return async () => {
+    if (!first) await sleep(wait + Math.random() * 1500);
+    first = false;
+  };
+}
+
+const markFetched = (env, id) =>
+  env.DB.prepare('UPDATE site_pages SET fetched_at = ? WHERE id = ?').bind(new Date().toISOString(), id).run();
+
+const saveWebPrice = (env, productId, competitorId, price, url) =>
+  env.DB
+    .prepare('INSERT OR REPLACE INTO web_prices (product_id, competitor_id, day, price, url) VALUES (?,?,?,?,?)')
+    .bind(productId, competitorId, today(), price, url)
+    .run();
 
 function priceFromHtml(html, recipe) {
   if (recipe?.method === 'regex' && recipe.priceRegex) {
@@ -205,8 +343,9 @@ const isProductSitemap = (u) => /product/i.test(new URL(u).pathname);
 const normGtin = (v) => clean(v)?.replace(/\D/g, '').replace(/^0+/, '') || null;
 const normText = (v) => clean(v)?.toLowerCase() || null;
 
-async function fetchXml(url) {
-  const r = await fetch(url, { headers: UA, redirect: 'follow', cf: { cacheTtl: 0 } });
+async function fetchXml(env, url) {
+  const r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+  checkBlock(r);
   if (!r.ok) throw new Error(`${r.status} ${url}`);
   let body = r.body;
   if (new URL(url).pathname.toLowerCase().endsWith('.gz')) body = body.pipeThrough(new DecompressionStream('gzip'));
@@ -218,14 +357,19 @@ const sitemapLocs = (xml) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].
 async function indexSitemap(env, competitorId) {
   const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!c || !c.domain) return { error: 'competitor with domain not found' };
-  const base = c.domain.startsWith('http') ? c.domain : `https://${c.domain}`;
+  const until = activeBlock(c);
+  if (until) return { blocked: true, until };
+  const base = baseOf(c);
   const host = new URL(base).host;
 
   let roots = [];
   try {
-    const robots = await get(`${base}/robots.txt`);
-    roots = [...robots.html.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
-  } catch {}
+    const robots = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+    checkBlock(robots);
+    if (robots.ok) roots = [...(await robots.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
+  } catch (e) {
+    if (e.blocked) throw e;
+  }
   if (!roots.length) roots = [`${base}/sitemap.xml`];
 
   const sitemaps = [];
@@ -245,7 +389,7 @@ async function indexSitemap(env, competitorId) {
   const children = [];
   for (const root of roots) {
     let xml;
-    try { xml = await fetchXml(root); } catch { continue; }
+    try { xml = await fetchXml(env, root); } catch (e) { if (e.blocked) throw e; continue; }
     sitemaps.push(root);
     const locs = sitemapLocs(xml);
     if (/<sitemapindex/i.test(xml) || locs.some(isChildSitemap)) children.push(...locs.filter(isChildSitemap));
@@ -259,7 +403,7 @@ async function indexSitemap(env, competitorId) {
   for (const child of childUrls) {
     if (pages.size >= SITEMAP_CAP) break;
     let xml;
-    try { xml = await fetchXml(child); } catch { continue; }
+    try { xml = await fetchXml(env, child); } catch (e) { if (e.blocked) throw e; continue; }
     sitemaps.push(child);
     takePages(sitemapLocs(xml), isProductSitemap(child));
   }
@@ -320,7 +464,7 @@ async function findSitePage(env, competitorId, p) {
   const gtin = normGtin(p.ean), mpn = normText(p.mpn), sku = normText(p.sku);
   const hit = await env.DB
     .prepare(
-      `SELECT id, url FROM site_pages WHERE competitor_id = ?1 AND (
+      `SELECT id, url, last_price, fetched_at FROM site_pages WHERE competitor_id = ?1 AND (
          (?2 IS NOT NULL AND gtin = ?2) OR (?3 IS NOT NULL AND mpn = ?3) OR (?4 IS NOT NULL AND sku = ?4))
        LIMIT 1`
     )
@@ -330,7 +474,7 @@ async function findSitePage(env, competitorId, p) {
   for (const term of [p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 4)) {
     const like = term.replace(/[\\%_]/g, '\\$&');
     const row = await env.DB
-      .prepare("SELECT id, url FROM site_pages WHERE competitor_id = ? AND url LIKE ? ESCAPE '\\' LIMIT 1")
+      .prepare("SELECT id, url, last_price, fetched_at FROM site_pages WHERE competitor_id = ? AND url LIKE ? ESCAPE '\\' LIMIT 1")
       .bind(competitorId, `%${like}%`)
       .first();
     if (row) return row;
@@ -338,35 +482,163 @@ async function findSitePage(env, competitorId, p) {
   return null;
 }
 
-async function crawlPages(env, competitorId, limit = 40) {
-  const c = await env.DB.prepare('SELECT id FROM competitors WHERE id = ?').bind(competitorId).first();
+// walks a competitor's site_pages in id order, 1000 rows at a time; sql takes (competitor_id, last_id)
+async function eachPage(env, sql, competitorId, fn) {
+  let after = 0;
+  for (;;) {
+    const chunk = (await env.DB.prepare(sql).bind(competitorId, after).all()).results;
+    if (!chunk.length) return;
+    after = chunk[chunk.length - 1].id;
+    chunk.forEach(fn);
+  }
+}
+
+const PENDING_SQL =
+  'SELECT id, url FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL AND id > ? ORDER BY id LIMIT 1000';
+
+// our products' identifiers, lowercased, min length 4
+async function ourTerms(env) {
+  const terms = new Set();
+  for (const p of (await env.DB.prepare('SELECT ean, mpn, sku FROM products').all()).results) {
+    for (const v of [p.ean, p.mpn, p.sku]) {
+      const t = clean(v)?.toLowerCase();
+      if (t && t.length >= 4) terms.add(t);
+    }
+  }
+  return [...terms];
+}
+
+async function crawlPages(env, competitorId, limit = 15, all = false) {
+  const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!c) return { error: 'competitor not found' };
-  const lim = Math.min(Math.max(+limit || 40, 1), 40);
-  const rows = (
-    await env.DB
-      .prepare('SELECT id, url FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL LIMIT ?')
-      .bind(competitorId, lim)
-      .all()
-  ).results;
-  let crawled = 0;
-  const crawl = async (row) => {
-    let f = { gtin: null, mpn: null, sku: null, name: null, price: null };
-    try {
-      f = productFromHtml((await get(row.url)).html);
-    } catch {}
-    // fetched_at is set even on failure so the page is not retried forever
-    await env.DB
-      .prepare('UPDATE site_pages SET gtin = ?, mpn = ?, sku = ?, name = ?, last_price = ?, fetched_at = ? WHERE id = ?')
-      .bind(normGtin(f.gtin), normText(f.mpn), normText(f.sku), clean(f.name), f.price, new Date().toISOString(), row.id)
-      .run();
-    crawled++;
-  };
-  for (let i = 0; i < rows.length; i += 5) await Promise.all(rows.slice(i, i + 5).map(crawl));
+  if (!c.domain) return { error: 'competitor with domain not found' };
+  const until = activeBlock(c);
+  if (until) return { blocked: true, until };
+  const lim = Math.min(Math.max(+limit || 15, 1), 15);
+
+  // urls containing one of our identifiers go first; others only when all is set
+  const terms = await ourTerms(env);
+  const prio = [], rest = [];
+  let prioTotal = 0;
+  await eachPage(env, PENDING_SQL, competitorId, (r) => {
+    const low = r.url.toLowerCase();
+    if (terms.some((t) => low.includes(t))) { prioTotal++; if (prio.length < lim) prio.push(r); }
+    else if (all && rest.length < lim) rest.push(r);
+  });
+  const rows = [...prio, ...rest].slice(0, lim);
+  const prioIds = new Set(prio.map((r) => r.id));
+
+  let crawled = 0, skipped = 0, prioDone = 0, blocked = null;
+  try {
+    const robots = await loadRobots(env, c, baseOf(c));
+    const pace = throttle(robots);
+    for (const row of rows) {
+      if (!allowed(robots, row.url)) {
+        skipped++;
+        await markFetched(env, row.id);
+      } else {
+        await pace();
+        let f = { gtin: null, mpn: null, sku: null, name: null, price: null };
+        try {
+          f = productFromHtml((await get(env, row.url)).html);
+        } catch (e) {
+          if (e.blocked) throw e;
+        }
+        // fetched_at is set even on failure so the page is not retried forever
+        await env.DB
+          .prepare('UPDATE site_pages SET gtin = ?, mpn = ?, sku = ?, name = ?, last_price = ?, fetched_at = ? WHERE id = ?')
+          .bind(normGtin(f.gtin), normText(f.mpn), normText(f.sku), clean(f.name), f.price, new Date().toISOString(), row.id)
+          .run();
+        crawled++;
+      }
+      if (prioIds.has(row.id)) prioDone++;
+    }
+  } catch (e) {
+    if (!e.blocked) throw e;
+    blocked = await saveBlock(env, competitorId, e);
+  }
+
   const { n } = await env.DB
     .prepare('SELECT COUNT(*) AS n FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL')
     .bind(competitorId)
     .first();
-  return { crawled, remaining: n };
+  const out = { crawled, skipped, remaining: n, prioritised: prioTotal - prioDone };
+  return blocked ? { blocked: true, until: blocked, ...out } : out;
+}
+
+// daily price refresh of stored pages that match one of our products (sitemap lastmod is unreliable)
+async function refreshPrices(env, competitorId, limit = 15) {
+  const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
+  if (!c || !c.domain) return { error: 'competitor with domain not found' };
+  const until = activeBlock(c);
+  if (until) return { blocked: true, until };
+  const lim = Math.min(Math.max(+limit || 15, 1), 15);
+
+  const byGtin = new Map(), byText = new Map();
+  for (const p of (await env.DB.prepare('SELECT id, ean, mpn, sku FROM products').all()).results) {
+    const g = normGtin(p.ean);
+    if (g) byGtin.set(g, p.id);
+    for (const t of [normText(p.mpn), normText(p.sku)]) if (t && !byText.has(t)) byText.set(t, p.id);
+  }
+
+  const due = [];
+  let matchTotal = 0;
+  await eachPage(
+    env,
+    `SELECT id, url, gtin, mpn, sku FROM site_pages WHERE competitor_id = ? AND id > ? AND
+       (fetched_at IS NULL OR date(fetched_at) < date('now')) AND
+       (gtin IS NOT NULL OR mpn IS NOT NULL OR sku IS NOT NULL) ORDER BY id LIMIT 1000`,
+    competitorId,
+    (r) => {
+      const pid = (r.gtin && byGtin.get(r.gtin)) || (r.mpn && byText.get(r.mpn)) || (r.sku && byText.get(r.sku)) || null;
+      if (!pid) return;
+      matchTotal++;
+      if (due.length < lim) due.push({ ...r, pid });
+    }
+  );
+
+  let refreshed = 0, skipped = 0, done = 0, blocked = null;
+  try {
+    const robots = await loadRobots(env, c, baseOf(c));
+    const recipe = c.recipe ? JSON.parse(c.recipe) : null;
+    const pace = throttle(robots);
+    for (const row of due) {
+      done++;
+      if (!allowed(robots, row.url)) {
+        skipped++;
+        await markFetched(env, row.id);
+        continue;
+      }
+      await pace();
+      try {
+        const html = (await get(env, row.url)).html;
+        const price = priceFromHtml(html, recipe)?.price ?? productFromHtml(html).price;
+        await env.DB
+          .prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?')
+          .bind(price ?? null, new Date().toISOString(), row.id)
+          .run();
+        if (price != null) await saveWebPrice(env, row.pid, c.id, price, row.url);
+        refreshed++;
+      } catch (e) {
+        if (e.blocked) throw e;
+        await markFetched(env, row.id); // failed today: not retried until tomorrow
+      }
+    }
+  } catch (e) {
+    if (!e.blocked) throw e;
+    blocked = await saveBlock(env, competitorId, e);
+  }
+  const out = { refreshed, skipped, remaining: matchTotal - done };
+  return blocked ? { blocked: true, until: blocked, ...out } : out;
+}
+
+async function unblock(env, id) {
+  const c = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(id).first();
+  if (!c) return json({ error: 'not found' }, 404);
+  const recipe = c.recipe ? JSON.parse(c.recipe) : {};
+  delete recipe.blockedUntil;
+  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), id).run();
+  return json({ ok: true });
 }
 
 async function siteStatus(env, id) {
@@ -380,11 +652,13 @@ async function siteStatus(env, id) {
     )
     .bind(id)
     .first();
+  const recipe = c.recipe ? JSON.parse(c.recipe) : null;
   return json({
     total: s.total,
     crawled: s.crawled,
     withIdentifiers: s.withIdentifiers || 0,
-    recipe: c.recipe ? JSON.parse(c.recipe) : null,
+    recipe,
+    blockedUntil: recipe?.blockedUntil ?? null,
   });
 }
 
@@ -394,75 +668,109 @@ async function checkPrice(env, productId, competitorId) {
     env.DB.prepare("SELECT * FROM competitors WHERE id = ? AND kind = 'web'").bind(competitorId).first(),
   ]);
   if (!p || !c || !c.domain) return { error: 'product or web competitor (with domain) not found' };
-  const base = c.domain.startsWith('http') ? c.domain : `https://${c.domain}`;
-  const recipe = c.recipe ? JSON.parse(c.recipe) : null;
+  const until = activeBlock(c);
+  if (until) return { blocked: true, until };
+  const base = baseOf(c);
   const terms = [p.ean, p.mpn, p.sku].filter(Boolean);
-
-  // 1. product pages discovered from the sitemap, if any are stored for this competitor
-  let hint = null;
-  const counts = await env.DB
-    .prepare('SELECT COUNT(*) AS total, COUNT(fetched_at) AS crawled FROM site_pages WHERE competitor_id = ?')
-    .bind(c.id)
-    .first();
-  if (counts.total) {
-    const sp = await findSitePage(env, c.id, p);
-    if (sp) {
-      try {
-        const page = await get(sp.url);
-        const hit = priceFromHtml(page.html, recipe);
-        if (hit) {
-          await env.DB.batch([
-            env.DB.prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?').bind(hit.price, new Date().toISOString(), sp.id),
-            env.DB
-              .prepare('INSERT OR REPLACE INTO web_prices (product_id, competitor_id, day, price, url) VALUES (?,?,?,?,?)')
-              .bind(p.id, c.id, today(), hit.price, sp.url),
-          ]);
-          return { price: hit.price, url: sp.url, method: 'sitemap' };
-        }
-      } catch {}
-    } else if (counts.total > counts.crawled) {
-      hint = `not found in ${counts.crawled} crawled pages; ${counts.total - counts.crawled} pages not crawled yet, run Crawl`;
-    }
-  }
-
-  // 2. guess search urls
-  const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
+  const seen = new Set(); // no url is fetched twice in one check
   const tried = [];
-  for (const term of terms) {
-    for (const tpl of searches) {
-      const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
-      try {
-        const s = await get(searchUrl);
-        // search page may itself be a product page
-        let hit = priceFromHtml(s.html, recipe);
-        let pageUrl = s.url;
-        if (!hit || !s.html.includes(term)) {
-          hit = null;
-          for (const link of productLinks(s.html, s.url, recipe?.linkPattern)) {
-            const page = await get(link);
-            if (!page.html.includes(term)) continue; // must mention our identifier
-            hit = priceFromHtml(page.html, recipe);
-            if (hit) { pageUrl = link; break; }
-          }
+
+  try {
+    const robots = await loadRobots(env, c, base);
+    const recipe = c.recipe ? JSON.parse(c.recipe) : null;
+    const pace = throttle(robots);
+    const polite = async (url) => {
+      if (seen.has(url)) throw new Error('already fetched in this check');
+      if (!allowed(robots, url)) throw new Error('disallowed by robots.txt');
+      seen.add(url);
+      await pace();
+      return get(env, url);
+    };
+
+    // 1. product pages discovered from the sitemap, if any are stored for this competitor
+    let hint = null;
+    const counts = await env.DB
+      .prepare('SELECT COUNT(*) AS total, COUNT(fetched_at) AS crawled FROM site_pages WHERE competitor_id = ?')
+      .bind(c.id)
+      .first();
+    if (counts.total) {
+      const sp = await findSitePage(env, c.id, p);
+      if (sp && sp.fetched_at?.slice(0, 10) === today()) {
+        // already fetched today: reuse the stored price, never fetch again
+        if (sp.last_price != null) {
+          await saveWebPrice(env, p.id, c.id, sp.last_price, sp.url);
+          return { price: sp.last_price, url: sp.url, method: 'sitemap-cached' };
         }
-        if (hit) {
-          const learned = { ...(recipe || {}), searchUrl: tpl, method: recipe?.method || hit.method };
-          await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(learned), c.id).run();
+        tried.push(`${sp.url}: fetched today, no price`);
+      } else if (sp && !allowed(robots, sp.url)) {
+        await markFetched(env, sp.id);
+        tried.push(`${sp.url}: disallowed by robots.txt`);
+      } else if (sp) {
+        try {
+          const page = await polite(sp.url);
+          const hit = priceFromHtml(page.html, recipe);
           await env.DB
-            .prepare('INSERT OR REPLACE INTO web_prices (product_id, competitor_id, day, price, url) VALUES (?,?,?,?,?)')
-            .bind(p.id, c.id, today(), hit.price, pageUrl).run();
-          return { price: hit.price, url: pageUrl, method: hit.method, learned: !recipe };
+            .prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?')
+            .bind(hit?.price ?? null, new Date().toISOString(), sp.id)
+            .run();
+          if (hit) {
+            await saveWebPrice(env, p.id, c.id, hit.price, sp.url);
+            return { price: hit.price, url: sp.url, method: 'sitemap' };
+          }
+        } catch (e) {
+          if (e.blocked) throw e;
         }
-        tried.push(`${searchUrl}: no price`);
-      } catch (e) {
-        tried.push(String(e.message || e));
+      } else if (counts.total > counts.crawled) {
+        hint = `not found in ${counts.crawled} crawled pages; ${counts.total - counts.crawled} pages not crawled yet, run Crawl`;
       }
     }
+
+    // 2. guess search urls
+    const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
+    for (const term of terms) {
+      for (const tpl of searches) {
+        const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
+        try {
+          const s = await polite(searchUrl);
+          // search page may itself be a product page
+          let hit = priceFromHtml(s.html, recipe);
+          let pageUrl = s.url;
+          if (!hit || !s.html.includes(term)) {
+            hit = null;
+            for (const link of productLinks(s.html, s.url, recipe?.linkPattern)) {
+              let page;
+              try {
+                page = await polite(link);
+              } catch (e) {
+                if (e.blocked) throw e;
+                continue;
+              }
+              if (!page.html.includes(term)) continue; // must mention our identifier
+              hit = priceFromHtml(page.html, recipe);
+              if (hit) { pageUrl = link; break; }
+            }
+          }
+          if (hit) {
+            const learned = { ...(recipe || {}), searchUrl: tpl, method: recipe?.method || hit.method };
+            await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(learned), c.id).run();
+            await saveWebPrice(env, p.id, c.id, hit.price, pageUrl);
+            return { price: hit.price, url: pageUrl, method: hit.method, learned: !recipe?.searchUrl };
+          }
+          tried.push(`${searchUrl}: no price`);
+        } catch (e) {
+          if (e.blocked) throw e;
+          tried.push(String(e.message || e));
+        }
+      }
+    }
+    return {
+      error: 'price not found. Set a recipe for this domain.' + (hint ? ` Hint: ${hint}.` : ''),
+      tried: tried.slice(0, 6),
+    };
+  } catch (e) {
+    if (!e.blocked) throw e;
+    return { blocked: true, until: await saveBlock(env, competitorId, e) };
   }
-  return {
-    error: 'price not found. Set a recipe for this domain.' + (hint ? ` Hint: ${hint}.` : ''),
-    tried: tried.slice(0, 6),
-  };
 }
 
 export default {
@@ -510,11 +818,18 @@ export default {
         const results = await Promise.all(webs.map(async (c) => ({ competitor_id: c.id, name: c.name, ...(await checkPrice(env, product_id, c.id)) })));
         return json({ results });
       }
-      if ((m = path.match(/^\/api\/sites\/(\d+)\/index$/)) && method === 'POST') return json(await indexSitemap(env, +m[1]));
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/index$/)) && method === 'POST') {
+        return json(await guard(env, +m[1], () => indexSitemap(env, +m[1])));
+      }
       if ((m = path.match(/^\/api\/sites\/(\d+)\/crawl$/)) && method === 'POST') {
         const b = await request.json().catch(() => ({}));
-        return json(await crawlPages(env, +m[1], b.limit));
+        return json(await crawlPages(env, +m[1], b.limit, b.all === true));
       }
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/refresh$/)) && method === 'POST') {
+        const b = await request.json().catch(() => ({}));
+        return json(await refreshPrices(env, +m[1], b.limit));
+      }
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/unblock$/)) && method === 'POST') return await unblock(env, +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
       return json({ error: 'not found' }, 404);
     } catch (e) {
