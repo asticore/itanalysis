@@ -599,7 +599,7 @@ async function checkOne(productId, comp, btn) {
     });
     if (r && r.error) throw new ApiError(String(r.error), r.tried);
     notify('ok', `${comp.name}: ${money(r.price)}` +
-      (r.method ? ` (via ${r.method})` : '') +
+      (r.method === 'sitemap' ? ' (via sitemap)' : r.method ? ` (via ${r.method})` : '') +
       (r.learned ? ' · recipe learned' : ''));
   } catch (e) {
     notify('error', `${comp.name}: ${e.message}`, e.details);
@@ -1229,7 +1229,84 @@ function websiteCard(c) {
       el('button', { type: 'button', class: 'btn danger small', onclick: () => deleteCompetitor(c) }, 'Delete')),
     el('label', { class: 'field' }, el('span', { text: 'Domain' }), domainIn),
     el('label', { class: 'field' }, el('span', { text: 'Recipe (JSON)' }), recipeIn),
-    el('div', { class: 'actions' }, saveBtn, msg));
+    el('div', { class: 'actions' }, saveBtn, msg),
+    siteIndexBlock(c));
+}
+
+// Sitemap index and page crawl controls for one website.
+function siteIndexBlock(c) {
+  const statusEl = el('div', { class: 'muted small', role: 'status', text: 'Loading index status…' });
+  const resultEl = el('div', { class: 'muted small', role: 'status' });
+  const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
+  const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
+  const crawlBtn = el('button', { type: 'button', class: 'btn small' }, 'Crawl pages');
+  const base = `/api/sites/${encodeURIComponent(c.id)}`;
+  let indexing = false;
+  let crawling = false;
+  let cancel = false;
+
+  const fmt = n => Number(n || 0).toLocaleString();
+  const showError = e => { errEl.textContent = e.message || String(e); if (e.details) errEl.textContent += ` (${detailText(e.details)})`; };
+
+  function paintButtons() {
+    indexBtn.disabled = indexing || crawling;
+    crawlBtn.disabled = indexing || (crawling && cancel);
+    crawlBtn.textContent = crawling ? (cancel ? 'Stopping…' : 'Stop') : 'Crawl pages';
+  }
+
+  async function refresh() {
+    try {
+      const s = await api(base);
+      statusEl.textContent = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
+    } catch (e) {
+      statusEl.textContent = '';
+      showError(e);
+    }
+  }
+
+  indexBtn.addEventListener('click', async () => {
+    indexing = true; paintButtons();
+    errEl.textContent = ''; resultEl.textContent = '';
+    try {
+      const r = await api(`${base}/index`, { method: 'POST' });
+      resultEl.textContent = `Indexed ${fmt(r.pages)} product URLs from ${fmt(r.sitemaps)} sitemaps.`;
+    } catch (e) {
+      showError(e);
+    } finally {
+      indexing = false; paintButtons();
+      await refresh();
+    }
+  });
+
+  crawlBtn.addEventListener('click', async () => {
+    if (crawling) { cancel = true; paintButtons(); return; }
+    crawling = true; cancel = false; paintButtons();
+    errEl.textContent = ''; resultEl.textContent = '';
+    try {
+      let r;
+      do {
+        r = await api(`${base}/crawl`, { method: 'POST', body: { limit: 40 } });
+        await refresh();
+      } while (r && r.remaining > 0 && !cancel);
+      resultEl.textContent = cancel ? 'Crawl stopped.' : 'Crawl finished.';
+    } catch (e) {
+      showError(e);
+    } finally {
+      crawling = false; cancel = false; paintButtons();
+      await refresh();
+    }
+  });
+
+  paintButtons();
+  refresh();
+
+  return el('div', { class: 'site-index' },
+    el('h4', { text: 'Site index' }),
+    el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl opens pages to learn EAN/MPN/SKU so price checks can go straight to the right page.' }),
+    statusEl,
+    el('div', { class: 'actions' }, indexBtn, crawlBtn),
+    resultEl,
+    errEl);
 }
 
 function websiteSection(list) {
