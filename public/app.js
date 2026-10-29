@@ -1,0 +1,1266 @@
+'use strict';
+
+/* ==========================================================================
+   Helpers
+   ========================================================================== */
+
+// Build DOM nodes. Strings become text nodes, so nothing is parsed as HTML.
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === null || v === undefined) continue;
+      if (v === false && !k.startsWith('aria-')) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = String(v);
+      else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
+      else if (k.startsWith('aria-') || k.startsWith('data-')) node.setAttribute(k, String(v));
+      else if (typeof v === 'boolean' || (k in node && typeof v !== 'string')) node[k] = v;
+      else node.setAttribute(k, String(v));
+    }
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const money = v =>
+  v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(2);
+
+// Percentage difference of value vs reference, e.g. (own - low) / low * 100.
+const diffPct = (value, ref) =>
+  value == null || ref == null || Number(ref) === 0 ? null : ((Number(value) - Number(ref)) / Number(ref)) * 100;
+
+const pctText = d => `${d > 0 ? '+' : ''}${d.toFixed(1)}%`;
+
+const todayStr = () => {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 10);
+};
+
+const fmtWhen = v => {
+  if (!v) return '—';
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString();
+};
+
+const hostOf = url => {
+  try { return new URL(url).hostname; } catch { return url; }
+};
+
+// Only http(s) links are rendered as anchors.
+const safeUrl = u => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u : null);
+
+const qs = obj =>
+  Object.entries(obj)
+    .filter(([, v]) => v !== '' && v !== null && v !== undefined)
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+
+const numOrStr = v => (/^\d+$/.test(String(v)) ? Number(v) : v);
+
+const debounce = (fn, ms) => {
+  let t;
+  return (...args) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...args), ms);
+  };
+};
+
+const spinner = () => el('span', { class: 'spinner', 'aria-hidden': 'true' });
+
+const sameDay = (value, day) => String(value ?? '').slice(0, 10) === day;
+
+class ApiError extends Error {
+  constructor(message, details, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.details = details || null;
+    this.status = status;
+  }
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const init = { method, headers: {} };
+  if (body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, init);
+  } catch (e) {
+    throw new ApiError(`Network error: ${e.message}`);
+  }
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = text; }
+  }
+  if (!res.ok) {
+    let msg = '';
+    if (data && typeof data === 'object' && data.error) msg = String(data.error);
+    else if (typeof data === 'string' && data.trim()) msg = data.trim().slice(0, 300);
+    else msg = `${res.status} ${res.statusText}`.trim();
+    throw new ApiError(msg, data && typeof data === 'object' ? data.tried : null, res.status);
+  }
+  return data;
+}
+
+const detailText = d => (typeof d === 'string' ? d : JSON.stringify(d));
+
+/* ==========================================================================
+   Alerts (errors and results shown above the page)
+   ========================================================================== */
+
+const alertsEl = $('#alerts');
+const appEl = $('#app');
+const alerts = [];
+
+function paintAlerts() {
+  alertsEl.replaceChildren(
+    ...alerts.map(a =>
+      el('div', { class: `alert ${a.kind}`, role: a.kind === 'error' ? 'alert' : 'status' },
+        el('div', { class: 'alert-body' },
+          a.kind === 'error' ? el('strong', { text: 'Error: ' }) : null,
+          a.text,
+          a.details && a.details.length
+            ? el('ul', {}, a.details.map(d => el('li', { text: detailText(d) })))
+            : null
+        ),
+        el('button', {
+          class: 'icon',
+          type: 'button',
+          'aria-label': 'Dismiss',
+          onclick: () => {
+            const i = alerts.indexOf(a);
+            if (i >= 0) alerts.splice(i, 1);
+            paintAlerts();
+          },
+        }, '×')
+      )
+    )
+  );
+}
+
+function notify(kind, text, details) {
+  alerts.push({ kind, text, details: details || null });
+  if (alerts.length > 5) alerts.shift();
+  paintAlerts();
+}
+
+/* ==========================================================================
+   State
+   ========================================================================== */
+
+const state = {
+  dash: {
+    day: todayStr(),
+    q: '',
+    onlyUndercut: false,
+    sort: { key: 'name', dir: 1 },
+    products: [],
+    req: 0,
+  },
+  upload: {
+    type: 'own',
+    competitorId: '',
+    day: todayStr(),
+    fileName: '',
+    format: '',
+    columns: [],
+    records: [],
+    mapping: {},
+    competitors: [],
+    busy: false,
+    progress: '',
+    root: null,
+  },
+};
+
+let dashUI = null;
+
+/* ==========================================================================
+   Routing
+   ========================================================================== */
+
+const ROUTES = [
+  { test: /^\/?$/, nav: 'dashboard', view: viewDashboard },
+  { test: /^\/product\/([^/]+)$/, nav: 'dashboard', view: viewProduct },
+  { test: /^\/upload$/, nav: 'upload', view: viewUpload },
+  { test: /^\/competitors$/, nav: 'competitors', view: viewCompetitors },
+];
+
+let renderSeq = 0;
+
+function parseHash() {
+  const raw = location.hash.replace(/^#/, '');
+  const i = raw.indexOf('?');
+  const path = i >= 0 ? raw.slice(0, i) : raw;
+  return {
+    path: path || '/',
+    params: new URLSearchParams(i >= 0 ? raw.slice(i + 1) : ''),
+  };
+}
+
+async function render() {
+  const seq = ++renderSeq;
+  const { path, params } = parseHash();
+  let route = null;
+  let match = null;
+  for (const r of ROUTES) {
+    const m = path.match(r.test);
+    if (m) { route = r; match = m; break; }
+  }
+  if (!route) {
+    location.hash = '#/';
+    return;
+  }
+  document.querySelectorAll('[data-nav]').forEach(a => {
+    const active = a.dataset.nav === route.nav;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+  appEl.replaceChildren(el('p', { class: 'muted', text: 'Loading…' }));
+  try {
+    const node = await route.view(match, params);
+    if (seq === renderSeq) appEl.replaceChildren(node);
+  } catch (e) {
+    if (seq !== renderSeq) return;
+    notify('error', e.message || String(e), e.details);
+    appEl.replaceChildren(el('p', { class: 'empty', text: 'This page could not be loaded.' }));
+  }
+}
+
+window.addEventListener('hashchange', () => {
+  alerts.length = 0;
+  paintAlerts();
+  render();
+});
+
+/* ==========================================================================
+   Dashboard
+   ========================================================================== */
+
+const DASH_COLS = [
+  {
+    key: 'name', label: 'Product', num: false,
+    get: p => (p.name || '').toLowerCase(),
+    cell: p => el('td', {},
+      el('a', { href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`, text: p.name || `#${p.id}` }),
+      p.brand ? el('div', { class: 'muted small', text: p.brand }) : null),
+  },
+  {
+    key: 'own', label: 'Our price', num: true,
+    get: p => p.own,
+    cell: p => el('td', { class: 'num', text: money(p.own) }),
+  },
+  {
+    key: 'webLow', label: 'Web lowest', num: true,
+    get: p => p.web?.low,
+    cell: p => priceCell(p.web, p.own, p.webUndercut),
+  },
+  {
+    key: 'webMed', label: 'Web median (rest)', num: true,
+    get: p => p.web?.medianRest,
+    cell: p => medianCell(p.web),
+  },
+  {
+    key: 'wlLow', label: 'Wholesale lowest', num: true,
+    get: p => p.wholesale?.low,
+    cell: p => priceCell(p.wholesale, p.own, p.wholesaleUndercut),
+  },
+  {
+    key: 'wlMed', label: 'Wholesale median (rest)', num: true,
+    get: p => p.wholesale?.medianRest,
+    cell: p => medianCell(p.wholesale),
+  },
+];
+
+function priceCell(group, own, undercut) {
+  const low = group?.low;
+  if (low === null || low === undefined) return el('td', { class: 'num muted', text: '—' });
+  const d = diffPct(own, low);
+  const tone = undercut ? 'bad' : (own !== null && own !== undefined && own <= low ? 'good' : '');
+  return el('td', { class: 'num' },
+    el('span', { class: `price ${tone}`, text: money(low) }),
+    d === null ? null : el('span', {
+      class: `badge ${tone}`,
+      title: 'Our price vs lowest',
+      text: pctText(d),
+    }));
+}
+
+function medianCell(group) {
+  return el('td', { class: 'num' },
+    money(group?.medianRest),
+    group?.count !== undefined && group?.count !== null
+      ? el('span', { class: 'muted small', text: ` (${group.count})` })
+      : null);
+}
+
+function viewDashboard() {
+  const s = state.dash;
+  const dayInput = el('input', {
+    type: 'date',
+    id: 'dash-day',
+    value: s.day,
+    onchange: e => {
+      s.day = e.target.value || todayStr();
+      loadDashboard();
+    },
+  });
+  const searchInput = el('input', {
+    type: 'search',
+    placeholder: 'Search name, EAN, MPN, SKU, brand…',
+    value: s.q,
+    'aria-label': 'Search products',
+    oninput: debounce(e => {
+      s.q = e.target.value.trim();
+      loadDashboard();
+    }, 300),
+  });
+  const toggle = el('button', {
+    type: 'button',
+    class: 'toggle',
+    'aria-pressed': s.onlyUndercut,
+    onclick: e => {
+      s.onlyUndercut = !s.onlyUndercut;
+      e.currentTarget.setAttribute('aria-pressed', String(s.onlyUndercut));
+      renderDashTable();
+    },
+  }, 'Only undercut');
+
+  const cards = el('section', { class: 'cards', 'aria-label': 'Summary' });
+  const table = el('div', { class: 'table-wrap' });
+  dashUI = { cards, table };
+
+  const root = el('div', {},
+    el('h1', { text: 'Dashboard' }),
+    el('div', { class: 'toolbar' },
+      el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
+      el('label', { class: 'field grow' }, el('span', { text: 'Search' }), searchInput),
+      toggle),
+    cards,
+    table);
+
+  loadDashboard();
+  return root;
+}
+
+async function loadDashboard() {
+  const s = state.dash;
+  const seq = ++s.req;
+  try {
+    const data = await api('/api/dashboard?' + qs({ day: s.day, q: s.q }));
+    if (seq !== s.req || !dashUI) return;
+    s.products = data.products || [];
+    renderDashSummary();
+    renderDashTable();
+  } catch (e) {
+    if (seq === s.req) notify('error', e.message, e.details);
+  }
+}
+
+function summaryCard(label, value, tone) {
+  return el('div', { class: `card ${tone || ''}` },
+    el('div', { class: 'card-label', text: label }),
+    el('div', { class: 'card-value', text: String(value) }));
+}
+
+function renderDashSummary() {
+  const list = state.dash.products;
+  const webU = list.filter(p => p.webUndercut).length;
+  const wlU = list.filter(p => p.wholesaleUndercut).length;
+  dashUI.cards.replaceChildren(
+    summaryCard('Products', list.length),
+    summaryCard('Undercut on web', webU, webU ? 'bad' : ''),
+    summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''));
+}
+
+function sortRows(rows) {
+  const { key, dir } = state.dash.sort;
+  const col = DASH_COLS.find(c => c.key === key);
+  return rows.slice().sort((a, b) => {
+    const va = col.get(a);
+    const vb = col.get(b);
+    const na = va === null || va === undefined || va === '';
+    const nb = vb === null || vb === undefined || vb === '';
+    if (na && nb) return 0;
+    if (na) return 1;       // blanks always last
+    if (nb) return -1;
+    if (typeof va === 'string') return va.localeCompare(vb) * dir;
+    return (va - vb) * dir;
+  });
+}
+
+function goProduct(p) {
+  location.hash = `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`;
+}
+
+function renderDashTable() {
+  const s = state.dash;
+  let rows = s.products;
+  if (s.onlyUndercut) rows = rows.filter(p => p.webUndercut || p.wholesaleUndercut);
+  rows = sortRows(rows);
+
+  const head = el('tr', {}, DASH_COLS.map(c => {
+    const active = s.sort.key === c.key;
+    return el('th', {
+      class: c.num ? 'num' : '',
+      'aria-sort': active ? (s.sort.dir > 0 ? 'ascending' : 'descending') : 'none',
+    },
+      el('button', {
+        type: 'button',
+        class: 'sort',
+        onclick: () => {
+          if (s.sort.key === c.key) s.sort.dir *= -1;
+          else s.sort = { key: c.key, dir: 1 };
+          renderDashTable();
+        },
+      }, c.label, active ? el('span', { 'aria-hidden': 'true', text: s.sort.dir > 0 ? ' ▲' : ' ▼' }) : null));
+  }));
+
+  const body = rows.length
+    ? rows.map(p => el('tr', {
+      class: 'clickable',
+      tabindex: '0',
+      onclick: e => { if (!e.target.closest('a')) goProduct(p); },
+      onkeydown: e => { if (e.key === 'Enter') goProduct(p); },
+    }, DASH_COLS.map(c => c.cell(p))))
+    : [el('tr', {}, el('td', { colspan: DASH_COLS.length, class: 'empty', text: 'No products match.' }))];
+
+  dashUI.table.replaceChildren(
+    el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)));
+}
+
+/* ==========================================================================
+   Product page
+   ========================================================================== */
+
+function dataTable(headers, rows) {
+  return el('div', { class: 'table-wrap' },
+    el('table', { class: 'data' },
+      el('thead', {}, el('tr', {}, headers.map((h, i) =>
+        el('th', { class: i > 0 && h !== 'Competitor' && h !== 'Link' && h !== 'Checked' ? 'num' : '', text: h })))),
+      el('tbody', {}, rows)));
+}
+
+function competitorRows(comps, kind, todayMap) {
+  const out = new Map();
+  for (const c of comps) {
+    if (c.kind !== kind) continue;
+    out.set(String(c.id), { id: c.id, name: c.name, domain: c.domain || null, entry: null });
+  }
+  for (const [cid, e] of todayMap) {
+    const row = out.get(cid) || { id: e.competitor_id, name: e.name, domain: e.domain || null, entry: null };
+    row.entry = e;
+    out.set(cid, row);
+  }
+  return [...out.values()];
+}
+
+async function viewProduct(match, params) {
+  const id = decodeURIComponent(match[1]);
+  const day = params.get('day') || todayStr();
+  const data = await api(`/api/products/${encodeURIComponent(id)}?` + qs({ day }));
+  const product = data.product || {};
+  const comps = data.competitors || [];
+
+  // Today's rows only; if several, the last one wins.
+  const latestBy = rows => {
+    const m = new Map();
+    for (const r of rows || []) {
+      if (r.day && !sameDay(r.day, day)) continue;
+      m.set(String(r.competitor_id), r);
+    }
+    return m;
+  };
+  const ownToday = (data.own || []).filter(r => !r.day || sameDay(r.day, day));
+  const ownPrice = ownToday.length ? ownToday[ownToday.length - 1].price : null;
+  const hasOwn = ownPrice !== null && ownPrice !== undefined;
+
+  const webRows = competitorRows(comps, 'web', latestBy(data.web))
+    .filter(r => r.entry || r.domain);
+  const wlRows = competitorRows(comps, 'wholesale', latestBy(data.wholesale));
+
+  const diffCell = price => {
+    const d = diffPct(price, ownPrice);
+    if (d === null) return el('td', { class: 'num muted', text: '—' });
+    const tone = price < ownPrice ? 'bad' : 'good';
+    return el('td', { class: 'num' },
+      el('span', { class: `badge ${tone}`, title: 'Competitor price vs ours', text: pctText(d) }));
+  };
+
+  const webTr = r => {
+    const e = r.entry;
+    const price = e?.price;
+    const url = safeUrl(e?.url);
+    const btn = el('button', { type: 'button', class: 'btn ghost small' }, 'Check');
+    btn.addEventListener('click', () => checkOne(id, r, btn));
+    return el('tr', {},
+      el('td', {}, el('div', { text: r.name }), r.domain ? el('div', { class: 'muted small', text: r.domain }) : null),
+      el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
+      e && price !== null && price !== undefined ? diffCell(price) : el('td', { class: 'num muted', text: '—' }),
+      el('td', {}, url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: hostOf(url) }) : null),
+      el('td', {}, el('span', { class: 'muted small', text: e?.checked_at ? fmtWhen(e.checked_at) : 'never' })),
+      el('td', { class: 'num' }, btn));
+  };
+
+  const wlTr = r => {
+    const price = r.entry?.price;
+    return el('tr', {},
+      el('td', {}, r.name),
+      el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
+      price !== null && price !== undefined ? diffCell(price) : el('td', { class: 'num muted', text: '—' }));
+  };
+
+  const checkAllBtn = el('button', { type: 'button', class: 'btn' }, 'Check all websites');
+  checkAllBtn.addEventListener('click', () => checkAll(id, checkAllBtn));
+
+  // Price history for our own feed.
+  const hist = (data.own || [])
+    .slice()
+    .sort((a, b) => String(a.day).localeCompare(String(b.day)));
+  let prev = null;
+  const histRows = hist.map(r => {
+    const ch = prev === null || r.price === null || r.price === undefined ? null : r.price - prev;
+    prev = r.price;
+    return { day: String(r.day).slice(0, 10), price: r.price, ch };
+  }).reverse();
+
+  const dayInput = el('input', {
+    type: 'date',
+    value: day,
+    'aria-label': 'Day',
+    onchange: e => {
+      if (e.target.value) location.hash = `#/product/${encodeURIComponent(id)}?day=${e.target.value}`;
+    },
+  });
+
+  const meta = (label, value) => el('div', {},
+    el('dt', { text: label }),
+    el('dd', { text: value || '—' }));
+
+  return el('div', {},
+    el('a', { class: 'back', href: '#/', text: '← Dashboard' }),
+    el('section', { class: 'card-block' },
+      el('div', { class: 'header-row' },
+        el('div', {},
+          el('h1', { text: product.name || `Product #${id}` }),
+          el('dl', { class: 'meta' },
+            meta('Brand', product.brand),
+            meta('EAN', product.ean),
+            meta('MPN', product.mpn),
+            meta('SKU', product.sku))),
+        el('div', {},
+          el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput))),
+      el('div', { class: 'ours' },
+        el('div', { class: 'muted small', text: `Our price on ${day}` }),
+        el('div', { class: 'big', text: hasOwn ? money(ownPrice) : 'No price' }))),
+
+    el('section', { class: 'card-block' },
+      el('div', { class: 'section-head' },
+        el('h2', { text: 'Websites' }),
+        checkAllBtn),
+      webRows.length
+        ? dataTable(['Competitor', 'Price', 'vs ours', 'Link', 'Checked', ''], webRows.map(webTr))
+        : el('p', { class: 'muted', text: 'No web competitors with a domain yet. Add them on the Competitors page.' })),
+
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Wholesale competitors' }),
+      wlRows.length
+        ? dataTable(['Competitor', 'Price', 'vs ours'], wlRows.map(wlTr))
+        : el('p', { class: 'muted', text: 'No wholesale competitors yet.' })),
+
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Our price history' }),
+      histRows.length
+        ? dataTable(['Day', 'Price', 'Change'], histRows.map(h => el('tr', {},
+          el('td', { text: h.day }),
+          el('td', { class: 'num', text: money(h.price) }),
+          el('td', { class: 'num', text: h.ch === null ? '—' : `${h.ch > 0 ? '+' : ''}${money(h.ch)}` }))))
+        : el('p', { class: 'muted', text: 'No price history yet.' })));
+}
+
+async function checkOne(productId, comp, btn) {
+  btn.disabled = true;
+  btn.replaceChildren(spinner(), ' Checking…');
+  try {
+    const r = await api('/api/check', {
+      method: 'POST',
+      body: { product_id: numOrStr(productId), competitor_id: numOrStr(comp.id) },
+    });
+    if (r && r.error) throw new ApiError(String(r.error), r.tried);
+    notify('ok', `${comp.name}: ${money(r.price)}` +
+      (r.method ? ` (via ${r.method})` : '') +
+      (r.learned ? ' · recipe learned' : ''));
+  } catch (e) {
+    notify('error', `${comp.name}: ${e.message}`, e.details);
+  }
+  render();
+}
+
+async function checkAll(productId, btn) {
+  btn.disabled = true;
+  btn.replaceChildren(spinner(), ' Checking…');
+  try {
+    const r = await api('/api/check', { method: 'POST', body: { product_id: numOrStr(productId) } });
+    const results = r.results || [];
+    const failed = results.filter(x => x.error || x.price === null || x.price === undefined);
+    notify(failed.length ? 'warn' : 'ok',
+      `Checked ${results.length} websites: ${results.length - failed.length} priced, ${failed.length} failed.`,
+      results.map(x => `${x.name}: ${x.price !== null && x.price !== undefined ? money(x.price) : (x.error || 'no price found')}`));
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  render();
+}
+
+/* ==========================================================================
+   Upload
+   ========================================================================== */
+
+const FIELDS = [
+  ['ean', 'EAN / GTIN'],
+  ['mpn', 'MPN'],
+  ['sku', 'SKU'],
+  ['name', 'Name'],
+  ['brand', 'Brand'],
+  ['price', 'Price'],
+];
+
+// Guess rules, tried in priority order. Each column is used at most once.
+const RULES = {
+  ean: { tests: [/gtin|barcode|ean|\bupc/i], exclude: null },
+  mpn: { tests: [/\bmpn\b|manufacturer.?part|part.?(no|nr|number)|producer.?(code|part)|\bmodel\b/i], exclude: null },
+  sku: { tests: [/\bsku\b|article|artikel|\bart\.?\s*(nr|no)|item.?(no|nr|number)|product.?code|^id$|code/i], exclude: null },
+  name: { tests: [/title/i, /name|nazwa/i], exclude: /brand/i },
+  brand: { tests: [/brand|manufacturer|vendor|marka|producer/i], exclude: null },
+  price: { tests: [/^price$/i, /price|cena|pris|preis/i], exclude: /old|compare|rrp|msrp|list|regular|was/i },
+};
+
+function guessMapping(columns) {
+  const used = new Set();
+  const mapping = {};
+  for (const key of ['ean', 'mpn', 'sku', 'name', 'brand', 'price']) {
+    const rule = RULES[key];
+    mapping[key] = '';
+    for (const re of rule.tests) {
+      const col = columns.find(c => !used.has(c) && re.test(c) && !(rule.exclude && rule.exclude.test(c)));
+      if (col) {
+        mapping[key] = col;
+        used.add(col);
+        break;
+      }
+    }
+  }
+  return mapping;
+}
+
+const MAPPING_KEY = type => `itanalysis.mapping.${type}`;
+
+function loadSavedMapping(type) {
+  try {
+    const raw = localStorage.getItem(MAPPING_KEY(type));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveMapping(type, mapping) {
+  try {
+    localStorage.setItem(MAPPING_KEY(type), JSON.stringify(mapping));
+  } catch {
+    // Storage may be unavailable (private mode); mapping still works for this session.
+  }
+}
+
+// Saved mapping wins where its column exists in this file; the rest is guessed.
+function applyMapping() {
+  const u = state.upload;
+  const mapping = guessMapping(u.columns);
+  const saved = loadSavedMapping(u.type) || {};
+  for (const [key] of FIELDS) {
+    if (saved[key] && u.columns.includes(saved[key])) mapping[key] = saved[key];
+  }
+  u.mapping = mapping;
+}
+
+function countOutside(line, ch) {
+  let q = false;
+  let n = 0;
+  for (const c of line) {
+    if (c === '"') q = !q;
+    else if (!q && c === ch) n++;
+  }
+  return n;
+}
+
+function detectDelimiter(line) {
+  let best = ',';
+  let bestN = 0;
+  for (const d of [';', '\t', ',']) {
+    const n = countOutside(line, d);
+    if (n > bestN) { best = d; bestN = n; }
+  }
+  return best;
+}
+
+// Quote-aware splitter; handles "" escapes and newlines inside quoted fields.
+function parseDelimited(text, delim) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQ = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQ) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; }
+        else inQ = false;
+      } else field += c;
+    } else if (c === '"' && field === '') {
+      inQ = true;
+    } else if (c === delim) {
+      row.push(field);
+      field = '';
+    } else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += c;
+    }
+  }
+  if (field !== '' || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function uniqueHeaders(raw) {
+  const seen = new Map();
+  return raw.map((h, i) => {
+    const name = h.trim() || `column${i + 1}`;
+    const n = seen.get(name) || 0;
+    seen.set(name, n + 1);
+    return n ? `${name} (${n + 1})` : name;
+  });
+}
+
+function parseCsv(text) {
+  const firstLine = text.split(/\r?\n/).find(l => l.trim()) || '';
+  const delim = detectDelimiter(firstLine);
+  const rows = parseDelimited(text, delim).filter(r => r.some(c => c.trim() !== ''));
+  if (!rows.length) throw new Error('The file is empty.');
+  const columns = uniqueHeaders(rows[0]);
+  const records = rows.slice(1).map(r => {
+    const rec = {};
+    columns.forEach((h, i) => { rec[h] = (r[i] ?? '').trim(); });
+    return rec;
+  });
+  const label = delim === '\t' ? 'tab' : delim;
+  return { format: `CSV (${label} delimiter)`, columns, records };
+}
+
+function flatten(value, key, out) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [k, x] of Object.entries(value)) flatten(x, key ? `${key}.${k}` : k, out);
+  } else {
+    out[key || 'value'] = Array.isArray(value)
+      ? JSON.stringify(value)
+      : (value === null || value === undefined ? '' : String(value));
+  }
+  return out;
+}
+
+function findArray(obj, depth) {
+  if (depth > 3 || !obj || typeof obj !== 'object') return null;
+  if (Array.isArray(obj)) return obj;
+  const values = Object.values(obj);
+  const objArr = values.find(v => Array.isArray(v) && v.length && typeof v[0] === 'object');
+  if (objArr) return objArr;
+  for (const v of values) {
+    const found = findArray(v, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function unionColumns(records) {
+  const columns = [];
+  const seen = new Set();
+  for (const rec of records) {
+    for (const k of Object.keys(rec)) {
+      if (!seen.has(k)) { seen.add(k); columns.push(k); }
+    }
+  }
+  return columns;
+}
+
+function parseJson(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`Invalid JSON: ${e.message}`);
+  }
+  const arr = Array.isArray(data) ? data : findArray(data, 0);
+  if (!arr) throw new Error('No array of records found in the JSON.');
+  const records = arr.map(item => flatten(item, '', {}));
+  return { format: 'JSON', columns: unionColumns(records), records };
+}
+
+function parseXml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('Invalid XML.');
+
+  // Count repeated child elements that have structure of their own; the most frequent wins.
+  const all = Array.from(doc.getElementsByTagName('*'));
+  const counts = new Map();
+  for (const e of all) {
+    const kids = Array.from(e.children);
+    if (kids.length < 2) continue;
+    for (const c of kids) {
+      if (c.children.length || c.attributes.length) {
+        counts.set(c.localName, (counts.get(c.localName) || 0) + 1);
+      }
+    }
+  }
+  const preferred = /item|product|entry|offer|row|record|artikel|produkt|good/i;
+  let best = null;
+  let bestScore = -1;
+  for (const [name, n] of counts) {
+    const score = n + (preferred.test(name) ? 1e6 : 0);
+    if (score > bestScore) { best = name; bestScore = score; }
+  }
+  if (!best) throw new Error('No repeated record elements found in the XML.');
+
+  const records = all.filter(e => e.localName === best).map(e => {
+    const rec = {};
+    for (const a of Array.from(e.attributes)) rec[a.localName] = a.value;
+    for (const c of Array.from(e.children)) {
+      if (c.children.length) {
+        for (const g of Array.from(c.children)) rec[`${c.localName}.${g.localName}`] = g.textContent.trim();
+      } else {
+        rec[c.localName] = c.textContent.trim();
+      }
+    }
+    return rec;
+  });
+  return { format: `XML (<${best}> records)`, columns: unionColumns(records), records };
+}
+
+function parseFeed(text, filename) {
+  const clean = text.replace(/^﻿/, '');
+  const ext = (filename.split('.').pop() || '').toLowerCase();
+  const head = clean.trimStart();
+  if (ext === 'json' || (ext !== 'csv' && ext !== 'xml' && (head[0] === '[' || head[0] === '{'))) {
+    return parseJson(clean);
+  }
+  if (ext === 'xml' || (ext !== 'csv' && head[0] === '<')) return parseXml(clean);
+  return parseCsv(clean);
+}
+
+function parsePrice(s) {
+  if (s === null || s === undefined) return null;
+  let t = String(s).replace(/[\s ]/g, '').replace(/[^\d.,-]/g, '');
+  if (!t) return null;
+  if (/,\d{1,2}$/.test(t)) t = t.replace(/\./g, '').replace(',', '.');
+  else t = t.replace(/,/g, '');
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+function mapRows() {
+  const u = state.upload;
+  const get = (rec, key) => {
+    const col = u.mapping[key];
+    if (!col) return null;
+    const v = rec[col];
+    return v === null || v === undefined || String(v).trim() === '' ? null : String(v).trim();
+  };
+  return u.records.map(rec => ({
+    ean: get(rec, 'ean'),
+    mpn: get(rec, 'mpn'),
+    sku: get(rec, 'sku'),
+    name: get(rec, 'name'),
+    brand: get(rec, 'brand'),
+    price: parsePrice(get(rec, 'price')),
+  }));
+}
+
+async function viewUpload() {
+  const u = state.upload;
+  const root = el('div', {});
+  u.root = root;
+  try {
+    const list = await api('/api/competitors');
+    u.competitors = list.filter(c => c.kind === 'wholesale');
+  } catch (e) {
+    notify('error', `Could not load competitors: ${e.message}`, e.details);
+    u.competitors = [];
+  }
+  paintUpload();
+  return root;
+}
+
+function paintUpload() {
+  const u = state.upload;
+  const root = u.root;
+  if (!root) return;
+
+  const typeRadio = (value, label) => el('label', { class: 'radio' },
+    el('input', {
+      type: 'radio',
+      name: 'feed-type',
+      value,
+      checked: u.type === value,
+      onchange: () => {
+        u.type = value;
+        if (u.columns.length) applyMapping();
+        paintUpload();
+      },
+    }),
+    el('span', { text: label }));
+
+  const compSelect = u.type === 'wholesale'
+    ? el('div', { class: 'form-row' },
+      el('label', { class: 'field' },
+        el('span', { text: 'Competitor' }),
+        el('select', {
+          'aria-label': 'Wholesale competitor',
+          onchange: e => { u.competitorId = e.target.value; paintUpload(); },
+        },
+          el('option', { value: '', text: '— choose —' }),
+          u.competitors.map(c => el('option', {
+            value: String(c.id),
+            selected: String(c.id) === String(u.competitorId),
+            text: c.name,
+          })))),
+      el('form', {
+        class: 'inline-form',
+        onsubmit: e => { e.preventDefault(); addWholesaleQuick(e.currentTarget); },
+      },
+        el('input', { type: 'text', name: 'newName', placeholder: 'New competitor name', 'aria-label': 'New competitor name' }),
+        el('button', { type: 'submit', class: 'btn ghost' }, 'Add competitor')))
+    : null;
+
+  const fileInput = el('input', {
+    type: 'file',
+    accept: '.csv,.xml,.json',
+    onchange: e => onFile(e.target.files[0]),
+  });
+
+  const info = u.fileName
+    ? el('p', { class: 'muted', text: `${u.fileName}: ${u.records.length} records, ${u.columns.length} columns · ${u.format}` })
+    : el('p', { class: 'muted', text: 'Choose a .csv, .xml or .json file.' });
+
+  const feedBlock = el('section', { class: 'card-block' },
+    el('h2', { text: '1. Feed' }),
+    el('fieldset', { class: 'radios' },
+      el('legend', { text: 'Type' }),
+      typeRadio('own', 'Our feed'),
+      typeRadio('wholesale', 'Wholesale competitor')),
+    compSelect,
+    el('div', { class: 'form-row' },
+      el('label', { class: 'field' },
+        el('span', { text: 'Date' }),
+        el('input', {
+          type: 'date',
+          value: u.day,
+          onchange: e => { u.day = e.target.value || todayStr(); },
+        })),
+      el('label', { class: 'field grow' },
+        el('span', { text: 'File' }),
+        fileInput)),
+    info);
+
+  const blocks = [feedBlock];
+
+  if (u.records.length) {
+    const mapping = el('div', { class: 'mapping' }, FIELDS.map(([key, label]) =>
+      el('label', { class: 'field' },
+        el('span', { text: label }),
+        el('select', {
+          'aria-label': `${label} column`,
+          onchange: e => {
+            u.mapping[key] = e.target.value;
+            saveMapping(u.type, u.mapping);
+            paintUpload();
+          },
+        },
+          el('option', { value: '', text: '— none —' }),
+          u.columns.map(c => el('option', {
+            value: c,
+            selected: u.mapping[key] === c,
+            text: c,
+          }))))));
+
+    const mapped = mapRows();
+    const problems = [];
+    if (!u.mapping.price) problems.push('Choose a price column.');
+    if (!(u.mapping.ean || u.mapping.mpn || u.mapping.sku)) problems.push('Map at least one identifier (EAN, MPN or SKU).');
+    if (u.type === 'wholesale' && !u.competitorId) problems.push('Choose a wholesale competitor.');
+    const badPrices = mapped.filter(r => r.price === null).length;
+    if (u.mapping.price && badPrices) problems.push(`${badPrices} rows have no readable price and will be skipped by the server.`);
+
+    const preview = mapped.slice(0, 5);
+    const previewTable = dataTable(['EAN', 'MPN', 'SKU', 'Name', 'Brand', 'Price'], preview.map(r => el('tr', {},
+      el('td', { text: r.ean || '—' }),
+      el('td', { text: r.mpn || '—' }),
+      el('td', { text: r.sku || '—' }),
+      el('td', { text: r.name || '—' }),
+      el('td', { text: r.brand || '—' }),
+      el('td', { class: 'num', text: money(r.price) }))));
+
+    const uploadBtn = el('button', {
+      type: 'button',
+      class: 'btn',
+      disabled: u.busy || problems.length > 0,
+      onclick: () => doUpload(),
+    }, `Upload ${mapped.length} rows`);
+
+    blocks.push(
+      el('section', { class: 'card-block' },
+        el('h2', { text: '2. Map columns' }),
+        mapping,
+        problems.length ? el('div', { class: 'problems' }, el('ul', {}, problems.map(p => el('li', { text: p })))) : null),
+      el('section', { class: 'card-block' },
+        el('h2', { text: '3. Preview' }),
+        el('p', { class: 'muted small', text: 'First 5 rows as they will be uploaded.' }),
+        el('div', { class: 'preview-wrap' }, previewTable)),
+      el('section', { class: 'card-block' },
+        el('h2', { text: '4. Upload' }),
+        el('div', { class: 'actions' }, uploadBtn, u.progress ? el('span', { class: 'muted', role: 'status', text: u.progress }) : null)));
+  }
+
+  root.replaceChildren(el('h1', { text: 'Upload' }), ...blocks);
+}
+
+async function addWholesaleQuick(form) {
+  const u = state.upload;
+  const input = form.elements.newName;
+  const name = input.value.trim();
+  if (!name) {
+    notify('error', 'Enter a competitor name.');
+    return;
+  }
+  const btn = form.querySelector('button');
+  btn.disabled = true;
+  try {
+    await api('/api/competitors', { method: 'POST', body: { name, kind: 'wholesale' } });
+    const list = await api('/api/competitors');
+    u.competitors = list.filter(c => c.kind === 'wholesale');
+    const added = u.competitors.find(c => c.name === name);
+    if (added) u.competitorId = String(added.id);
+    notify('ok', `Added competitor “${name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  btn.disabled = false;
+  paintUpload();
+}
+
+async function onFile(file) {
+  const u = state.upload;
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = parseFeed(text, file.name);
+    u.fileName = file.name;
+    u.format = parsed.format;
+    u.columns = parsed.columns;
+    u.records = parsed.records;
+    u.progress = '';
+    applyMapping();
+  } catch (e) {
+    u.fileName = '';
+    u.format = '';
+    u.columns = [];
+    u.records = [];
+    notify('error', `Could not read ${file.name}: ${e.message}`);
+  }
+  paintUpload();
+}
+
+async function doUpload() {
+  const u = state.upload;
+  const rows = mapRows();
+  const totals = { ok: 0, skipped: 0, unmatched: 0 };
+  u.busy = true;
+  paintUpload();
+  try {
+    for (let i = 0; i < rows.length; i += 500) {
+      u.progress = `Uploading ${Math.min(i + 500, rows.length)} of ${rows.length}…`;
+      paintUpload();
+      const body = { kind: u.type, day: u.day, rows: rows.slice(i, i + 500) };
+      if (u.type === 'wholesale') body.competitor_id = numOrStr(u.competitorId);
+      const r = await api('/api/upload', { method: 'POST', body });
+      totals.ok += Number(r.ok) || 0;
+      totals.skipped += Number(r.skipped) || 0;
+      totals.unmatched += Number(r.unmatched) || 0;
+    }
+    u.progress = `Done: ${totals.ok} ok, ${totals.skipped} skipped, ${totals.unmatched} unmatched.`;
+    notify('ok', `Upload for ${u.day} finished.`, [u.progress]);
+  } catch (e) {
+    u.progress = `Stopped. ${totals.ok} ok, ${totals.skipped} skipped, ${totals.unmatched} unmatched so far.`;
+    notify('error', e.message, e.details);
+  } finally {
+    u.busy = false;
+    paintUpload();
+  }
+}
+
+/* ==========================================================================
+   Competitors
+   ========================================================================== */
+
+function prettyRecipe(recipe) {
+  if (!recipe) return '';
+  if (typeof recipe === 'string') {
+    try { return JSON.stringify(JSON.parse(recipe), null, 2); } catch { return recipe; }
+  }
+  return JSON.stringify(recipe, null, 2);
+}
+
+async function viewCompetitors() {
+  const list = await api('/api/competitors');
+  const wholesale = list.filter(c => c.kind === 'wholesale');
+  const web = list.filter(c => c.kind === 'web');
+  return el('div', {},
+    el('h1', { text: 'Competitors' }),
+    wholesaleSection(wholesale),
+    websiteSection(web));
+}
+
+async function deleteCompetitor(c) {
+  if (!confirm(`Delete “${c.name}”? This cannot be undone.`)) return;
+  try {
+    await api(`/api/competitors/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+    notify('ok', `Deleted “${c.name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  render();
+}
+
+async function addCompetitor(body) {
+  try {
+    await api('/api/competitors', { method: 'POST', body });
+    notify('ok', `Added “${body.name}”.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+  }
+  render();
+}
+
+function wholesaleSection(list) {
+  const nameIn = el('input', { type: 'text', name: 'name', placeholder: 'Competitor name', required: true, 'aria-label': 'New wholesale competitor name' });
+  return el('section', { class: 'card-block' },
+    el('h2', { text: 'Wholesale competitors' }),
+    list.length
+      ? el('ul', { class: 'list' }, list.map(c => el('li', {},
+        el('span', { text: c.name }),
+        el('button', { type: 'button', class: 'btn danger small', onclick: () => deleteCompetitor(c) }, 'Delete'))))
+      : el('p', { class: 'muted', text: 'None yet.' }),
+    el('form', {
+      class: 'inline-form',
+      onsubmit: e => {
+        e.preventDefault();
+        const name = nameIn.value.trim();
+        if (!name) { notify('error', 'Enter a name.'); return; }
+        addCompetitor({ name, kind: 'wholesale' });
+      },
+    }, nameIn, el('button', { type: 'submit', class: 'btn' }, 'Add')));
+}
+
+function websiteCard(c) {
+  const domainIn = el('input', { type: 'text', value: c.domain || '', placeholder: 'example.com', 'aria-label': `Domain for ${c.name}` });
+  const recipeIn = el('textarea', { rows: 6, spellcheck: 'false', 'aria-label': `Recipe for ${c.name}`, text: prettyRecipe(c.recipe) });
+  const msg = el('span', { class: 'recipe-msg muted', role: 'status' });
+  const saveBtn = el('button', { type: 'button', class: 'btn' }, 'Save');
+  saveBtn.addEventListener('click', async () => {
+    const raw = recipeIn.value.trim();
+    let recipe = null;
+    if (raw) {
+      try {
+        recipe = JSON.parse(raw);
+      } catch (e) {
+        msg.className = 'recipe-msg bad';
+        msg.textContent = `Recipe is not valid JSON: ${e.message}`;
+        return;
+      }
+      if (!recipe || typeof recipe !== 'object' || Array.isArray(recipe)) {
+        msg.className = 'recipe-msg bad';
+        msg.textContent = 'Recipe must be a JSON object.';
+        return;
+      }
+    }
+    saveBtn.disabled = true;
+    try {
+      await api(`/api/competitors/${encodeURIComponent(c.id)}`, {
+        method: 'PUT',
+        body: { domain: domainIn.value.trim() || null, recipe },
+      });
+      notify('ok', `Saved “${c.name}”.`);
+    } catch (e) {
+      notify('error', e.message, e.details);
+      saveBtn.disabled = false;
+      return;
+    }
+    render();
+  });
+
+  return el('article', { class: 'card-block' },
+    el('div', { class: 'section-head' },
+      el('h3', { text: c.name }),
+      el('button', { type: 'button', class: 'btn danger small', onclick: () => deleteCompetitor(c) }, 'Delete')),
+    el('label', { class: 'field' }, el('span', { text: 'Domain' }), domainIn),
+    el('label', { class: 'field' }, el('span', { text: 'Recipe (JSON)' }), recipeIn),
+    el('div', { class: 'actions' }, saveBtn, msg));
+}
+
+function websiteSection(list) {
+  const nameIn = el('input', { type: 'text', name: 'name', placeholder: 'Shop name', required: true, 'aria-label': 'New website name' });
+  const domainIn = el('input', { type: 'text', name: 'domain', placeholder: 'example.com', 'aria-label': 'New website domain' });
+  return el('section', { class: 'card-block' },
+    el('h2', { text: 'Websites' }),
+    el('div', { class: 'help' },
+      el('p', { text: 'Recipe fields (all optional):' }),
+      el('ul', {},
+        el('li', {}, el('code', { text: 'searchUrl' }), ' — search page URL with a ', el('code', { text: '{q}' }), ' placeholder.'),
+        el('li', {}, el('code', { text: 'linkPattern' }), ' — path substring that identifies product URLs, e.g. ', el('code', { text: '/product/' }), '.'),
+        el('li', {}, el('code', { text: 'method' }), ' — ', el('code', { text: 'jsonld' }), ', ', el('code', { text: 'meta' }), ' or ', el('code', { text: 'regex' }), '.'),
+        el('li', {}, el('code', { text: 'priceRegex' }), ' — regular expression with one capture group for the price; used when method is regex.')),
+      el('p', { text: 'The recipe is learned automatically after a successful check, so it can usually be left empty.' })),
+    list.length
+      ? list.map(websiteCard)
+      : el('p', { class: 'muted', text: 'No websites yet.' }),
+    el('form', {
+      class: 'inline-form',
+      onsubmit: e => {
+        e.preventDefault();
+        const name = nameIn.value.trim();
+        if (!name) { notify('error', 'Enter a name.'); return; }
+        addCompetitor({ name, kind: 'web', domain: domainIn.value.trim() || undefined });
+      },
+    }, nameIn, domainIn, el('button', { type: 'submit', class: 'btn' }, 'Add website')));
+}
+
+/* ==========================================================================
+   Start
+   ========================================================================== */
+
+render();
