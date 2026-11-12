@@ -3207,6 +3207,62 @@ async function lookupTarget(env, p, b) {
   return { kind: 'web', site: c, host: bareHost(c.domain), name: c.name };
 }
 
+// Without a search API key: the site's own search page (recipe searchUrl or the usual guesses), SKU first.
+// Product links found there become candidates. Paced and robots.txt-respecting; stops at the first term that finds any.
+const SITE_SEARCH_PAGES = 2;
+async function siteSearchResults(env, t, p) {
+  const fetchPage = await fetcherFor(env, t.site);
+  if (!fetchPage) return { results: [], note: `Could not reach ${t.host} (or it asked us to back off).` };
+  const recipe = t.site.recipe ? JSON.parse(t.site.recipe) : null;
+  const tpls = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => `https://${t.host}${s}`);
+  const terms = lookupIds(p).slice(0, 2);
+  const found = new Map();
+  let tried = 0;
+  for (const term of terms) {
+    for (const tpl of tpls) {
+      if (tried >= SITE_SEARCH_PAGES + (recipe?.searchUrl ? 0 : 2)) break;
+      tried++;
+      const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
+      const html = await fetchPage(searchUrl);
+      if (fetchPage.blockedUntil) return { results: [], note: `${t.name} asked us to back off; paused until ${fetchPage.blockedUntil}.` };
+      if (!html) continue;
+      const landed = fetchPage.lastUrl || searchUrl;
+      if (!isListingUrl(landed) && productPageVerdict(html, landed, p).ok) found.set(pageKey(landed), { url: landed, title: '', snippet: '' });
+      for (const l of productLinks(html, landed, recipe?.linkPattern, 30)) if (!isListingUrl(l)) found.set(pageKey(l), { url: l, title: '', snippet: '' });
+      if (found.size) break;
+    }
+    if (found.size) break;
+  }
+  const results = [...found.values()].slice(0, 8);
+  return { results, note: results.length ? `Read ${t.host}'s own search page (no search engine key is set).` : `${t.host}'s own search page showed no product links. Set a search key or paste a link.` };
+}
+
+// Reads up to 5 on-site product candidates (paced, robots.txt-aware) to add the page title, description,
+// price and SKU, so the match can be confirmed in the list without leaving the app.
+const ENRICH_MAX = 5;
+async function enrichResults(env, t, p, results) {
+  const host = `https://${t.host}`;
+  const todo = results.filter((r) => sameSite(r.url, host) && !isListingUrl(r.url)).slice(0, ENRICH_MAX);
+  if (!todo.length) return results;
+  const fetchPage = await fetcherFor(env, t.site);
+  if (!fetchPage) return results;
+  const recipe = t.site.recipe ? JSON.parse(t.site.recipe) : {};
+  for (const r of todo) {
+    const html = await fetchPage(r.url);
+    if (fetchPage.blockedUntil) break;
+    if (!html) { r.page = { error: 'page did not load' }; continue; }
+    const pf = productFromHtml(html);
+    const title = metaTag(html, 'og:title') || htmlText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').slice(0, 200);
+    const desc = metaTag(html, 'og:description') || metaTag(html, 'description');
+    const v = productPageVerdict(html, fetchPage.lastUrl || r.url, p);
+    const price = t.kind === 'web' ? priceFromHtml(html, recipe)?.price ?? pf.price ?? null : null;
+    if (title && !r.title) r.title = title;
+    if (desc && !r.snippet) r.snippet = htmlText(desc).slice(0, 300);
+    r.page = { title: title || null, price, sku: pf.sku || null, mpn: pf.mpn || null, gtin: pf.gtin || null, ok: v.ok, reason: v.ok ? null : v.reason };
+  }
+  return results;
+}
+
 // POST /api/lookup/search { productId, target: 'web'|'manufacturer', siteId?, q? }
 // -> { provider, query, queries, links, results: [{ url, title, snippet, onSite, listing, idMatch, takenBy, current }] }
 async function lookupSearch(env, request) {
@@ -3220,9 +3276,19 @@ async function lookupSearch(env, request) {
   const provider = searchProvider(env);
   const base = { provider, providerLabel: PROVIDER_LABEL[provider] || null, query: q, queries, links: searchLinks(q), host: t.host };
   // suggest: only the ready-made queries and links, no search is made
-  if (!provider || b.suggest === true) return json({ ...base, results: [] });
+  if (b.suggest === true) return json({ ...base, results: [] });
 
-  const { results } = await webSearch(env, q);
+  let results, source = 'engine', note = null;
+  if (provider) {
+    ({ results } = await webSearch(env, q));
+  } else {
+    // no API key: read the site's own search page (robots.txt + pacing) and list its product links
+    source = 'site';
+    const r = await siteSearchResults(env, t, p);
+    results = r.results;
+    note = r.note;
+  }
+  results = await enrichResults(env, t, p, results);
   const current = t.kind === 'web'
     ? await mappedPage(env, p.id, t.site.id)
     : await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE product_id = ?').bind(p.id).first();
@@ -3260,7 +3326,7 @@ async function lookupSearch(env, request) {
   // usable pages first, then the ones mentioning our identifier
   const score = (r) => (r.onSite && !r.listing && !r.takenBy ? 4 : 0) + (r.idInUrl ? 2 : 0) + (r.idMatch ? 1 : 0);
   out.sort((a, b2) => score(b2) - score(a));
-  return json({ ...base, results: out });
+  return json({ ...base, source, note, results: out });
 }
 
 // POST /api/lookup/check { productId, target, siteId?, url } -> reads that one page (robots.txt + pacing) and says
