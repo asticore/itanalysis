@@ -438,6 +438,10 @@ details.edit summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
 .feed-card .section-head h3 { margin: 0; overflow-wrap: anywhere; }
 .feed-url { display: block; margin: 6px 0; font-size: 0.85em; overflow-wrap: anywhere; color: var(--muted); }
 .feed-meta { margin: 12px 0; }
+.feed-url-row { margin: 6px 0; }
+.feed-url-row .feed-url { margin: 2px 0 0; }
+.feed-url-form { margin: 8px 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); }
+.feed-url-form input { width: 100%; box-sizing: border-box; }
 .feed-type { font-size: 0.75em; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--bg); white-space: nowrap; }
 .feed-type.wholesale { background: var(--warn-bg); }
 .feed-type.own { background: var(--good-bg); color: var(--good); }
