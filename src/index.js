@@ -95,7 +95,7 @@ async function dashboard(env, url) {
   const brand = clean(url.searchParams.get('brand'));
   const prods = await env.DB
     .prepare(
-      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, o.price AS own
+      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, o.price AS own
        FROM products p ${all ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2)
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
@@ -114,12 +114,25 @@ async function dashboard(env, url) {
   };
   const w = group(web.results), h = group(whole.results);
   // equivalents: prices of the other products in each product's group, same day
-  const [eqRows, ownDay, columns, custom] = await Promise.all([
+  const [eqRows, ownDay, columns, custom, pageRows, mfrPages, mfrBrands, webCount] = await Promise.all([
     env.DB.prepare('SELECT product_id, group_id FROM product_equivalents').all(),
     env.DB.prepare('SELECT product_id, price FROM own_prices WHERE day = ?').bind(day).all(),
     listColumns(env),
     customValues(env),
+    // indexed product pages per product, on websites that still have a domain
+    env.DB
+      .prepare(
+        `SELECT pp.product_id, COUNT(*) AS n FROM product_pages pp JOIN competitors c ON c.id = pp.competitor_id
+         WHERE c.kind = 'web' AND c.domain IS NOT NULL AND TRIM(c.domain) != '' GROUP BY pp.product_id`
+      )
+      .all(),
+    env.DB.prepare('SELECT product_id FROM manufacturer_pages').all(),
+    env.DB.prepare("SELECT LOWER(TRIM(brand)) AS b FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != ''").all(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM competitors WHERE ${WEB_WITH_DOMAIN}`).first(),
   ]);
+  const pagesBy = new Map(pageRows.results.map((r) => [r.product_id, r.n]));
+  const mfrPageSet = new Set(mfrPages.results.map((r) => r.product_id));
+  const mfrBrandSet = new Set(mfrBrands.results.map((r) => r.b));
   const groupBy = new Map(eqRows.results.map((r) => [r.product_id, r.group_id]));
   const members = new Map();
   for (const r of eqRows.results) (members.get(r.group_id) || members.set(r.group_id, []).get(r.group_id)).push(r.product_id);
@@ -135,10 +148,14 @@ async function dashboard(env, url) {
       wholesaleLow: lowest(others.flatMap((x) => h.get(x) || [])),
     };
   };
-  const out = prods.results.map((p) => {
+  const out = prods.results.map(({ description, ...p }) => {
     const ws = stats(w.get(p.id) || []), hs = stats(h.get(p.id) || []);
     return {
       ...p,
+      type: productType(description || p.name),
+      pages: pagesBy.get(p.id) || 0,
+      mfrPage: mfrPageSet.has(p.id),
+      mfrSite: !!p.brand && mfrBrandSet.has(p.brand.trim().toLowerCase()),
       web: ws, wholesale: hs,
       equiv: equivOf(p.id),
       custom: custom.get(p.id) || {},
@@ -148,7 +165,7 @@ async function dashboard(env, url) {
       wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
-  return json({ day, products: out, columns });
+  return json({ day, products: out, columns, webSites: webCount?.n || 0 });
 }
 
 const NO_BRAND = '(none)';
@@ -524,6 +541,118 @@ function productLinks(html, base, pattern, max = 5) {
   return [...links].slice(0, max);
 }
 
+// ---------- product page check: search results, categories, "featured" and other listing pages are never a SKU's page ----------
+// path segments that mark a listing anywhere in the path
+const LISTING_SEGMENT = /\/(search|searchresults?|catalogsearch|results?|product-tags?|product-keywords?|product-categor(y|ies)|product-brands?|categor(y|ies)|tags?|brands?|compare|wishlist|cart|checkout|account)(\/|$|\.|-results?)/i;
+// marketing / grouped listings: a path segment that starts with one of these words
+const LISTING_WORD = /\/(featured|specials?|deals?|on-?sale|sale|clearance|new-?arrivals?|new-?products|best-?sellers?|top-?sellers?|popular|trending|promotions?|promos?|offers?|hot-?deals?|bargains?|outlet|recommended)([-_/.]|$)/i;
+// a last segment that is a whole-shop listing
+const LISTING_LAST = /\/(shop|store|products?|collections?|all|index|list|listing|items?|range)\/?$/i;
+const LISTING_PARAMS = new Set(['q', 's', 'query', 'search', 'search_query', 'searchterm', 'searchtext', 'keyword', 'keywords', 'term', 'text', 'filter', 'filters', 'sort', 'sortby', 'orderby', 'order', 'dir', 'page', 'pagenumber', 'limit', 'cat', 'category', 'categoryid', 'manufacturer', 'brand', 'post_type', 'type']);
+
+// true when a url is a search / category / listing page, not a single product's page
+function isListingUrl(u) {
+  let x;
+  try { x = new URL(u); } catch { return true; }
+  const path = x.pathname.toLowerCase();
+  if (path === '/' || path === '') return true;
+  // shopify-style collection urls are product pages when they end in /products/<handle>
+  const productHandle = /\/products?\/[^/]+\/?$/i.test(path) && !LISTING_LAST.test(path);
+  if (/\/collections?\//i.test(path) && !productHandle) return true;
+  if (LISTING_SEGMENT.test(path) || LISTING_WORD.test(path) || LISTING_LAST.test(path)) return true;
+  for (const [k, v] of x.searchParams) {
+    const key = k.toLowerCase();
+    if (LISTING_PARAMS.has(key)) return true;
+    // opencart / php routes: index.php?route=product/search, product/category
+    if (key === 'route' && /search|category|manufacturer|special/i.test(v)) return true;
+  }
+  return false;
+}
+
+// json-ld blocks of a page, parsed (unparseable blocks are skipped)
+function jsonLdBlocks(html) {
+  const out = [];
+  for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { out.push(JSON.parse(m[1])); } catch {}
+  }
+  return out;
+}
+
+// what a page's structured data says it is. Products nested as variants of one product group count as one product.
+function pageShape(html) {
+  const shape = { products: 0, listed: 0, group: false, list: false, ids: [] };
+  const keys = new Set();
+  const typesOf = (o) => [].concat(o['@type'] || []).map(String);
+  // ctx: 'top' | 'variant' (variants, related / similar products) | 'list' (inside an ItemList)
+  const walk = (o, ctx) => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) return o.forEach((x) => walk(x, ctx));
+    const t = typesOf(o);
+    const isList = t.some((x) => /^(ItemList|OfferCatalog|SearchResultsPage|CollectionPage)$/i.test(x));
+    if (isList && ctx === 'top') shape.list = true;
+    if (t.some((x) => /^ProductGroup$/i.test(x)) && ctx === 'top') shape.group = true;
+    if (t.some((x) => /^(Product|IndividualProduct|ProductModel)$/i.test(x))) {
+      if (ctx === 'list') shape.listed++;
+      else if (ctx === 'top') {
+        const own = [];
+        for (const k of ['gtin', 'gtin14', 'gtin13', 'gtin12', 'gtin8', 'ean', 'mpn', 'sku', 'productID']) {
+          if (o[k] != null && typeof o[k] !== 'object') own.push({ k, v: String(o[k]) });
+        }
+        shape.ids.push(...own);
+        // the same product described twice (theme + plugin) counts once
+        keys.add(own.map((x) => alnum(x.v)).find(Boolean) || alnum(o.name) || `#${keys.size}`);
+        shape.products = keys.size;
+      }
+    }
+    for (const [k, v] of Object.entries(o)) {
+      let next = ctx;
+      if (isList && ctx === 'top') next = 'list';
+      if (/^(hasVariant|isVariantOf|isRelatedTo|isSimilarTo|isAccessoryOrSparePartFor|isConsumableFor|model)$/.test(k)) next = 'variant';
+      walk(v, next);
+    }
+  };
+  for (const b of jsonLdBlocks(html)) walk(b, 'top');
+  return shape;
+}
+
+const countMatches = (s, re) => (s.match(re) || []).length;
+
+// is this fetched page the single product page for p? -> { ok, reason }
+// Needs: a non-listing url, no listing markup, one of our identifiers on the page, no conflicting identifier,
+// and a product signal (Product structured data, og:type product, or our identifier in the url).
+function productPageVerdict(html, url, p) {
+  if (isListingUrl(url)) return { ok: false, reason: 'search, category or listing url' };
+  const shape = pageShape(html);
+  // a list of products with no single main product (a related-products list beside one product is fine)
+  if (shape.list && !shape.group && !shape.products) return { ok: false, reason: 'page is a product list' };
+  if (shape.products > 1 && !shape.group) return { ok: false, reason: `page lists ${shape.products} products` };
+  const microProducts = countMatches(html, /itemtype=["']https?:\/\/schema\.org\/Product["']/gi);
+  if (!shape.products && microProducts > 2) return { ok: false, reason: `page lists ${microProducts} products` };
+  const lower = html.toLowerCase();
+  const terms = [p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 3);
+  if (terms.length && !terms.some((t) => lower.includes(t.toLowerCase()))) return { ok: false, reason: 'page does not mention our identifier' };
+  // structured identifiers that clearly belong to another product
+  const ean = normGtin(p.ean), mpn = alnum(p.mpn);
+  const ours = new Set([p.mpn, p.sku].map(alnum).filter(Boolean));
+  if (ean) ours.add(ean);
+  let idMatch = false;
+  for (const { k, v } of shape.ids) {
+    const isGtin = /gtin|ean/i.test(k);
+    const val = isGtin ? normGtin(v) : alnum(v);
+    if (!val) continue;
+    if (ours.has(val)) idMatch = true;
+    else if (isGtin && ean && val !== ean) return { ok: false, reason: 'page barcode belongs to another product' };
+    else if (k === 'mpn' && mpn && val !== mpn) return { ok: false, reason: 'page part number belongs to another product' };
+  }
+  let path = '';
+  try { path = alnum(decodeURIComponent(new URL(url).pathname)); } catch {}
+  const idInUrl = [...ours].some((t) => t.length >= 4 && path.includes(t));
+  const og = /<meta[^>]+(?:property|name)=["']og:type["'][^>]+content=["'](?:og:)?product/i.test(html) ||
+    /<meta[^>]+content=["'](?:og:)?product["'][^>]+(?:property|name)=["']og:type["']/i.test(html);
+  if (shape.products || shape.group || og || microProducts === 1 || idInUrl || idMatch) return { ok: true };
+  return { ok: false, reason: 'no product page signals (structured data, og:type product or identifier in url)' };
+}
+
 // ---------- sitemap discovery ----------
 const SITEMAP_CAP = 50000;
 const MAX_CHILD_SITEMAPS = 15;
@@ -574,6 +703,14 @@ const stem = (t) => {
   return t;
 };
 const tokensOf = (s) => (s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+// the first product-type word in a description ("Logitech M185 Wireless Mouse" -> "mouse"), or null
+const productType = (text) => {
+  for (const t of tokensOf(text)) {
+    const st = stem(t);
+    if (PRODUCT_TYPES.has(st) || PRODUCT_TYPES.has(t)) return TYPE_ALIAS[st] || st;
+  }
+  return null;
+};
 const slugTokens = (url, title) => {
   let path = url;
   try { path = decodeURIComponent(new URL(url).pathname); } catch {}
@@ -982,6 +1119,7 @@ async function claimedByOthers(env, competitorId, productId, urls) {
 // store the product's page on this competitor; true when it is newly indexed
 async function claimPage(env, productId, competitorId, url, via) {
   const key = pageKey(url);
+  if (via !== 'manual' && isListingUrl(key)) return false; // a listing page is never a product's page
   const now = new Date().toISOString();
   const r = await env.DB
     .prepare('INSERT OR IGNORE INTO product_pages (product_id, competitor_id, url, found_via, last_ok_at) VALUES (?,?,?,?,?)')
@@ -1073,7 +1211,7 @@ async function crawlPlan(env, c, loose) {
   const picks = [];
   let ignored = 0;
   for (const r of rows) {
-    if (claimed.has(r.url) || NON_PRODUCT_URL.test(r.url)) { ignored++; continue; }
+    if (claimed.has(r.url) || NON_PRODUCT_URL.test(r.url) || isListingUrl(r.url)) { ignored++; continue; }
     const m = match(r.url, r.name);
     if (m && m.score >= min) picks.push({ ...r, score: m.score });
     else ignored++;
@@ -1206,7 +1344,7 @@ async function refreshPrices(env, competitorId, limit = 15) {
           await saveWebPrice(env, row.pid, c.id, price, url);
           if (hit?.spot) await rememberPriceSpot(env, c.id, hit.spot);
           // identifier-matched page: index it unless another product already owns it
-          if (!(await claimedByOthers(env, c.id, row.pid, [url])).size) await claimPage(env, row.pid, c.id, url, 'sitemap');
+          if (!isListingUrl(url) && !(await claimedByOthers(env, c.id, row.pid, [url])).size) await claimPage(env, row.pid, c.id, url, 'sitemap');
         }
         refreshed++;
       } catch (e) {
@@ -1297,7 +1435,13 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     };
 
     // 0. the page already indexed for this product: no searching
-    const mapped = await mappedPage(env, p.id, c.id);
+    let mapped = await mappedPage(env, p.id, c.id);
+    if (mapped && !mapped.manual && isListingUrl(mapped.url)) {
+      // indexed before listing pages were refused: forget it and look for the real product page
+      await unclaimPage(env, p.id, c.id);
+      tried.push(`${mapped.url}: a search / listing page, searching for the product page`);
+      mapped = null;
+    }
     if (mapped) {
       try {
         const page = await polite(mapped.url);
@@ -1309,9 +1453,14 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
           await unclaimPage(env, p.id, c.id);
           tried.push(`${mapped.url}: now redirects to ${page.url}, searching again`);
         } else {
+          const verdict = mapped.manual ? { ok: true } : productPageVerdict(page.html, land.url, p);
           const fallback = productFromHtml(page.html).price;
-          const hit = priceFromHtml(page.html, recipe, true) || (fallback != null ? { price: fallback, method: 'jsonld' } : null);
-          if (hit) {
+          const hit = !verdict.ok ? null
+            : priceFromHtml(page.html, recipe, true) || (fallback != null ? { price: fallback, method: 'jsonld' } : null);
+          if (!verdict.ok) {
+            await unclaimPage(env, p.id, c.id);
+            tried.push(`${land.url}: not this product's page (${verdict.reason}), searching again`);
+          } else if (hit) {
             const res = await found(hit.price, land.url, mapped.manual ? 'manual' : 'indexed', 'indexed', hit.spot);
             if (mapped.manual) {
               await env.DB
@@ -1320,8 +1469,9 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
                 .run();
             }
             return { ...res, ...(land.moved ? { redirectedFrom: mapped.url } : {}) };
+          } else {
+            return { error: 'indexed page found but it shows no price', url: land.url, tried: [land.url] };
           }
-          return { error: 'indexed page found but it shows no price', url: land.url, tried: [land.url] };
         }
       } catch (e) {
         if (e.blocked) throw e;
@@ -1341,7 +1491,8 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       .bind(c.id)
       .first();
     if (counts.total) {
-      const sp = await findSitePage(env, c.id, p);
+      let sp = await findSitePage(env, c.id, p);
+      if (sp && isListingUrl(sp.url)) sp = null;
       if (sp && sp.fetched_at?.slice(0, 10) === today()) {
         // already fetched today: reuse the stored price, never fetch again
         if (sp.last_price != null) return await found(sp.last_price, sp.url, 'sitemap-cached', 'sitemap');
@@ -1353,7 +1504,9 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
         try {
           const page = await polite(sp.url);
           const land = landing(sp.url, page.url);
-          const hit = land.gone ? null : priceFromHtml(page.html, recipe, true);
+          const verdict = land.gone ? { ok: false } : productPageVerdict(page.html, land.url, p);
+          if (!verdict.ok && !land.gone) tried.push(`${land.url}: not this product's page (${verdict.reason})`);
+          const hit = verdict.ok ? priceFromHtml(page.html, recipe, true) : null;
           await env.DB
             .prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?')
             .bind(hit?.price ?? null, new Date().toISOString(), sp.id)
@@ -1384,13 +1537,16 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
         const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
         try {
           const s = await polite(searchUrl);
-          // search page may itself be a product page (often a redirect to it)
-          let hit = priceFromHtml(s.html, recipe);
+          // the search may land straight on the product page (a redirect); a results page itself never counts
+          let hit = null;
           let pageUrl = s.url;
-          if (hit && s.html.includes(term) && (await claimedByOthers(env, c.id, p.id, [s.url])).size) hit = null;
-          if (!hit || !s.html.includes(term)) {
-            hit = null;
-            const links = productLinks(s.html, s.url, recipe?.linkPattern, 40);
+          if (s.html.includes(term) && productPageVerdict(s.html, s.url, p).ok &&
+            !(await claimedByOthers(env, c.id, p.id, [s.url])).size) {
+            hit = priceFromHtml(s.html, recipe, true);
+          }
+          if (!hit) {
+            // search, category and "featured" links are never opened
+            const links = productLinks(s.html, s.url, recipe?.linkPattern, 40).filter((l) => !isListingUrl(l));
             const taken = await claimedByOthers(env, c.id, p.id, links);
             const open = links.filter((l) => !taken.has(pageKey(l)));
             const free = likely(open).slice(0, 5);
@@ -1407,6 +1563,8 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
               if (!page.html.includes(term)) continue; // must mention our identifier
               const land = landing(link, page.url);
               if (land.gone) continue;
+              const verdict = productPageVerdict(page.html, land.url, p);
+              if (!verdict.ok) { tried.push(`${land.url}: skipped, ${verdict.reason}`); continue; }
               hit = priceFromHtml(page.html, recipe, true);
               if (hit) { pageUrl = land.url; break; }
             }
@@ -1581,17 +1739,21 @@ async function findAnySitePage(env, p) {
 }
 
 // a paced, robots-aware fetcher for one competitor; resolves to html or null (never throws)
-async function fetcherFor(env, c) {
+// waitFirst paces the first request too (bulk runs, where one call follows another for the same site).
+// fetchPage.lastUrl is where the last successful fetch ended up after redirects.
+async function fetcherFor(env, c, waitFirst = false) {
   if (!c?.domain || activeBlock(c)) return null;
   try {
     const robots = await loadRobots(env, c, baseOf(c));
-    const pace = throttle(robots);
+    const pace = throttle(robots, waitFirst);
     let stopped = false;
     const fetchPage = async (url) => {
       if (stopped || !allowed(robots, url)) return null;
       await pace();
       try {
-        return (await get(env, url)).html;
+        const page = await get(env, url);
+        fetchPage.lastUrl = page.url || url;
+        return page.html;
       } catch (e) {
         if (e.blocked) {
           stopped = true;
@@ -1608,8 +1770,8 @@ async function fetcherFor(env, c) {
   }
 }
 
-// same search guesses as checkPrice; a search page counts only if it is itself a product page
-async function findOnCompetitor(env, c, term) {
+// same search guesses as checkPrice; a search page counts only if it landed on the product page itself
+async function findOnCompetitor(env, c, term, p) {
   const fetchPage = await fetcherFor(env, c);
   if (!fetchPage) return null;
   const recipe = c.recipe ? JSON.parse(c.recipe) : null;
@@ -1618,10 +1780,11 @@ async function findOnCompetitor(env, c, term) {
     const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
     const html = await fetchPage(searchUrl);
     if (!html) continue;
-    if (html.includes(term) && /"@type"\s*:\s*\[?\s*"Product"/.test(html)) return { url: searchUrl, html };
-    for (const link of productLinks(html, searchUrl, recipe?.linkPattern)) {
+    const landed = fetchPage.lastUrl;
+    if (html.includes(term) && productPageVerdict(html, landed, p).ok) return { url: landed, html };
+    for (const link of productLinks(html, landed, recipe?.linkPattern, 20).filter((l) => !isListingUrl(l)).slice(0, 5)) {
       const page = await fetchPage(link);
-      if (page && page.includes(term)) return { url: link, html: page };
+      if (page && page.includes(term) && productPageVerdict(page, fetchPage.lastUrl, p).ok) return { url: fetchPage.lastUrl, html: page };
     }
   }
   return null;
@@ -1723,7 +1886,7 @@ async function enrichProduct(env, productId) {
   // 1. a stored page from any competitor carrying one of our identifiers
   let page = null;
   const sp = await findAnySitePage(env, p);
-  if (sp) {
+  if (sp && !isListingUrl(sp.url)) {
     const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(sp.competitor_id).first();
     const fetchPage = await fetcherFor(env, c);
     const html = fetchPage ? await fetchPage(sp.url) : null;
@@ -1735,7 +1898,7 @@ async function enrichProduct(env, productId) {
       .prepare(`SELECT * FROM competitors WHERE ${WEB_WITH_DOMAIN} ORDER BY id LIMIT 5`)
       .all()).results;
     for (const c of webs) {
-      page = await findOnCompetitor(env, c, term);
+      page = await findOnCompetitor(env, c, term, p);
       if (page) break;
     }
   }
@@ -1791,8 +1954,33 @@ async function ensureExtraTables(env) {
          value TEXT NOT NULL,
          PRIMARY KEY (product_id, column_id))`,
       'CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)',
+      // products a manufacturer lookup did not find, so a bulk index skips them for a while
+      `CREATE TABLE IF NOT EXISTS manufacturer_misses (
+         product_id INTEGER PRIMARY KEY REFERENCES products(id),
+         manufacturer_id INTEGER NOT NULL,
+         tried_at TEXT NOT NULL)`,
     ].map((q) => env.DB.prepare(q))
   );
+  await dropListingPages(env);
+}
+
+// one-off: pages found automatically before listing pages were refused (search results, "featured", categories)
+// are forgotten so the next pull finds the real product page. Manually set pages are kept.
+async function dropListingPages(env) {
+  const KEY = 'listing_pages_dropped_v1';
+  if (await env.DB.prepare('SELECT 1 FROM app_settings WHERE key = ?').bind(KEY).first()) return;
+  const [pp, mp] = await Promise.all([
+    env.DB.prepare('SELECT product_id, competitor_id, url FROM product_pages WHERE manual = 0').all(),
+    env.DB.prepare('SELECT product_id, url FROM manufacturer_pages').all(),
+  ]);
+  const stmts = [
+    ...pp.results.filter((r) => isListingUrl(r.url)).map((r) =>
+      env.DB.prepare('DELETE FROM product_pages WHERE product_id = ? AND competitor_id = ? AND manual = 0').bind(r.product_id, r.competitor_id)),
+    ...mp.results.filter((r) => isListingUrl(r.url)).map((r) =>
+      env.DB.prepare('DELETE FROM manufacturer_pages WHERE product_id = ?').bind(r.product_id)),
+  ];
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  await env.DB.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)').bind(KEY, String(stmts.length)).run();
 }
 
 const lowest = (arr) => {
@@ -2051,6 +2239,193 @@ async function deleteManufacturer(env, id) {
   return json({ ok: true });
 }
 
+// ---------- bulk manufacturer indexing (driven from the browser, one product at a time per site) ----------
+const MISS_RETRY_DAYS = 7;
+
+// products whose brand has a manufacturer website and whose page there is not indexed yet, grouped by manufacturer.
+// Products the site did not have in the last 7 days are left out unless retry=1.
+async function manufacturerPending(env, url) {
+  const retry = url.searchParams.get('retry') === '1';
+  const since = new Date(Date.now() - MISS_RETRY_DAYS * 86400000).toISOString();
+  const [rows, mfrs, done, missed] = await Promise.all([
+    env.DB
+      .prepare(
+        `SELECT p.id, p.sku, p.mpn, p.ean, m.id AS manufacturer_id
+         FROM products p JOIN manufacturers m ON TRIM(p.brand) = m.brand
+         WHERE m.domain IS NOT NULL AND TRIM(m.domain) != ''
+           AND (p.sku IS NOT NULL OR p.mpn IS NOT NULL OR p.ean IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM manufacturer_pages mp WHERE mp.product_id = p.id AND mp.manufacturer_id = m.id)
+           AND (?1 = 1 OR NOT EXISTS (SELECT 1 FROM manufacturer_misses x WHERE x.product_id = p.id AND x.tried_at > ?2))
+         ORDER BY m.id, p.id`
+      )
+      .bind(retry ? 1 : 0, since)
+      .all(),
+    env.DB.prepare("SELECT * FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != '' ORDER BY brand COLLATE NOCASE").all(),
+    env.DB.prepare('SELECT manufacturer_id, COUNT(*) AS n FROM manufacturer_pages GROUP BY manufacturer_id').all(),
+    env.DB.prepare('SELECT manufacturer_id, COUNT(*) AS n FROM manufacturer_misses WHERE tried_at > ? GROUP BY manufacturer_id').bind(since).all(),
+  ]);
+  const doneBy = new Map(done.results.map((r) => [r.manufacturer_id, r.n]));
+  const missBy = new Map(missed.results.map((r) => [r.manufacturer_id, r.n]));
+  const byMfr = new Map();
+  for (const r of rows.results) (byMfr.get(r.manufacturer_id) || byMfr.set(r.manufacturer_id, []).get(r.manufacturer_id)).push(r.id);
+  return json({
+    retryDays: MISS_RETRY_DAYS,
+    manufacturers: mfrs.results.map((m) => ({
+      id: m.id, brand: m.brand, domain: m.domain, blockedUntil: activeBlock(m),
+      indexed: doneBy.get(m.id) || 0,
+      recentMisses: missBy.get(m.id) || 0,
+      pending: byMfr.get(m.id) || [],
+    })),
+  });
+}
+
+// ---------- bulk import of website domains (manufacturers or retail competitor websites) ----------
+const IMPORT_MAX_LINES = 1000;
+const URLISH = /(?:https?:\/\/)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d+)?(?:\/[^\s,;|"'<>]*)?/i;
+const SECOND_LEVEL = new Set(['com', 'net', 'org', 'co', 'gov', 'edu', 'ac', 'id', 'asn', 'ltd', 'plc', 'or', 'ne']);
+
+// "https://www.Logitech.com/en-au/products" -> host "www.logitech.com" (the path is dropped)
+function normalHost(raw) {
+  const m = String(raw || '').match(URLISH);
+  if (!m) return null;
+  try {
+    const u = new URL(/^https?:\/\//i.test(m[0]) ? m[0] : `https://${m[0]}`);
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    return host.includes('.') ? host : null;
+  } catch {
+    return null;
+  }
+}
+
+// the name part of a host: "global.dell.com" -> "dell", "www.umart.com.au" -> "umart"
+function siteLabel(host) {
+  const parts = hostKey(host).split('.');
+  let cut = 1;
+  if (parts.length >= 3 && parts[parts.length - 1].length === 2 && SECOND_LEVEL.has(parts[parts.length - 2])) cut = 2;
+  const rest = parts.slice(0, parts.length - cut);
+  return rest[rest.length - 1] || parts[0];
+}
+const titleCase = (s) => s.replace(/(^|[-\s])([a-z])/g, (_, a, b) => a + b.toUpperCase());
+
+// one entry per line: "url", "name, url" or "url, name" (comma, tab, semicolon or | between them)
+function parseImportLines(text) {
+  const out = [];
+  for (const raw of String(text || '').split(/\r?\n/).slice(0, IMPORT_MAX_LINES)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cells = line.split(/[,\t;|]/).map((c) => c.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+    const urlCell = cells.find((c) => normalHost(c) && !/\s/.test(c)) || cells.find((c) => normalHost(c));
+    const host = urlCell ? normalHost(urlCell) : null;
+    const name = cells.filter((c) => c !== urlCell).join(' ').trim() || null;
+    out.push({ line, host, name });
+  }
+  return out;
+}
+
+// body: { target: 'manufacturers' | 'web', text, dryRun?, replace? }
+// replace: a manufacturer brand that already has a different website gets the imported one
+async function importDomains(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const target = b.target === 'web' ? 'web' : b.target === 'manufacturers' ? 'manufacturers' : null;
+  if (!target) return json({ error: "target must be 'manufacturers' or 'web'" }, 400);
+  const entries = parseImportLines(b.text);
+  if (!entries.length) return json({ error: 'Paste at least one website address.' }, 400);
+  const dry = b.dryRun === true, replace = b.replace === true;
+  const rows = [];
+  const seen = new Set();
+  const stmts = [];
+
+  if (target === 'manufacturers') {
+    const [mfrs, brandRows] = await Promise.all([
+      env.DB.prepare('SELECT id, brand, domain FROM manufacturers').all(),
+      env.DB.prepare("SELECT TRIM(brand) AS brand, COUNT(*) AS n FROM products WHERE brand IS NOT NULL AND TRIM(brand) != '' GROUP BY TRIM(brand) COLLATE NOCASE").all(),
+    ]);
+    const byHost = new Map(), byBrand = new Map();
+    for (const m of mfrs.results) {
+      byBrand.set(m.brand.toLowerCase(), m);
+      const h = normalHost(m.domain);
+      if (h) byHost.set(hostKey(h), m);
+    }
+    const brands = brandRows.results.map((r) => ({ brand: r.brand, key: alnum(r.brand), n: r.n }));
+    // the product brand a site belongs to: exact name match, then a brand starting with the site name ("hp" -> "HP Inc")
+    const brandFor = (label) => {
+      const key = alnum(label);
+      return brands.find((x) => x.key === key) ||
+        brands.filter((x) => key.length >= 2 && x.key.startsWith(key)).sort((a, z) => z.n - a.n)[0] ||
+        brands.filter((x) => x.key.length >= 3 && key.startsWith(x.key)).sort((a, z) => z.key.length - a.key.length)[0] || null;
+    };
+    for (const e of entries) {
+      const row = { line: e.line, domain: e.host, name: null, action: 'skip', note: null };
+      rows.push(row);
+      if (!e.host) { row.note = 'no website address found on this line'; continue; }
+      const k = hostKey(e.host);
+      if (seen.has(k)) { row.note = 'listed twice'; continue; }
+      seen.add(k);
+      const fromName = e.name ? brands.find((x) => x.key === alnum(e.name)) : null;
+      const guess = fromName || (e.name ? null : brandFor(siteLabel(e.host)));
+      row.name = e.name ? (fromName?.brand || e.name) : guess?.brand || titleCase(siteLabel(e.host));
+      row.products = guess?.n || 0;
+      if (!guess) row.note = 'no products with this brand yet';
+      const sameHost = byHost.get(k);
+      if (sameHost) {
+        row.note = `already saved for ${sameHost.brand}`;
+        continue;
+      }
+      const sameBrand = byBrand.get(row.name.toLowerCase());
+      if (sameBrand && clean(sameBrand.domain) && !replace) {
+        row.note = `${sameBrand.brand} already has ${sameBrand.domain} (tick "replace" to use this one)`;
+        continue;
+      }
+      if (sameBrand) {
+        row.action = 'update';
+        stmts.push(env.DB.prepare('UPDATE manufacturers SET domain = ?, recipe = NULL WHERE id = ?').bind(e.host, sameBrand.id));
+      } else {
+        row.action = 'add';
+        byBrand.set(row.name.toLowerCase(), { brand: row.name, domain: e.host });
+        stmts.push(env.DB.prepare('INSERT INTO manufacturers (brand, domain) VALUES (?, ?)').bind(row.name, e.host));
+      }
+    }
+  } else {
+    const comps = (await env.DB.prepare("SELECT id, name, domain FROM competitors WHERE kind = 'web'").all()).results;
+    const byHost = new Map(), byName = new Map();
+    for (const c of comps) {
+      byName.set(c.name.toLowerCase(), c);
+      const h = normalHost(c.domain);
+      if (h) byHost.set(hostKey(h), c);
+    }
+    for (const e of entries) {
+      const row = { line: e.line, domain: e.host, name: null, action: 'skip', note: null };
+      rows.push(row);
+      if (!e.host) { row.note = 'no website address found on this line'; continue; }
+      const k = hostKey(e.host);
+      if (seen.has(k)) { row.note = 'listed twice'; continue; }
+      seen.add(k);
+      const same = byHost.get(k);
+      if (same) { row.name = same.name; row.note = `already saved as ${same.name}`; continue; }
+      let name = e.name || titleCase(siteLabel(e.host));
+      const named = byName.get(name.toLowerCase());
+      if (named && !clean(named.domain)) {
+        row.name = named.name;
+        row.action = 'update';
+        stmts.push(env.DB.prepare('UPDATE competitors SET domain = ? WHERE id = ?').bind(e.host, named.id));
+        byHost.set(k, named);
+        continue;
+      }
+      if (named) name = hostKey(e.host); // that name is taken by another site: use the address as the name
+      if (byName.has(name.toLowerCase())) { row.name = name; row.note = 'name already used'; continue; }
+      row.name = name;
+      row.action = 'add';
+      byName.set(name.toLowerCase(), { name, domain: e.host });
+      byHost.set(k, { name });
+      stmts.push(env.DB.prepare("INSERT INTO competitors (name, kind, domain) VALUES (?, 'web', ?)").bind(name, e.host));
+    }
+  }
+
+  if (!dry) for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  const count = (a) => rows.filter((r) => r.action === a).length;
+  return json({ target, dryRun: dry, added: count('add'), updated: count('update'), skipped: count('skip'), rows });
+}
+
 const manufacturerFor = (env, brand) =>
   brand ? env.DB.prepare('SELECT * FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand.trim()).first() : null;
 
@@ -2082,7 +2457,9 @@ async function manufacturerLookup(env, productId, request) {
   const paused = activeBlock(m);
   if (paused) return json({ error: `${brand} site is paused until ${paused} (it asked us to back off).`, blocked: true, until: paused }, 409);
 
-  const fetchPage = await fetcherFor(env, m);
+  // bulk: paced from the first request (calls follow each other for the same site); the product's misses are recorded
+  const bulk = b.bulk === true;
+  const fetchPage = await fetcherFor(env, m, bulk);
   if (!fetchPage) {
     const now = await env.DB.prepare('SELECT recipe FROM manufacturers WHERE id = ?').bind(m.id).first();
     const until = activeBlock(now || {});
@@ -2101,6 +2478,12 @@ async function manufacturerLookup(env, productId, request) {
     tried.push(html ? url : `${url} (no page)`);
     return html;
   };
+  // a page only counts when it is this product's own page, never a search, category or "featured" listing
+  const productPage = (html, url) => {
+    const v = productPageVerdict(html, url, p);
+    if (!v.ok) tried.push(`${url}: skipped, ${v.reason}`);
+    return v.ok;
+  };
 
   let page = null, via = null, learned = null;
   const terms = [...new Set([p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 3))].slice(0, 2);
@@ -2115,7 +2498,7 @@ async function manufacturerLookup(env, productId, request) {
       .prepare('SELECT url FROM manufacturer_pages WHERE product_id = ? AND manufacturer_id = ?')
       .bind(productId, m.id)
       .first();
-    if (stored) {
+    if (stored && !isListingUrl(stored.url)) {
       const html = await read(stored.url);
       if (html) { page = { url: stored.url, html }; via = 'stored'; }
     }
@@ -2127,14 +2510,17 @@ async function manufacturerLookup(env, productId, request) {
           const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
           const html = await read(searchUrl);
           if (!html) continue;
-          if (hasTerm(html, term) && /"@type"\s*:\s*\[?\s*"Product"/.test(html)) {
-            page = { url: searchUrl, html }; via = 'search'; learned = tpl;
+          const landed = fetchPage.lastUrl || searchUrl;
+          // a search that redirects straight to the product page
+          if (hasTerm(html, term) && productPage(html, landed)) {
+            page = { url: landed, html }; via = 'search'; learned = tpl;
             break search;
           }
-          for (const link of productLinks(html, searchUrl, recipe.linkPattern)) {
+          const links = productLinks(html, landed, recipe.linkPattern, 20).filter((l) => !isListingUrl(l)).slice(0, 5);
+          for (const link of links) {
             const ph = await read(link);
-            if (ph && hasTerm(ph, term)) {
-              page = { url: link, html: ph }; via = 'search'; learned = tpl;
+            if (ph && hasTerm(ph, term) && productPage(ph, fetchPage.lastUrl || link)) {
+              page = { url: fetchPage.lastUrl || link, html: ph }; via = 'search'; learned = tpl;
               break search;
             }
           }
@@ -2145,6 +2531,13 @@ async function manufacturerLookup(env, productId, request) {
 
   if (!page) {
     const until = fetchPage.blockedUntil;
+    // remembered so a bulk index does not ask the site again for a while
+    if (!until) {
+      await env.DB
+        .prepare('INSERT OR REPLACE INTO manufacturer_misses (product_id, manufacturer_id, tried_at) VALUES (?, ?, ?)')
+        .bind(p.id, m.id, new Date().toISOString())
+        .run();
+    }
     return json(
       {
         error: until
@@ -2186,6 +2579,7 @@ async function manufacturerLookup(env, productId, request) {
     env.DB
       .prepare('INSERT OR REPLACE INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at) VALUES (?, ?, ?, ?)')
       .bind(p.id, m.id, page.url, now),
+    env.DB.prepare('DELETE FROM manufacturer_misses WHERE product_id = ?').bind(p.id),
   ];
   if (learned && !JSON.parse(m.recipe || '{}').searchUrl) {
     const recipe = { ...JSON.parse(m.recipe || '{}'), searchUrl: learned };
@@ -2694,6 +3088,8 @@ export default {
       if ((m = path.match(/^\/api\/settings\/([a-z_]+)$/)) && method === 'GET') return await getSetting(env, m[1]);
       if ((m = path.match(/^\/api\/settings\/([a-z_]+)$/)) && method === 'PUT') return await putSetting(env, m[1], request);
       if (path === '/api/manufacturers' && method === 'GET') return await listManufacturers(env);
+      if (path === '/api/manufacturers/pending' && method === 'GET') return await manufacturerPending(env, url);
+      if (path === '/api/import/domains' && method === 'POST') return await importDomains(env, request);
       if (path === '/api/manufacturers' && method === 'POST') return await createManufacturer(env, request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'PUT') return await updateManufacturer(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'DELETE') return await deleteManufacturer(env, +m[1]);
@@ -2769,29 +3165,5 @@ export default {
       return json({ error: String(e.message || e) }, e.userError ? 400 : 500);
     }
   },
-
-  // every enabled feed, sequentially: own feeds first, then wholesale
-  async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          const feeds = (
-            await env.DB
-              .prepare("SELECT * FROM feed_sources WHERE enabled = 1 ORDER BY CASE kind WHEN 'own' THEN 0 ELSE 1 END, id")
-              .all()
-          ).results;
-          for (const f of feeds) {
-            try {
-              const r = await pullFeed(env, f);
-              console.log(`feed ${f.id}: ${r.status}`);
-            } catch (e) {
-              console.error(`feed ${f.id}: ${safeError(e)}`);
-            }
-          }
-        } catch (e) {
-          console.error(`feeds: ${safeError(e)}`);
-        }
-      })()
-    );
-  },
+  // no scheduled handler: feeds and websites are only fetched when the user presses a button
 };

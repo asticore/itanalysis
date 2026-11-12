@@ -12,5 +12,7 @@ binding = "DB"
 database_name = "itanalysis"
 database_id = "9eda59c7-4859-4d02-b55a-11cb0bfaed51"
 
+# No cron triggers: feeds and websites are only fetched when the user presses a button.
+# The empty list removes any cron trigger left on the deployed Worker.
 [triggers]
-crons = ["0 17 * * *"]   # daily 17:00 UTC (early morning Australia/Sydney)
+crons = []

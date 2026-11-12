@@ -161,6 +161,20 @@ function notify(kind, text, details) {
    State
    ========================================================================== */
 
+// dashboard filters applied in the browser to the loaded products ('' = any)
+const EMPTY_FILTERS = {
+  undercut: '',   // '' | either | web | wholesale | none
+  type: '',       // product type word from the description, or '(none)'
+  web: '',        // '' | yes | no   website price today
+  wholesale: '',  // '' | yes | no   wholesale price today
+  own: '',        // '' | yes | no   our price today
+  equiv: '',      // '' | yes | no   has equivalent products
+  pages: '',      // '' | none | some | all   indexed product pages on retail websites
+  mfr: '',        // '' | page | nopage | nosite
+  min: '',        // our price from
+  max: '',        // our price to
+};
+
 const state = {
   authed: null,      // null until /api/session answers
   configured: true,
@@ -170,8 +184,8 @@ const state = {
     brand: '',
     brands: null,
     noBrandValue: '(none)',
-    onlyUndercut: false,
     includeNoPrice: false,
+    filters: { ...EMPTY_FILTERS },
     sort: { key: 'name', dir: 1 },
     products: [],
     columns: [],       // custom columns: [{ id, label }]
@@ -215,18 +229,28 @@ const pull = {
    Routing
    ========================================================================== */
 
+// old page links (bookmarks) land on the matching References tab, or the dashboard with Add product open
+const moveTo = (hash, then) => () => {
+  if (then) then();
+  location.replace(hash);
+  return el('p', { class: 'muted', text: 'Loading…' });
+};
+
 const ROUTES = [
   { test: /^\/?$/, nav: 'dashboard', view: viewDashboard },
   { test: /^\/product\/([^/]+)$/, nav: 'dashboard', view: viewProduct },
-  { test: /^\/upload$/, nav: 'upload', view: viewUpload },
-  { test: /^\/competitors$/, nav: 'competitors', view: viewCompetitors },
-  { test: /^\/feeds$/, nav: 'feeds', view: viewFeeds },
-  { test: /^\/add$/, nav: 'add', view: viewAdd },
+  { test: /^\/references$/, nav: 'references', view: viewReferences },
+  { test: /^\/upload$/, nav: 'references', view: moveTo('#/references?tab=feeds') },
+  { test: /^\/feeds$/, nav: 'references', view: moveTo('#/references?tab=feeds') },
+  { test: /^\/competitors$/, nav: 'references', view: moveTo('#/references?tab=retail') },
+  { test: /^\/add$/, nav: 'dashboard', view: moveTo('#/', () => { openAddOnDashboard = true; }) },
 ];
 
 let renderSeq = 0;
 // Message to show on the next page after a hash change (e.g. after adding a product).
 let flash = null;
+// set by the old #/add link: the dashboard opens the Add product popup once
+let openAddOnDashboard = false;
 
 function parseHash() {
   const raw = location.hash.replace(/^#/, '');
@@ -270,6 +294,7 @@ async function render() {
 }
 
 window.addEventListener('hashchange', () => {
+  closeAddProduct();
   alerts.length = 0;
   if (flash) {
     const f = flash;
@@ -566,16 +591,6 @@ function viewDashboard() {
       loadDashboard();
     }, 300),
   });
-  const toggle = el('button', {
-    type: 'button',
-    class: 'toggle',
-    'aria-pressed': s.onlyUndercut,
-    onclick: e => {
-      s.onlyUndercut = !s.onlyUndercut;
-      e.currentTarget.setAttribute('aria-pressed', String(s.onlyUndercut));
-      renderDashTable();
-    },
-  }, 'Only undercut');
 
   const brandSelect = el('select', {
     'aria-label': 'Brand',
@@ -586,18 +601,21 @@ function viewDashboard() {
   const table = el('div', { class: 'table-wrap' });
   const bulk = el('section', { class: 'card-block bulk', 'aria-label': 'Bulk website price pull' });
   const picker = el('div', { class: 'col-picker-wrap' });
-  dashUI = { cards, table, brandSelect, bulk, picker, pickerOpen: false };
+  const filters = el('div', { class: 'filters', role: 'group', 'aria-label': 'Filters' });
+  dashUI = { cards, table, brandSelect, bulk, picker, filters, pickerOpen: false };
   paintBrandSelect();
   loadBrands();
   loadColumnSetting();
 
   const root = el('div', {},
-    el('h1', { text: 'Dashboard' }),
+    el('div', { class: 'header-row' },
+      el('h1', { text: 'Dashboard' }),
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', class: 'btn', onclick: () => openAddProduct() }, '+ Add product'))),
     el('div', { class: 'toolbar' },
       el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
       el('label', { class: 'field' }, el('span', { text: 'Brand' }), brandSelect),
       el('label', { class: 'field grow' }, el('span', { text: 'Search' }), searchInput),
-      toggle,
       el('label', { class: 'check' },
         el('input', {
           type: 'checkbox',
@@ -608,13 +626,117 @@ function viewDashboard() {
           },
         }),
         ' Include products without our price')),
+    filters,
     cards,
     bulk,
     picker,
     table);
 
+  paintFilters();
   loadDashboard();
+  if (openAddOnDashboard) {
+    openAddOnDashboard = false;
+    setTimeout(() => openAddProduct(), 0);
+  }
   return root;
+}
+
+const FILTER_LABELS = {
+  undercut: { either: 'undercut (web or wholesale)', web: 'web lowest below median', wholesale: 'wholesale cheaper than us', none: 'not undercut' },
+  web: { yes: 'has website price', no: 'no website price' },
+  wholesale: { yes: 'has wholesale price', no: 'no wholesale price' },
+  own: { yes: 'has our price', no: 'no our price' },
+  equiv: { yes: 'has equivalents', no: 'no equivalents' },
+  pages: { none: 'no pages indexed', some: 'some pages indexed', all: 'indexed on every site' },
+  mfr: { page: 'manufacturer page found', nopage: 'manufacturer page missing', nosite: 'no manufacturer website' },
+};
+const NO_TYPE = '(none)';
+
+const activeFilterCount = () => Object.entries(state.dash.filters).filter(([, v]) => v !== '' && v !== null).length;
+
+// one product against the dashboard filters
+function passesFilters(p) {
+  const f = state.dash.filters;
+  const yn = (want, has) => !want || (want === 'yes') === !!has;
+  const hasWeb = p.web && p.web.low !== null && p.web.low !== undefined;
+  const hasWl = p.wholesale && p.wholesale.low !== null && p.wholesale.low !== undefined;
+  const hasOwn = p.own !== null && p.own !== undefined;
+  if (f.undercut === 'either' && !(p.webUndercut || p.wholesaleUndercut)) return false;
+  if (f.undercut === 'web' && !p.webUndercut) return false;
+  if (f.undercut === 'wholesale' && !p.wholesaleUndercut) return false;
+  if (f.undercut === 'none' && (p.webUndercut || p.wholesaleUndercut)) return false;
+  if (f.type && (f.type === NO_TYPE ? !!p.type : p.type !== f.type)) return false;
+  if (!yn(f.web, hasWeb) || !yn(f.wholesale, hasWl) || !yn(f.own, hasOwn)) return false;
+  if (!yn(f.equiv, p.equiv && p.equiv.count > 0)) return false;
+  const sites = state.dash.webSites || 0;
+  const pages = p.pages || 0;
+  if (f.pages === 'none' && pages > 0) return false;
+  if (f.pages === 'some' && !(pages > 0 && pages < sites)) return false;
+  if (f.pages === 'all' && !(sites > 0 && pages >= sites)) return false;
+  if (f.mfr === 'page' && !p.mfrPage) return false;
+  if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
+  if (f.mfr === 'nosite' && p.mfrSite) return false;
+  const min = f.min === '' ? null : Number(f.min);
+  const max = f.max === '' ? null : Number(f.max);
+  if (min !== null && Number.isFinite(min) && !(hasOwn && p.own >= min)) return false;
+  if (max !== null && Number.isFinite(max) && !(hasOwn && p.own <= max)) return false;
+  return true;
+}
+
+function setFilter(key, value) {
+  state.dash.filters[key] = value;
+  paintFilters();
+  renderDashSummary();
+  renderDashTable();
+}
+
+function paintFilters() {
+  if (!dashUI) return;
+  const s = state.dash;
+  const f = s.filters;
+  const select = (key, label, options) => el('label', { class: 'field' },
+    el('span', { text: label }),
+    el('select', { 'aria-label': label, onchange: e => setFilter(key, e.target.value) },
+      options.map(([value, text]) => el('option', { value, text, selected: f[key] === value }))));
+
+  // product types found in the loaded products, most common first
+  const counts = new Map();
+  let untyped = 0;
+  for (const p of s.products) {
+    if (p.type) counts.set(p.type, (counts.get(p.type) || 0) + 1);
+    else untyped++;
+  }
+  const types = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const typeOpts = [['', 'All types'], ...types.map(([t, n]) => [t, `${t[0].toUpperCase()}${t.slice(1)} (${n})`])];
+  if (untyped) typeOpts.push([NO_TYPE, `No type found (${untyped})`]);
+  if (f.type && !typeOpts.some(o => o[0] === f.type)) typeOpts.push([f.type, f.type]);
+
+  const priceIn = (key, label) => el('input', {
+    type: 'number', min: '0', step: '0.01', inputmode: 'decimal', value: f[key], placeholder: label,
+    'aria-label': `Our price ${label}`,
+    oninput: debounce(e => setFilter(key, e.target.value.trim()), 300),
+  });
+  const n = activeFilterCount();
+  const any = [['', 'Any'], ['yes', 'Yes'], ['no', 'No']];
+  const sites = s.webSites || 0;
+
+  dashUI.filters.replaceChildren(
+    el('div', { class: 'toolbar filter-bar' },
+      select('undercut', 'Undercut', [['', 'Any'], ['either', 'Undercut (web or wholesale)'], ['web', 'Web lowest below median'], ['wholesale', 'Wholesale cheaper than us'], ['none', 'Not undercut']]),
+      select('type', 'Product type', typeOpts),
+      select('web', 'Website price', any),
+      select('wholesale', 'Wholesale price', any),
+      select('own', 'Our price', any),
+      el('div', { class: 'field' },
+        el('span', { text: 'Our price range' }),
+        el('div', { class: 'range' }, priceIn('min', 'from'), el('span', { class: 'muted', text: '–' }), priceIn('max', 'to'))),
+      select('equiv', 'Equivalents', any),
+      select('pages', `Pages indexed (${sites} site${sites === 1 ? '' : 's'})`, [['', 'Any'], ['none', 'None'], ['some', 'Some sites'], ['all', 'Every site']]),
+      select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
+      n ? el('button', {
+        type: 'button', class: 'btn ghost small clear-filters',
+        onclick: () => { s.filters = { ...EMPTY_FILTERS }; paintFilters(); renderDashSummary(); renderDashTable(); },
+      }, `Clear ${n} filter${n === 1 ? '' : 's'}`) : null));
 }
 
 async function loadDashboard() {
@@ -627,6 +749,8 @@ async function loadDashboard() {
     if (seq !== s.req || !dashUI) return;
     s.products = data.products || [];
     s.columns = data.columns || [];
+    s.webSites = data.webSites || 0;
+    paintFilters();
     renderDashSummary();
     renderDashTable();
   } catch (e) {
@@ -669,8 +793,7 @@ function setBrand(brand) {
 
 // products the bulk pull will cover: exactly the rows the table shows
 function visibleProducts() {
-  const s = state.dash;
-  return s.onlyUndercut ? s.products.filter(p => p.webUndercut || p.wholesaleUndercut) : s.products;
+  return state.dash.products.filter(passesFilters);
 }
 
 function filterLabel() {
@@ -678,7 +801,12 @@ function filterLabel() {
   const parts = [];
   if (s.brand) parts.push(s.brand === s.noBrandValue ? 'no brand' : s.brand);
   if (s.q) parts.push(`“${s.q}”`);
-  if (s.onlyUndercut) parts.push('undercut only');
+  const f = s.filters;
+  for (const [k, v] of Object.entries(f)) {
+    if (v === '' || k === 'min' || k === 'max') continue;
+    parts.push(k === 'type' ? (v === NO_TYPE ? 'no type' : v) : (FILTER_LABELS[k]?.[v] || v));
+  }
+  if (f.min !== '' || f.max !== '') parts.push(`our price ${f.min || '0'}–${f.max || '∞'}`);
   return parts.length ? parts.join(', ') : 'all shown products';
 }
 
@@ -727,7 +855,7 @@ async function startBulkPull() {
     return;
   }
   if (!comps.length) {
-    notify('warn', 'No website competitors with a domain yet. Add them on the Competitors page.');
+    notify('warn', 'No website competitors with a domain yet. Add them on the References page (Retail website feeds tab).');
     return;
   }
   Object.assign(pull, {
@@ -782,11 +910,12 @@ function summaryCard(label, value, tone) {
 }
 
 function renderDashSummary() {
-  const list = state.dash.products;
+  if (!dashUI) return;
+  const list = visibleProducts();
   const webU = list.filter(p => p.webUndercut).length;
   const wlU = list.filter(p => p.wholesaleUndercut).length;
   dashUI.cards.replaceChildren(
-    summaryCard('Products', list.length),
+    summaryCard('Products', list.length === state.dash.products.length ? list.length : `${list.length} of ${state.dash.products.length}`),
     summaryCard('Web lowest below median', webU, webU ? 'bad' : ''),
     summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''));
 }
@@ -813,9 +942,8 @@ function goProduct(p) {
 
 function renderDashTable() {
   const s = state.dash;
-  let rows = s.products;
-  if (s.onlyUndercut) rows = rows.filter(p => p.webUndercut || p.wholesaleUndercut);
-  rows = sortRows(rows);
+  if (!dashUI) return;
+  const rows = sortRows(visibleProducts());
   const cols = visibleCols();
 
   const head = el('tr', {}, cols.map(c => {
@@ -1069,7 +1197,7 @@ async function viewProduct(match, params) {
             ? `Median of ${webPrices.length} website prices: ${money(webMedian)}. Each website is compared with this median.`
             : 'Website prices are compared with their median once two or more websites have a price for this day.' }),
           dataTable(['Competitor', 'Price', 'vs median', 'Page', 'Checked', ''], webRows.map(webTr)))
-        : el('p', { class: 'muted', text: 'No web competitors with a domain yet. Add them on the Competitors page.' })),
+        : el('p', { class: 'muted', text: 'No web competitors with a domain yet. Add them on the References page (Retail website feeds tab).' })),
 
     el('section', { class: 'card-block' },
       el('h2', { text: 'Wholesale competitors' }),
@@ -1547,7 +1675,7 @@ function paintUpload() {
         el('div', { class: 'actions' }, uploadBtn, u.progress ? el('span', { class: 'muted', role: 'status', text: u.progress }) : null)));
   }
 
-  root.replaceChildren(el('h1', { text: 'Upload' }), ...blocks);
+  root.replaceChildren(el('h2', { text: 'Upload a file' }), ...blocks);
 }
 
 async function addWholesaleQuick(form) {
@@ -1636,15 +1764,239 @@ function prettyRecipe(recipe) {
   return JSON.stringify(recipe, null, 2);
 }
 
-async function viewCompetitors() {
-  const [list, mfrs] = await Promise.all([api('/api/competitors'), api('/api/manufacturers')]);
-  const wholesale = list.filter(c => c.kind === 'wholesale');
-  const web = list.filter(c => c.kind === 'web');
-  return el('div', {},
-    el('h1', { text: 'Competitors' }),
-    wholesaleSection(wholesale),
-    websiteSection(web),
-    manufacturersSection(mfrs.manufacturers || []));
+/* ==========================================================================
+   References: manufacturers' websites, competitors / our feed, retail website feeds
+   ========================================================================== */
+
+const REF_TABS = [
+  { id: 'manufacturers', label: 'Manufacturers’ websites' },
+  { id: 'feeds', label: 'Competitors / our feed' },
+  { id: 'retail', label: 'Retail website feeds' },
+];
+
+async function viewReferences(match, params) {
+  const tab = REF_TABS.some(t => t.id === params.get('tab')) ? params.get('tab') : 'manufacturers';
+  const bar = el('div', { class: 'tabs', role: 'tablist', 'aria-label': 'References' },
+    REF_TABS.map(t => el('a', {
+      class: `tab${t.id === tab ? ' active' : ''}`,
+      role: 'tab',
+      href: `#/references?tab=${t.id}`,
+      'aria-selected': String(t.id === tab),
+    }, t.label)));
+  let body;
+  if (tab === 'manufacturers') {
+    const mfrs = await api('/api/manufacturers');
+    body = [
+      el('p', { class: 'muted small', text: 'One website per brand. Used to find each product’s page on its manufacturer’s site and fill in its details.' }),
+      mfrIndexSection(),
+      domainImportSection('manufacturers'),
+      manufacturersSection(mfrs.manufacturers || []),
+    ];
+  } else if (tab === 'feeds') {
+    const list = await api('/api/competitors');
+    body = [
+      el('p', { class: 'muted small', text: 'Our own feed and wholesale competitor feeds: saved feed URLs (pulled only when you press a button), file uploads, and the wholesale competitor list.' }),
+      await viewFeeds(),
+      el('section', { class: 'ref-block' }, await viewUpload()),
+      wholesaleSection(list.filter(c => c.kind === 'wholesale')),
+    ];
+  } else {
+    const list = await api('/api/competitors');
+    body = [
+      el('p', { class: 'muted small', text: 'Competitor retail websites whose prices are pulled from the dashboard. Nothing is fetched until you press a button.' }),
+      domainImportSection('web'),
+      websiteSection(list.filter(c => c.kind === 'web')),
+    ];
+  }
+  return el('div', {}, el('h1', { text: 'References' }), bar, ...body);
+}
+
+// paste or upload a list of website addresses; preview what happens, then import
+function domainImportSection(target) {
+  const isMfr = target === 'manufacturers';
+  const ta = el('textarea', {
+    rows: 6, spellcheck: 'false', 'aria-label': 'Website addresses, one per line',
+    placeholder: isMfr
+      ? 'One per line, e.g.\nlogitech.com\nhttps://www.hp.com/au-en\nDell, dell.com'
+      : 'One per line, e.g.\numart.com.au\nhttps://www.scorptec.com.au\nPLE Computers, ple.com.au',
+  });
+  const file = el('input', { type: 'file', accept: '.txt,.csv,.tsv,text/plain,text/csv', 'aria-label': 'Upload a list' });
+  const replace = el('input', { type: 'checkbox' });
+  const previewBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Preview');
+  const importBtn = el('button', { type: 'button', class: 'btn', hidden: true }, 'Import');
+  const out = el('div', { role: 'status' });
+
+  file.addEventListener('change', async () => {
+    const f = file.files && file.files[0];
+    if (!f) return;
+    try {
+      const text = await f.text();
+      ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + text.trim();
+      importBtn.hidden = true;
+      out.replaceChildren();
+    } catch (e) {
+      notify('error', `Could not read ${f.name}: ${e.message}`);
+    }
+    file.value = '';
+  });
+  ta.addEventListener('input', () => { importBtn.hidden = true; });
+
+  const run = async dryRun => {
+    if (!ta.value.trim()) { notify('error', 'Paste or upload at least one website address.'); return; }
+    previewBtn.disabled = true;
+    importBtn.disabled = true;
+    try {
+      const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun, replace: replace.checked } });
+      if (!dryRun) {
+        notify('ok', `Imported: ${r.added} added, ${r.updated} updated, ${r.skipped} skipped.`);
+        render();
+        return;
+      }
+      const acts = { add: 'Add', update: 'Update', skip: 'Skip' };
+      out.replaceChildren(
+        el('p', { class: 'small', text: `${r.added} to add, ${r.updated} to update, ${r.skipped} skipped. Addresses are saved as the site’s host name (paths are dropped).` }),
+        el('div', { class: 'table-wrap' },
+          el('table', { class: 'data' },
+            el('thead', {}, el('tr', {}, ['Line', isMfr ? 'Brand' : 'Name', 'Website', 'Action', 'Note'].map(h => el('th', { text: h })))),
+            el('tbody', {}, r.rows.map(x => el('tr', {},
+              el('td', { class: 'small', text: x.line }),
+              el('td', { text: x.name || '—' }),
+              el('td', { text: x.domain || '—' }),
+              el('td', {}, el('span', { class: x.action === 'skip' ? 'muted' : 'ok', text: acts[x.action] || x.action })),
+              el('td', { class: 'small muted', text: x.note || (isMfr && x.products ? `${x.products} product${x.products === 1 ? '' : 's'}` : '') })))))));
+      importBtn.hidden = !(r.added || r.updated);
+      importBtn.textContent = `Import ${r.added + r.updated}`;
+    } catch (e) {
+      notify('error', e.message, e.details);
+    } finally {
+      previewBtn.disabled = false;
+      importBtn.disabled = false;
+    }
+  };
+  previewBtn.addEventListener('click', () => run(true));
+  importBtn.addEventListener('click', () => run(false));
+
+  return el('section', { class: 'card-block' },
+    el('h2', { text: isMfr ? 'Import manufacturer websites' : 'Import retail websites' }),
+    el('p', { class: 'muted small', text: isMfr
+      ? 'Paste a list of website addresses or upload a .txt / .csv file. The brand is matched from the address (hp.com → HP); write "Brand, address" on a line to set it yourself. Duplicates and sites already saved are skipped.'
+      : 'Paste a list of website addresses or upload a .txt / .csv file. The shop name comes from the address (umart.com.au → Umart); write "Name, address" on a line to set it yourself. Duplicates and sites already saved are skipped.' }),
+    el('div', { class: 'form-row' }, ta),
+    el('div', { class: 'actions' },
+      el('label', { class: 'field' }, el('span', { text: 'Or upload a list' }), file),
+      isMfr ? el('label', { class: 'check' }, replace, ' Replace the website of a brand that already has one') : null),
+    el('div', { class: 'actions' }, previewBtn, importBtn),
+    out);
+}
+
+// bulk index: find every product's page on its manufacturer's website. Runs in this tab, one lane per site,
+// one product at a time per site, paced and robots.txt-aware on the server. Keeps running while you browse.
+const mfrIndex = {
+  running: false, stop: false, retry: false,
+  total: 0, done: 0, found: 0, missed: 0,
+  lanes: [], errors: [], host: null, info: null,
+};
+
+function mfrIndexSection() {
+  mfrIndex.host = el('section', { class: 'card-block bulk', 'aria-label': 'Index manufacturer websites' });
+  if (!mfrIndex.running) loadMfrPending();
+  paintMfrIndex();
+  return mfrIndex.host;
+}
+
+async function loadMfrPending() {
+  try {
+    mfrIndex.info = await api('/api/manufacturers/pending' + (mfrIndex.retry ? '?retry=1' : ''));
+  } catch (e) {
+    mfrIndex.info = null;
+    notify('error', `Manufacturer index: ${e.message}`);
+  }
+  paintMfrIndex();
+}
+
+function paintMfrIndex() {
+  const host = mfrIndex.host;
+  if (!host) return;
+  const info = mfrIndex.info;
+  const sites = info ? info.manufacturers.filter(m => !m.blockedUntil) : [];
+  const pending = sites.reduce((n, m) => n + m.pending.length, 0);
+  const indexed = info ? info.manufacturers.reduce((n, m) => n + m.indexed, 0) : 0;
+  const misses = info ? info.manufacturers.reduce((n, m) => n + m.recentMisses, 0) : 0;
+  const paused = info ? info.manufacturers.filter(m => m.blockedUntil) : [];
+  const retryBox = el('input', {
+    type: 'checkbox', checked: mfrIndex.retry, disabled: mfrIndex.running,
+    onchange: e => { mfrIndex.retry = e.target.checked; loadMfrPending(); },
+  });
+  const head = el('div', { class: 'section-head' },
+    el('div', {},
+      el('h2', { text: 'Index manufacturer websites' }),
+      el('p', { class: 'muted small', text:
+        'Finds each product’s own page on its brand’s website and fills in blank details (name, description, image, specs). ' +
+        'Only real product pages are kept: search results, categories and “featured” listings are skipped. ' +
+        'Each site gets one request at a time, at least 2 seconds apart (longer if its robots.txt asks), and the run stops for a site that asks us to back off.' })),
+    mfrIndex.running
+      ? el('button', { type: 'button', class: 'btn danger', disabled: mfrIndex.stop, onclick: () => { mfrIndex.stop = true; paintMfrIndex(); } },
+        mfrIndex.stop ? 'Stopping…' : 'Stop')
+      : el('button', { type: 'button', class: 'btn', disabled: !pending, onclick: startMfrIndex },
+        info ? `Index ${pending} product${pending === 1 ? '' : 's'} on ${sites.filter(m => m.pending.length).length} site${sites.filter(m => m.pending.length).length === 1 ? '' : 's'}` : 'Loading…'));
+  const body = [];
+  if (info && !mfrIndex.running) {
+    body.push(el('p', { class: 'small', text:
+      `${indexed} product page${indexed === 1 ? '' : 's'} already indexed. ` +
+      (misses && !mfrIndex.retry ? `${misses} not found in the last ${info.retryDays} days are left out. ` : '') }),
+    el('label', { class: 'check small' }, retryBox, ` Also retry products not found in the last ${info.retryDays} days`));
+    if (paused.length) body.push(el('p', { class: 'recipe-msg bad', text: `Paused (the site asked us to back off): ${paused.map(m => `${m.brand} until ${fmtWhen(m.blockedUntil)}`).join(', ')}` }));
+    if (!info.manufacturers.length) body.push(el('p', { class: 'muted', text: 'No manufacturer websites yet. Import or add them below.' }));
+  }
+  if (mfrIndex.total) {
+    body.push(
+      el('progress', { class: 'pull-progress', max: mfrIndex.total, value: mfrIndex.done, 'aria-label': 'Index progress' }),
+      el('div', { class: 'small', text: `${mfrIndex.done} of ${mfrIndex.total} · ${mfrIndex.found} pages found · ${mfrIndex.missed} not found` }),
+      el('ul', { class: 'lanes small' }, mfrIndex.lanes.map(l => el('li', {},
+        el('strong', { text: l.brand }), ' ',
+        l.blocked
+          ? el('span', { class: 'bad', text: `paused by the site${l.blocked === true ? '' : ` until ${fmtWhen(l.blocked)}`}; skipped the rest` })
+          : el('span', { class: 'muted', text: `${l.done}/${l.total} · ${l.found} found` })))));
+    if (mfrIndex.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs.' }));
+  }
+  host.replaceChildren(head, ...body);
+}
+
+async function startMfrIndex() {
+  if (mfrIndex.running || !mfrIndex.info) return;
+  const lanes = mfrIndex.info.manufacturers
+    .filter(m => !m.blockedUntil && m.pending.length)
+    .map(m => ({ id: m.id, brand: m.brand, ids: m.pending.slice(), done: 0, total: m.pending.length, found: 0, blocked: null }));
+  if (!lanes.length) return;
+  Object.assign(mfrIndex, {
+    running: true, stop: false, done: 0, found: 0, missed: 0, errors: [], lanes,
+    total: lanes.reduce((n, l) => n + l.total, 0),
+  });
+  paintMfrIndex();
+  await Promise.all(lanes.map(async lane => {
+    for (const id of lane.ids) {
+      if (mfrIndex.stop || lane.blocked) break;
+      try {
+        await api(`/api/products/${encodeURIComponent(id)}/manufacturer`, { method: 'POST', body: { bulk: true } });
+        lane.found++; mfrIndex.found++;
+      } catch (e) {
+        if (e.status === 401) mfrIndex.stop = true;
+        if (e.status === 409) lane.blocked = true;
+        else { mfrIndex.missed++; mfrIndex.errors.push(`${lane.brand} · product ${id}: ${e.message}`); }
+      }
+      lane.done++;
+      mfrIndex.done++;
+      if (lane.blocked) mfrIndex.done += lane.total - lane.done;
+      paintMfrIndex();
+    }
+  }));
+  const stopped = mfrIndex.stop;
+  mfrIndex.running = false;
+  mfrIndex.stop = false;
+  notify(mfrIndex.missed ? 'warn' : 'ok',
+    `${stopped ? 'Stopped' : 'Finished'}: ${mfrIndex.found} manufacturer pages found, ${mfrIndex.missed} not found.`,
+    mfrIndex.errors.slice(0, 50));
+  await loadMfrPending();
 }
 
 // manufacturer websites, one per brand, used by "Search manufacturer site" on a product
@@ -2168,6 +2520,7 @@ function addSinglePanel() {
         flash = r.enriched
           ? { kind: 'ok', text: 'Product added and details found.' }
           : { kind: 'warn', text: 'Product added, but no details were found. Try Re-lookup details.' };
+        closeAddProduct();
         location.hash = productLink(r.id);
       } catch (ex) {
         err.textContent = ex.message + (ex.details ? ` (${detailText(ex.details)})` : '');
@@ -2208,8 +2561,9 @@ function addBulkPanel() {
         try {
           const r = await api('/api/products', { method: 'POST', body: { sku } });
           ok++;
+          addModal.changed = true;
           list.append(el('li', {},
-            el('a', { href: productLink(r.id), text: sku }),
+            el('a', { href: productLink(r.id), text: sku, onclick: () => closeAddProduct() }),
             r.enriched ? ' — ok, enriched' : ' — ok, not enriched'));
         } catch (ex) {
           list.append(el('li', { class: 'bad' }, `${sku} — error: ${ex.message}`));
@@ -2232,7 +2586,23 @@ function addBulkPanel() {
     list);
 }
 
-function viewAdd() {
+// Add product: a popup on the dashboard with a single-product and a bulk-SKU tab
+const addModal = { dialog: null, changed: false };
+
+// closes and removes the popup straight away (the close event fires later, after a new one may be open)
+function closeAddProduct() {
+  const dialog = addModal.dialog;
+  if (!dialog) return;
+  addModal.dialog = null;
+  if (dialog.open) dialog.close();
+  dialog.remove();
+  // products added in bulk show up straight away
+  if (addModal.changed && dashUI && parseHash().path === '/') { loadDashboard(); loadBrands(); }
+  addModal.changed = false;
+}
+
+function openAddProduct() {
+  if (addModal.dialog) { addModal.dialog.showModal(); return; }
   const tabs = [
     { id: 'single', label: 'Single product' },
     { id: 'bulk', label: 'Bulk SKUs' },
@@ -2259,11 +2629,22 @@ function viewAdd() {
     }, t.label);
   }
   select('single');
-  return el('div', {},
-    el('h1', { text: 'Add product' }),
+  addModal.changed = false;
+  const dialog = el('dialog', { class: 'modal', 'aria-labelledby': 'add-product-title' },
+    el('div', { class: 'section-head' },
+      el('h2', { id: 'add-product-title', text: 'Add product' }),
+      el('button', { type: 'button', class: 'icon', 'aria-label': 'Close', onclick: () => closeAddProduct() }, '×')),
     el('div', { class: 'tabs', role: 'tablist' }, tabBtns.single, tabBtns.bulk),
     panels.single,
     panels.bulk);
+  // clicking the backdrop closes it
+  dialog.addEventListener('click', e => { if (e.target === dialog) closeAddProduct(); });
+  // Escape closes the dialog itself
+  dialog.addEventListener('close', () => { if (addModal.dialog === dialog) closeAddProduct(); });
+  addModal.dialog = dialog;
+  document.body.append(dialog);
+  dialog.showModal();
+  dialog.querySelector('input')?.focus();
 }
 
 const lowestOf = arr => {
@@ -2459,7 +2840,7 @@ function manufacturerBlock(id, product, data) {
       pageUrl ? el('span', {}, ' · page found: ', el('a', { href: pageUrl, target: '_blank', rel: 'noopener noreferrer', text: hostOf(pageUrl) }),
         page.checked_at ? ` (${fmtWhen(page.checked_at)})` : '') : null),
     mfr.blockedUntil
-      ? el('p', { class: 'recipe-msg bad', text: `The site asked us to back off; paused until ${fmtWhen(mfr.blockedUntil)}. Clear the pause on the Competitors page.` })
+      ? el('p', { class: 'recipe-msg bad', text: `The site asked us to back off; paused until ${fmtWhen(mfr.blockedUntil)}. Clear the pause on the References page (Manufacturers' websites tab).` })
       : null,
     el('div', { class: 'actions' },
       searchBtn,
@@ -2678,8 +3059,8 @@ async function viewFeeds() {
   return el('div', {},
     el('div', { class: 'header-row' },
       el('div', {},
-        el('h1', { text: 'Feeds' }),
-        el('p', { class: 'muted small', text: 'Save a feed URL once, then press Pull now to fetch the latest feed. A daily automatic pull also runs at 17:00 UTC.' })),
+        el('h2', { text: 'Saved feeds' }),
+        el('p', { class: 'muted small', text: 'Save a feed URL once, then press Pull now to fetch the latest feed. Feeds are only pulled when you press a button: nothing runs on a schedule.' })),
       el('div', { class: 'actions' }, pullAllBtn, addBtn)),
     addHost,
     feedsUI.mapHost,
@@ -2746,9 +3127,9 @@ function feedCard(f) {
   const status = f.last_status ? String(f.last_status) : '';
   const bad = status !== '' && !feedOk(status);
 
-  const enabledText = el('span', { text: f.enabled ? 'Enabled' : 'Disabled' });
+  const enabledText = el('span', { text: f.enabled ? 'Included in Pull all now' : 'Left out of Pull all now' });
   const enabledBox = el('input', {
-    type: 'checkbox', role: 'switch', checked: !!f.enabled, 'aria-label': `Enabled: ${f.name}`,
+    type: 'checkbox', role: 'switch', checked: !!f.enabled, 'aria-label': `Include in Pull all now: ${f.name}`,
   });
   enabledBox.addEventListener('change', () => setFeedEnabled(f, enabledBox, enabledText));
 
@@ -2798,8 +3179,8 @@ async function setFeedEnabled(f, box, label) {
   try {
     await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body: { enabled: want } });
     f.enabled = want;
-    label.textContent = want ? 'Enabled' : 'Disabled';
-    notify('ok', `${f.name}: ${want ? 'enabled' : 'disabled'}.`);
+    label.textContent = want ? 'Included in Pull all now' : 'Left out of Pull all now';
+    notify('ok', `${f.name}: ${want ? 'included in' : 'left out of'} Pull all now.`);
   } catch (e) {
     box.checked = !want;
     notify('error', e.message, e.details);
@@ -2832,7 +3213,7 @@ async function pullFeed(f, opts = {}) {
   return feedsState.results.get(key);
 }
 
-// Pulls every enabled feed one after another (own feeds first, like the daily run).
+// Pulls every included feed one after another (own feeds first), only when the button is pressed.
 async function pullAllFeeds() {
   const feeds = feedsState.list
     .filter(f => f.enabled)
