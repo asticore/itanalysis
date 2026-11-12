@@ -853,6 +853,26 @@ function sitemapEntries(xml) {
   return out.length ? out : sitemapLocs(xml).map((url) => ({ url, title: null }));
 }
 
+// what a stored page url is: a listing (category, tag, blog, search...), a product, or something else.
+// Product: a product-style path, a product-named sitemap, or a long slug carrying a digit (model or code).
+function pageKind(pathname, inProductSitemap = false) {
+  if (NON_PRODUCT_URL.test(pathname) || isListingUrl('https://x.invalid' + pathname)) return 'listing';
+  if (inProductSitemap || PRODUCT_PATH.test(pathname)) return 'product';
+  const slug = pathname.split('/').filter(Boolean).pop() || '';
+  const words = slug.replace(/\.[a-z]+$/i, '').split('-').filter(Boolean);
+  if (words.length >= 3 && words.some(hasDigit)) return 'product';
+  return 'other';
+}
+
+// does this sitemap look like a product catalogue? decided from url structure alone
+function sitemapVerdict(total, productLike, sitemapCount) {
+  if (!total) {
+    return { lists: false, note: sitemapCount ? 'The sitemap lists no pages on this site, so there is nothing to index.' : 'No sitemap found (robots.txt and /sitemap.xml gave nothing). This site may not list products in a sitemap; use site search instead.' };
+  }
+  if (productLike >= 20 && productLike / total >= 0.2) return { lists: true, note: `${productLike.toLocaleString('en-AU')} of ${total.toLocaleString('en-AU')} URLs look like product pages.` };
+  return { lists: false, note: `Only ${productLike.toLocaleString('en-AU')} of ${total.toLocaleString('en-AU')} URLs look like product pages (no product sitemap, product paths or product-style slugs). This site may not list products.` };
+}
+
 async function indexSitemap(env, competitorId) {
   const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!c || !c.domain) return { error: 'competitor with domain not found' };
@@ -882,15 +902,16 @@ async function indexSitemap(env, competitorId) {
 
   const sitemaps = [];
   const pages = new Map(); // url -> sitemap title
-  let ignored = 0;
+  let productLike = 0;
   const takePages = (entries, product) => {
     for (const { url: u, title } of entries) {
       if (pages.size >= SITEMAP_CAP) return;
       try {
         const x = new URL(u);
         if (x.host !== host || isChildSitemap(u)) continue;
-        if (NON_PRODUCT_URL.test(x.pathname)) { ignored++; continue; }
-        if (product || PRODUCT_PATH.test(x.pathname)) pages.set(x.href, title);
+        // every page is stored (the pages list shows them all); product-like ones are counted for the verdict
+        if (!pages.has(x.href) && pageKind(x.pathname, product) === 'product') productLike++;
+        pages.set(x.href, title);
       } catch {}
     }
   };
@@ -933,6 +954,7 @@ async function indexSitemap(env, competitorId) {
 
   // learn whether this site puts brands / product types in its urls (decides how crawl narrows)
   const urlStyle = buildMatcher(await productsForMatching(env)).profile(list.map(([url, name]) => ({ url, name })));
+  const verdict = sitemapVerdict(list.length, productLike, sitemaps.length);
   const fresh = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
   const recipe = {
     ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}),
@@ -940,10 +962,13 @@ async function indexSitemap(env, competitorId) {
     skippedSitemaps,
     indexedAt: new Date().toISOString(),
     pageCount: list.length,
+    productLike,
+    listsProducts: verdict.lists,
+    listsProductsNote: verdict.note,
     urlStyle,
   };
   await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
-  return { pages: list.length, sitemaps: sitemaps.length, skippedSitemaps: skippedSitemaps.length, ignored, urlStyle };
+  return { pages: list.length, productLike, sitemaps: sitemaps.length, skippedSitemaps: skippedSitemaps.length, listsProducts: verdict.lists, note: verdict.note, urlStyle };
 }
 
 // product identifiers from JSON-LD Product objects, with microdata and price fallbacks
@@ -1009,7 +1034,36 @@ async function findSitePage(env, competitorId, p) {
       .first();
     if (row) return row;
   }
-  return null;
+  return findSitePageByUrl(env, competitorId, p);
+}
+
+// no identifier match: brand + product type / model words in the stored url or title, so the live site is not searched.
+// Only strong matches (same bar as a strict crawl) count; the page is still checked after it is fetched.
+async function findSitePageByUrl(env, competitorId, p) {
+  const brand = brandSlug(p.brand);
+  if (!brand) return null;
+  const words = tokensOf(`${p.description || ''} ${p.name || ''} ${p.mpn || ''} ${p.sku || ''}`);
+  const keys = [...new Set(words.filter((t) => (t.length >= 4 && hasDigit(t)) || PRODUCT_TYPES.has(stem(t))))].slice(0, 12);
+  if (!keys.length) return null;
+  const esc = (t) => t.replace(/[\\%_]/g, '\\$&');
+  const rows = (await env.DB
+    .prepare(
+      `SELECT id, url, name, last_price, fetched_at FROM site_pages WHERE competitor_id = ? AND (url LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')
+       AND (${keys.map(() => "url LIKE ? ESCAPE '\\'").join(' OR ')}) AND ${UNCLAIMED} LIMIT 300`
+    )
+    .bind(competitorId, `%${esc(brand.split('-')[0])}%`, `%${esc(brand.split('-')[0])}%`, ...keys.map((k) => `%${esc(k)}%`), p.id)
+    .all()).results;
+  if (!rows.length) return null;
+  const rec = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
+  const style = rec?.recipe ? JSON.parse(rec.recipe).urlStyle || {} : {};
+  const { match } = buildMatcher([p], style);
+  let best = null;
+  for (const r of rows) {
+    if (isListingUrl(r.url) || NON_PRODUCT_URL.test(r.url)) continue;
+    const m = match(r.url, r.name);
+    if (m && m.score >= STRICT_SCORE && (!best || m.score > best.score)) best = { ...r, score: m.score };
+  }
+  return best;
 }
 
 // ---------- product page index: one page per (product, competitor), each page owned by one product ----------
@@ -1694,6 +1748,36 @@ async function unblock(env, id) {
   delete recipe.blockedUntil;
   await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), id).run();
   return json({ ok: true });
+}
+
+// every stored page of one website, newest sitemap order, with a search box and paging (read only)
+async function sitePages(env, id, url) {
+  const c = await env.DB.prepare('SELECT id, name, domain FROM competitors WHERE id = ?').bind(id).first();
+  if (!c) return json({ error: 'not found' }, 404);
+  const q = clean(url.searchParams.get('q'));
+  const limit = Math.min(200, Math.max(1, +url.searchParams.get('limit') || 100));
+  const offset = Math.max(0, +url.searchParams.get('offset') || 0);
+  const like = q ? `%${q.replace(/[\\%_]/g, '\\$&')}%` : null;
+  const where = `sp.competitor_id = ?1 AND (?2 IS NULL OR sp.url LIKE ?2 ESCAPE '\\' OR sp.name LIKE ?2 ESCAPE '\\' OR sp.sku LIKE ?2 ESCAPE '\\' OR sp.mpn LIKE ?2 ESCAPE '\\')`;
+  const [total, rows] = await Promise.all([
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM site_pages sp WHERE ${where}`).bind(id, like).first(),
+    env.DB
+      .prepare(
+        `SELECT sp.id, sp.url, sp.name, sp.sku, sp.mpn, sp.last_price, sp.fetched_at, pr.sku AS product_sku
+         FROM site_pages sp
+         LEFT JOIN product_pages pp ON pp.competitor_id = sp.competitor_id AND pp.url = sp.url
+         LEFT JOIN products pr ON pr.id = pp.product_id
+         WHERE ${where} ORDER BY sp.id LIMIT ?3 OFFSET ?4`
+      )
+      .bind(id, like, limit, offset)
+      .all(),
+  ]);
+  const pages = rows.results.map((r) => {
+    let kind = 'other';
+    try { kind = pageKind(new URL(r.url).pathname); } catch {}
+    return { ...r, kind };
+  });
+  return json({ site: c.name, total: total.n, offset, limit, pages });
 }
 
 async function siteStatus(env, id) {
@@ -3115,6 +3199,54 @@ async function manufacturerLookup(env, productId, request) {
 
 // ---------- search-engine page lookup (only when a button is pressed) ----------
 // One search-engine API call per press. Results are shown for review; nothing is saved until the user picks one.
+// ---------- find new retail websites (button only, never automatic) ----------
+// curated starter list of Australian technology retailers: name, domain
+const AU_TECH_RETAILERS = [
+  ['Scorptec', 'scorptec.com.au'], ['Umart', 'umart.com.au'], ['PC Case Gear', 'pccasegear.com'], ['Mwave', 'mwave.com.au'],
+  ['Centre Com', 'centrecom.com.au'], ['Computer Alliance', 'computeralliance.com.au'], ['MSY Technology', 'msy.com.au'],
+  ['PLE Computers', 'ple.com.au'], ['Shopping Express', 'shoppingexpress.com.au'], ['Austin Computers', 'austin.net.au'],
+  ['Techbuy', 'techbuy.com.au'], ['Bing Lee', 'binglee.com.au'], ['JB Hi-Fi', 'jbhifi.com.au'], ['Harvey Norman', 'harveynorman.com.au'],
+  ['The Good Guys', 'thegoodguys.com.au'], ['Officeworks', 'officeworks.com.au'], ['Kogan', 'kogan.com'], ['Amazon Australia', 'amazon.com.au'],
+  ['Wireless 1', 'wireless1.com.au'], ['Cartridge Save', 'cartridgesave.com.au'], ['Ink Station', 'inkstation.com.au'],
+  ['Digital Era', 'digitalera.com.au'], ['Netplus', 'netplus.com.au'], ['Leader Computers', 'leadercomputers.com.au'],
+  ['Cyber Shack', 'cybershack.com.au'], ['Evatech', 'evatech.com.au'], ['AusPCMarket', 'auspcmarket.com.au'], ['Aus Computer Parts', 'auscomputerparts.com.au'],
+  ['Computer Lounge', 'computerlounge.com.au'], ['Gamedude', 'gamedude.com.au'], ['Tech Supply', 'techsupply.com.au'], ['BrightStar Tech', 'brightstartech.com.au'],
+  ['Computer Choice', 'computerchoice.com.au'], ['Dick Smith', 'dicksmith.com.au'], ['Toner Giant', 'tonergiant.com.au'], ['Pbtech Australia', 'pbtech.com.au'],
+].map(([name, domain]) => ({ name, domain }));
+
+// search results from these are not shops we want to compare with
+const DISCOVER_SKIP = /(^|\.)(google|bing|duckduckgo|yahoo|facebook|instagram|youtube|reddit|wikipedia|linkedin|twitter|x|pinterest|tiktok|ebay|gumtree|productreview|choice|whirlpool|ozbargain|staticice|pricespy|getprice|pricehipster|gov|abc\.net|news|smh|theage|gizmodo|techradar|pcworld|cnet|trustpilot)\./i;
+
+const hostOf = (u) => { try { return new URL(/^https?:/i.test(u) ? u : `https://${u}`).hostname.toLowerCase().replace(/^www\./, ''); } catch { return null; } };
+
+async function knownHosts(env) {
+  const rows = (await env.DB.prepare('SELECT domain FROM competitors').all()).results;
+  return new Set(rows.map((r) => hostOf(r.domain || '')).filter(Boolean));
+}
+
+async function retailerList(env) {
+  const known = await knownHosts(env);
+  return json({ retailers: AU_TECH_RETAILERS.map((r) => ({ ...r, added: known.has(r.domain) })) });
+}
+
+// one DuckDuckGo search per press: result sites not already in Retail websites, one row per host
+async function retailerSearch(env, b) {
+  const q = clean(b.q);
+  if (!q) throw userError('Type something to search for.');
+  const results = await ddgSearch(env, q.slice(0, 200));
+  const known = await knownHosts(env);
+  const seen = new Set();
+  const out = [];
+  for (const r of results) {
+    const host = hostOf(r.url);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    if (DISCOVER_SKIP.test(host + '.')) continue;
+    out.push({ domain: host, title: r.title || host, snippet: r.snippet || '', added: known.has(host) });
+  }
+  return json({ query: q, results: out });
+}
+
 // Default source: DuckDuckGo's keyless HTML endpoint. Brave (BRAVE_SEARCH_KEY) or Google Programmable Search
 // (GOOGLE_CSE_KEY + GOOGLE_CSE_CX) are optional fallbacks when DuckDuckGo blocks or fails; the site's own search is the last.
 const SEARCH_RESULTS = 10;
@@ -4474,6 +4606,9 @@ export default {
       if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
       if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
+      if (path === '/api/discover' && method === 'GET') return await retailerList(env);
+      if (path === '/api/discover/search' && method === 'POST') return await retailerSearch(env, await request.json().catch(() => ({})));
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
       return json({ error: 'not found' }, 404);
     } catch (e) {
