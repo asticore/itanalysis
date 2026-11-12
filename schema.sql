@@ -104,9 +104,10 @@ CREATE TABLE IF NOT EXISTS product_pages (
   product_id INTEGER NOT NULL REFERENCES products(id),
   competitor_id INTEGER NOT NULL REFERENCES competitors(id),
   url TEXT NOT NULL,
-  found_via TEXT,          -- sitemap | search | indexed
+  found_via TEXT,          -- sitemap | search | indexed | manual
   found_at TEXT DEFAULT CURRENT_TIMESTAMP,
   last_ok_at TEXT,
+  manual INTEGER NOT NULL DEFAULT 0, -- 1 = set by the user; never replaced or forgotten automatically
   PRIMARY KEY (product_id, competitor_id),
   UNIQUE (competitor_id, url)
 );
