@@ -212,9 +212,14 @@ const state = {
 
 let dashUI = null;
 
-// bulk website price pull; lives outside the dashboard view so it keeps running while you browse
+// bulk website price pull; lives outside the dashboard view so it keeps running while you browse.
+// Each click pulls one batch (PULL_BATCH products); nothing continues on its own. The next click picks up
+// where the last batch stopped, as long as the table still shows the same products.
+const PULL_BATCH = 20;
 const pull = {
   running: false,
+  key: '',        // which products the remaining list belongs to (the ids the table showed)
+  remaining: [],  // product ids not pulled yet in this round
   stop: false,
   total: 0,
   done: 0,
@@ -894,20 +899,42 @@ function filterLabel() {
   return parts.length ? parts.join(', ') : 'all shown products';
 }
 
+function pullKey(list) {
+  return list.map(p => p.id).join(',');
+}
+
+// products still to pull in this round; a new round starts when the table shows different products
+function pullQueue() {
+  const list = visibleProducts();
+  const key = pullKey(list);
+  if (key !== pull.key) return { list, key, ids: list.map(p => p.id), fresh: true };
+  return { list, key, ids: pull.remaining, fresh: false };
+}
+
 function paintBulk() {
   if (!dashUI) return;
-  const n = visibleProducts().length;
+  const q = pullQueue();
+  const n = q.list.length;
+  const left = q.ids.length;
+  const next = Math.min(PULL_BATCH, left);
   const head = el('div', { class: 'section-head' },
     el('div', {},
       el('h2', { text: 'Website prices' }),
       el('p', { class: 'muted small', text:
         'Pulls each competitor website for the products in the table. The first pull of a product finds and saves ' +
-        'its page on each site; later pulls go straight to that page. Pages already saved to another product are skipped.' })),
+        'its page on each site; later pulls go straight to that page. Pages already saved to another product are skipped. ' +
+        `Each press pulls the next ${PULL_BATCH} products and then stops; press again for the next ${PULL_BATCH}.` })),
     pull.running
       ? el('button', { type: 'button', class: 'btn danger', disabled: pull.stop, onclick: () => { pull.stop = true; paintBulk(); } },
         pull.stop ? 'Stopping…' : 'Stop')
-      : el('button', { type: 'button', class: 'btn', disabled: !n, onclick: startBulkPull },
-        `Pull website prices for ${n} product${n === 1 ? '' : 's'}`));
+      : el('div', { class: 'actions' },
+        !q.fresh && left < n
+          ? el('button', { type: 'button', class: 'btn ghost', onclick: () => { pull.key = ''; pull.remaining = []; paintBulk(); } }, 'Start over')
+          : null,
+        el('button', { type: 'button', class: 'btn', disabled: !left, onclick: startBulkPull },
+          !n ? 'No products shown'
+            : !left ? `All ${n} products pulled`
+            : `Pull next ${next} product${next === 1 ? '' : 's'} (${left} of ${n} left)`)));
 
   const body = [];
   if (pull.total) {
@@ -929,7 +956,10 @@ function paintBulk() {
 
 async function startBulkPull() {
   if (pull.running) return;
-  const products = visibleProducts().slice();
+  const q = pullQueue();
+  const byId = new Map(q.list.map(p => [p.id, p]));
+  const batchIds = q.ids.slice(0, PULL_BATCH);
+  const products = batchIds.map(id => byId.get(id)).filter(Boolean);
   if (!products.length) return;
   let comps;
   try {
@@ -944,15 +974,17 @@ async function startBulkPull() {
   }
   Object.assign(pull, {
     running: true, stop: false, done: 0, priced: 0, indexed: 0, failed: 0, errors: [],
+    key: q.key, remaining: q.ids.slice(),
     total: products.length * comps.length,
-    label: `${products.length} products (${filterLabel()}) × ${comps.length} sites`,
+    label: `${products.length} of ${q.list.length} products (${filterLabel()}) × ${comps.length} sites`,
     lanes: comps.map(c => ({ id: c.id, name: c.name, done: 0, total: products.length, priced: 0, indexed: 0, failed: 0, blocked: null })),
   });
   paintBulk();
 
   // one lane per site, run side by side; each lane checks one product at a time so a site sees one request at a time
+  const finished = products.map(() => 0);   // lanes done per product; a product leaves the queue once every lane has done it
   await Promise.all(pull.lanes.map(async lane => {
-    for (const p of products) {
+    for (const [i, p] of products.entries()) {
       if (pull.stop || lane.blocked) break;
       let r;
       try {
@@ -973,16 +1005,22 @@ async function startBulkPull() {
         lane.failed++; pull.failed++;
         pull.errors.push(`${lane.name} · ${p.name || p.sku || p.id}: ${r?.error || 'no price found'}`);
       }
+      finished[i]++;
       paintBulk();
     }
   }));
 
+  // a product counts as pulled once every site that was not paused has checked it
+  const lanesRun = pull.lanes.filter(l => !l.blocked).length;
+  const pulled = new Set(products.filter((p, i) => lanesRun > 0 && finished[i] >= lanesRun).map(p => p.id));
+  pull.remaining = pull.remaining.filter(id => !pulled.has(id));
   const stopped = pull.stop;
   pull.running = false;
   pull.stop = false;
   paintBulk();
   notify(pull.failed ? 'warn' : 'ok',
-    `${stopped ? 'Stopped' : 'Finished'}: ${pull.priced} prices pulled, ${pull.indexed} new product pages indexed, ${pull.failed} not found.`,
+    `${stopped ? 'Stopped' : 'Batch done'}: ${pull.priced} prices pulled, ${pull.indexed} new product pages indexed, ${pull.failed} not found.` +
+      (pull.remaining.length ? ` ${pull.remaining.length} products left: press the button again for the next batch.` : ''),
     pull.errors.slice(0, 50));
   if (dashUI) loadDashboard();
 }
@@ -1976,8 +2014,11 @@ function domainImportSection(target) {
     out);
 }
 
-// bulk index: find every product's page on its manufacturer's website. Runs in this tab, one lane per site,
-// one product at a time per site, paced and robots.txt-aware on the server. Keeps running while you browse.
+// bulk index: find products' pages on their manufacturer's website. Runs in this tab, one lane per site,
+// one product at a time per site, paced and robots.txt-aware on the server. Each click runs one batch
+// (at most MFR_BATCH_PER_SITE products per site, MFR_BATCH_TOTAL in all) and then stops.
+const MFR_BATCH_PER_SITE = 10;
+const MFR_BATCH_TOTAL = 40;
 const mfrIndex = {
   running: false, stop: false, retry: false,
   total: 0, done: 0, found: 0, missed: 0,
@@ -2020,12 +2061,13 @@ function paintMfrIndex() {
       el('p', { class: 'muted small', text:
         'Finds each product’s own page on its brand’s website and fills in blank details (name, description, image, specs). ' +
         'Only real product pages are kept: search results, categories and “featured” listings are skipped. ' +
-        'Each site gets one request at a time, at least 2 seconds apart (longer if its robots.txt asks), and the run stops for a site that asks us to back off.' })),
+        'Each site gets one request at a time, at least 2 seconds apart (longer if its robots.txt asks), and the run stops for a site that asks us to back off. ' +
+        `Each press indexes up to ${MFR_BATCH_TOTAL} products (${MFR_BATCH_PER_SITE} per site) and then stops; press again for more.` })),
     mfrIndex.running
       ? el('button', { type: 'button', class: 'btn danger', disabled: mfrIndex.stop, onclick: () => { mfrIndex.stop = true; paintMfrIndex(); } },
         mfrIndex.stop ? 'Stopping…' : 'Stop')
       : el('button', { type: 'button', class: 'btn', disabled: !pending, onclick: startMfrIndex },
-        info ? `Index ${pending} product${pending === 1 ? '' : 's'} on ${sites.filter(m => m.pending.length).length} site${sites.filter(m => m.pending.length).length === 1 ? '' : 's'}` : 'Loading…'));
+        info ? (pending ? `Index next ${mfrBatch(sites).reduce((n, l) => n + l.ids.length, 0)} (${pending} pending on ${sites.filter(m => m.pending.length).length} site${sites.filter(m => m.pending.length).length === 1 ? '' : 's'})` : 'Nothing to index') : 'Loading…'));
   const body = [];
   if (info && !mfrIndex.running) {
     body.push(el('p', { class: 'small', text:
@@ -2049,11 +2091,22 @@ function paintMfrIndex() {
   host.replaceChildren(head, ...body);
 }
 
+// this click's batch: up to MFR_BATCH_PER_SITE products per site, MFR_BATCH_TOTAL in all
+function mfrBatch(sites) {
+  let room = MFR_BATCH_TOTAL;
+  const lanes = [];
+  for (const m of sites.filter(x => !x.blockedUntil && x.pending.length)) {
+    if (room <= 0) break;
+    const ids = m.pending.slice(0, Math.min(MFR_BATCH_PER_SITE, room));
+    room -= ids.length;
+    lanes.push({ id: m.id, brand: m.brand, ids, done: 0, total: ids.length, found: 0, blocked: null });
+  }
+  return lanes;
+}
+
 async function startMfrIndex() {
   if (mfrIndex.running || !mfrIndex.info) return;
-  const lanes = mfrIndex.info.manufacturers
-    .filter(m => !m.blockedUntil && m.pending.length)
-    .map(m => ({ id: m.id, brand: m.brand, ids: m.pending.slice(), done: 0, total: m.pending.length, found: 0, blocked: null }));
+  const lanes = mfrBatch(mfrIndex.info.manufacturers);
   if (!lanes.length) return;
   Object.assign(mfrIndex, {
     running: true, stop: false, done: 0, found: 0, missed: 0, errors: [], lanes,
@@ -2081,7 +2134,7 @@ async function startMfrIndex() {
   mfrIndex.running = false;
   mfrIndex.stop = false;
   notify(mfrIndex.missed ? 'warn' : 'ok',
-    `${stopped ? 'Stopped' : 'Finished'}: ${mfrIndex.found} manufacturer pages found, ${mfrIndex.missed} not found.`,
+    `${stopped ? 'Stopped' : 'Batch done'}: ${mfrIndex.found} manufacturer pages found, ${mfrIndex.missed} not found. Press Index again for the next batch.`,
     mfrIndex.errors.slice(0, 50));
   await loadMfrPending();
 }
@@ -2151,7 +2204,9 @@ const parseRecipe = r => {
 const CONF_TEXT = { high: 'High confidence', medium: 'Medium confidence', low: 'Low confidence, check it' };
 const confBadge = c => el('span', { class: `conf conf-${c}`, text: CONF_TEXT[c] || c });
 
-// ---------- find brand websites automatically (runs in this tab; nothing is saved until reviewed) ----------
+// ---------- find brand websites (runs in this tab when pressed; nothing is saved until reviewed) ----------
+// Each click looks up one batch of FIND_BATCH brands and then stops.
+const FIND_BATCH = 10;
 const mfrFind = {
   running: false, stop: false, retry: false,
   info: null, host: null,
@@ -2188,12 +2243,13 @@ function paintMfrFind() {
         'Looks for the official website of each brand on your products that has no website yet. ' +
         'It tries likely addresses (brand.com, brand.com.au) and only offers a site when its address or its page title names the brand. ' +
         'No search engine is used, so some brands will not be found and some guesses can be wrong: check them below before saving. ' +
-        'Each candidate site gets its robots.txt read first and one home-page request.' })),
+        'Each candidate site gets its robots.txt read first and one home-page request. ' +
+        `Each press looks up the next ${FIND_BATCH} brands and then stops.` })),
     mfrFind.running
       ? el('button', { type: 'button', class: 'btn danger', disabled: mfrFind.stop, onclick: () => { mfrFind.stop = true; paintMfrFind(); } },
         mfrFind.stop ? 'Stopping…' : 'Stop')
-      : el('button', { type: 'button', class: 'btn', disabled: !todo.length, onclick: () => startMfrFind(todo) },
-        info ? (todo.length ? `Find websites for ${todo.length} brand${todo.length === 1 ? '' : 's'}` : 'No brands to look up') : 'Loading…'));
+      : el('button', { type: 'button', class: 'btn', disabled: !todo.length, onclick: () => startMfrFind(todo.slice(0, FIND_BATCH)) },
+        info ? (todo.length ? `Find websites for next ${Math.min(FIND_BATCH, todo.length)} brand${Math.min(FIND_BATCH, todo.length) === 1 ? '' : 's'} (${todo.length} left)` : 'No brands to look up') : 'Loading…'));
   const body = [];
   if (info && !mfrFind.running) {
     const parts = [`${info.withSite} brand${info.withSite === 1 ? ' has' : 's have'} a website already and ${info.withSite === 1 ? 'is' : 'are'} skipped.`];
@@ -2247,7 +2303,7 @@ async function startMfrFind(todo) {
   const stopped = mfrFind.stop;
   Object.assign(mfrFind, { running: false, stop: false });
   const found = mfrFind.results.filter(r => r.found).length;
-  notify('ok', `${stopped ? 'Stopped' : 'Finished'}: ${found} of ${mfrFind.results.length} brand websites found. Review them and press Save.`);
+  notify('ok', `${stopped ? 'Stopped' : 'Batch done'}: ${found} of ${mfrFind.results.length} brand websites found. Review them and press Save.`);
   paintMfrFind();
 }
 
@@ -2642,7 +2698,7 @@ function siteIndexBlock(c) {
   const BATCH = 15;
 
   let running = null;   // 'index' | 'crawl' | 'refresh' | null
-  let cancel = false;   // Stop was pressed for the running crawl/refresh loop
+  let remaining = { crawl: null, refresh: null };   // what the last batch said is left, shown on the buttons
   let pause = null;     // { until: epoch ms | null } while the site has asked us to slow down
 
   const fmt = n => Number(n || 0).toLocaleString();
@@ -2675,10 +2731,12 @@ function siteIndexBlock(c) {
   function paintButtons() {
     const busy = running !== null;
     indexBtn.disabled = busy;
-    crawlBtn.disabled = (busy && running !== 'crawl') || (running === 'crawl' && cancel);
-    refreshBtn.disabled = (busy && running !== 'refresh') || (running === 'refresh' && cancel);
-    crawlBtn.textContent = running === 'crawl' ? (cancel ? 'Stopping…' : 'Stop') : 'Crawl pages';
-    refreshBtn.textContent = running === 'refresh' ? (cancel ? 'Stopping…' : 'Stop') : 'Refresh prices';
+    crawlBtn.disabled = busy;
+    refreshBtn.disabled = busy;
+    const label = (kind, verb) => running === kind ? `${verb}…`
+      : `${verb} next ${BATCH}` + (remaining[kind] ? ` (${fmt(remaining[kind])} left)` : '');
+    crawlBtn.textContent = label('crawl', 'Crawl');
+    refreshBtn.textContent = label('refresh', 'Refresh');
   }
 
   async function refresh() {
@@ -2705,15 +2763,14 @@ function siteIndexBlock(c) {
     }
   }
 
-  // Shared loop for Crawl and Refresh prices: runs batches until nothing remains,
-  // Stop is pressed, or the site asks us to slow down.
-  async function runBatches(kind) {
+  // Crawl and Refresh prices: one batch of BATCH pages per press, then stop. Nothing continues on its own.
+  async function runBatch(kind) {
     const isCrawl = kind === 'crawl';
     const path = isCrawl ? '/crawl' : '/refresh';
     const body = isCrawl
       ? { limit: BATCH, ...(allBox.checked ? { all: true } : {}) }
       : { limit: BATCH };
-    running = kind; cancel = false; paintButtons();
+    running = kind; paintButtons();
     errEl.textContent = ''; resultEl.textContent = '';
     let done = 0;
     let skipped = 0;
@@ -2721,30 +2778,27 @@ function siteIndexBlock(c) {
     let ignored = 0;
     let blockedHit = false;
     try {
-      let r;
-      do {
-        r = await api(`${base}${path}`, { method: 'POST', body });
-        done += Number(isCrawl ? r.crawled : r.refreshed) || 0;
-        skipped += Number(r.skipped) || 0;
-        if (isCrawl) { redirected += Number(r.redirected) || 0; ignored = Number(r.ignored) || 0; }
-        const until = toMs(r.until ?? r.blockedUntil);
-        if (r.blocked === true || (until && until > Date.now())) {
-          blockedHit = true;
-          applyPause(r.until ?? r.blockedUntil);
-          break;
-        }
-        await refresh();
-      } while (r && r.remaining > 0 && !cancel);
+      const r = await api(`${base}${path}`, { method: 'POST', body });
+      done += Number(isCrawl ? r.crawled : r.refreshed) || 0;
+      skipped += Number(r.skipped) || 0;
+      if (isCrawl) { redirected += Number(r.redirected) || 0; ignored = Number(r.ignored) || 0; }
+      const until = toMs(r.until ?? r.blockedUntil);
+      if (r.blocked === true || (until && until > Date.now())) {
+        blockedHit = true;
+        applyPause(r.until ?? r.blockedUntil);
+      }
+      remaining[kind] = Number(r.remaining) || 0;
       const label = isCrawl ? 'Crawl' : 'Refresh';
       const verb = isCrawl ? 'crawled' : 'refreshed';
-      const head = blockedHit ? `${label} paused by site.` : cancel ? `${label} stopped.` : `${label} finished.`;
+      const head = blockedHit ? `${label} paused by site.` : `${label} batch done.`;
       resultEl.textContent = `${head} ${fmt(done)} ${verb}${skipped ? `, ${fmt(skipped)} skipped (robots.txt)` : ''}` +
         `${redirected ? `, ${fmt(redirected)} moved to a new URL` : ''}.` +
-        (isCrawl && ignored ? ` ${fmt(ignored)} URLs not opened (don't look like your products).` : '');
+        (isCrawl && ignored ? ` ${fmt(ignored)} URLs not opened (don't look like your products).` : '') +
+        (!blockedHit && remaining[kind] ? ` ${fmt(remaining[kind])} left: press again for the next ${BATCH}.` : '');
     } catch (e) {
       showError(e);
     } finally {
-      running = null; cancel = false; paintButtons();
+      running = null; paintButtons();
       await refresh();
     }
   }
@@ -2764,15 +2818,8 @@ function siteIndexBlock(c) {
     }
   });
 
-  crawlBtn.addEventListener('click', () => {
-    if (running === 'crawl') { cancel = true; paintButtons(); return; }
-    runBatches('crawl');
-  });
-
-  refreshBtn.addEventListener('click', () => {
-    if (running === 'refresh') { cancel = true; paintButtons(); return; }
-    runBatches('refresh');
-  });
+  crawlBtn.addEventListener('click', () => { if (!running) runBatch('crawl'); });
+  refreshBtn.addEventListener('click', () => { if (!running) runBatch('refresh'); });
 
   clearBtn.addEventListener('click', async () => {
     clearBtn.disabled = true;
