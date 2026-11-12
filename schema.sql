@@ -160,3 +160,10 @@ CREATE TABLE IF NOT EXISTS manufacturer_misses (
   manufacturer_id INTEGER NOT NULL,
   tried_at TEXT NOT NULL
 );
+
+-- when a brand's website was last looked for automatically (References > Find brand websites); found = host or NULL
+CREATE TABLE IF NOT EXISTS manufacturer_discovery (
+  brand TEXT PRIMARY KEY COLLATE NOCASE,
+  tried_at TEXT NOT NULL,
+  found TEXT
+);

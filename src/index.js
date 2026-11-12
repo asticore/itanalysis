@@ -1955,6 +1955,11 @@ async function ensureExtraTables(env) {
          PRIMARY KEY (product_id, column_id))`,
       'CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)',
       // products a manufacturer lookup did not find, so a bulk index skips them for a while
+      // when a brand's website was last looked for automatically (found = saved host or null)
+      `CREATE TABLE IF NOT EXISTS manufacturer_discovery (
+         brand TEXT PRIMARY KEY COLLATE NOCASE,
+         tried_at TEXT NOT NULL,
+         found TEXT)`,
       `CREATE TABLE IF NOT EXISTS manufacturer_misses (
          product_id INTEGER PRIMARY KEY REFERENCES products(id),
          manufacturer_id INTEGER NOT NULL,
@@ -2166,6 +2171,7 @@ const mfrOut = (m) => {
     id: m.id, brand: m.brand, domain: m.domain, products: m.products ?? undefined,
     searchUrl: recipe.searchUrl || null, linkPattern: recipe.linkPattern || null,
     blockedUntil: activeBlock(m),
+    discovered: recipe.discovered || null,
   };
 };
 
@@ -2222,7 +2228,10 @@ async function updateManufacturer(env, id, request) {
   let domain = m.domain;
   if ('domain' in b) {
     domain = clean(b.domain);
-    if (domain !== m.domain) delete recipe.robots; // new site: fetch its robots.txt again
+    if (domain !== m.domain) {
+      delete recipe.robots; // new site: fetch its robots.txt again
+      delete recipe.discovered; // typed in by hand, no longer a guess
+    }
   }
   await env.DB
     .prepare('UPDATE manufacturers SET domain = ?, recipe = ? WHERE id = ?')
@@ -2237,6 +2246,182 @@ async function deleteManufacturer(env, id) {
     env.DB.prepare('DELETE FROM manufacturers WHERE id = ?').bind(id),
   ]);
   return json({ ok: true });
+}
+
+// ---------- finding a brand's own website (driven from the browser, one brand per call) ----------
+// No search engine: likely addresses are tried (brand.com, brand.com.au, ...) and a site only counts when its
+// address and/or its page title name the brand. Results are shown for review; nothing is saved here.
+const DISCOVER_RETRY_DAYS = 7;
+const DISCOVER_TIMEOUT_MS = 8000;
+const GENERIC_BRANDS = new Set(['generic', 'unbranded', 'nobrand', 'oem', 'na', 'none', 'various', 'other', 'unknown', 'misc', 'assorted', 'nil']);
+const PARKED_RE = /domain (?:name )?(?:is )?for sale|buy this domain|this domain (?:may be|is) for sale|parked (?:free|domain)|hugedomains|sedo(?:parking)?\.com|dan\.com|afternic|godaddy\.com\/domainsearch|domain has expired|account suspended|website coming soon|under construction/i;
+
+const htmlText = (s) =>
+  String(s || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/gi, '&').replace(/&#0*39;|&apos;/gi, "'").replace(/&quot;/gi, '"')
+    .replace(/&nbsp;|&#160;/gi, ' ').replace(/&#x?[0-9a-f]+;/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+
+// candidate addresses for a brand, most likely first
+function brandDomainGuesses(brand) {
+  const words = String(brand).toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9\s-]/g, '').split(/[\s-]+/).filter(Boolean);
+  if (!words.length) return [];
+  const joined = words.join(''), hyph = words.join('-');
+  const names = [joined];
+  if (hyph !== joined) names.push(hyph);
+  const out = [];
+  for (const n of names) {
+    if (n.length < 2 || n.length > 40) continue;
+    out.push(`${n}.com`, `${n}.com.au`);
+  }
+  // a long brand like "Logitech International" is often just logitech.com
+  if (words.length > 1 && words[0].length >= 4) out.push(`${words[0]}.com`);
+  return [...new Set(out)].slice(0, 5);
+}
+
+// one polite fetch of a candidate's home page: robots.txt first, honest user agent, short timeout
+async function probeSite(env, host) {
+  const sig = () => AbortSignal.timeout(DISCOVER_TIMEOUT_MS);
+  const base = `https://${host}`;
+  let robots = { disallow: [] };
+  try {
+    const r = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', signal: sig(), cf: { cacheTtl: 0 } });
+    if (BLOCK_STATUS.includes(r.status) || r.headers.has('retry-after')) return { host, error: `asked us to back off (HTTP ${r.status})` };
+    if (r.ok) robots = parseRobots(await r.text());
+    // robots.txt for another host after a redirect is checked on that host below
+  } catch (e) {
+    return { host, error: e.name === 'TimeoutError' ? 'no answer' : 'does not exist or cannot be reached' };
+  }
+  if (!allowed(robots, `${base}/`)) return { host, error: 'robots.txt disallows the home page' };
+  await sleep(1000 + Math.random() * 500);
+  let r;
+  try {
+    r = await fetch(`${base}/`, { headers: uaHeaders(env), redirect: 'follow', signal: sig(), cf: { cacheTtl: 0 } });
+  } catch (e) {
+    return { host, error: e.name === 'TimeoutError' ? 'no answer' : 'cannot be reached' };
+  }
+  if (BLOCK_STATUS.includes(r.status) || r.headers.has('retry-after')) return { host, error: `asked us to back off (HTTP ${r.status})` };
+  if (!r.ok) return { host, error: `HTTP ${r.status}` };
+  if (!/html/i.test(r.headers.get('content-type') || 'text/html')) return { host, error: 'not a web page' };
+  const html = (await r.text()).slice(0, 300000);
+  let finalHost = host;
+  try { finalHost = new URL(r.url || base).hostname.toLowerCase(); } catch {}
+  const title = htmlText((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1]).slice(0, 200);
+  const siteName = htmlText(metaContent(html, 'og:site_name')).slice(0, 120);
+  const ogTitle = htmlText(metaContent(html, 'og:title')).slice(0, 200);
+  // plain page text (scripts and styles left out), to count how often the brand is named
+  const body = alnum(htmlText(html.slice(0, 200000).replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, ' ')).slice(0, 60000));
+  return { host, finalHost, url: r.url || `${base}/`, title, siteName, ogTitle, body, parked: PARKED_RE.test(title + ' ' + html.slice(0, 20000)) };
+}
+
+function metaContent(html, prop) {
+  const p = reEsc(prop);
+  const m = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${p}["'][^>]*content=["']([^"']*)`, 'i')) ||
+    html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]*(?:property|name)=["']${p}["']`, 'i'));
+  return m ? m[1] : '';
+}
+
+// high: the address and the page both name the brand; medium: one of them does; otherwise rejected
+function scoreProbe(brand, p) {
+  if (p.error) return { ...p, confidence: null, reason: p.error };
+  if (p.parked) return { ...p, confidence: null, reason: 'looks like a parked or for-sale domain' };
+  const key = alnum(brand);
+  const label = alnum(siteLabel(p.finalHost));
+  const domainNames = label === key || (key.length >= 4 && (label.startsWith(key) || (key.startsWith(label) && label.length >= 4)));
+  const text = alnum(`${p.title} ${p.siteName} ${p.ogTitle}`);
+  const pageNames = key.length >= 2 && text.includes(key);
+  const moved = hostKey(p.finalHost) !== hostKey(p.host);
+  if (domainNames && pageNames) return { ...p, confidence: 'high', reason: `address and page title both name ${brand}${moved ? ` (redirected from ${p.host})` : ''}` };
+  if (pageNames) return { ...p, confidence: 'medium', reason: `page title names ${brand}, address ${p.finalHost} does not match exactly` };
+  const mentions = key.length >= 3 && p.body ? p.body.split(key).length - 1 : 0;
+  if (domainNames && mentions >= 3) return { ...p, confidence: 'medium', reason: `address matches and the page names ${brand} ${mentions} times, but not in its title` };
+  if (domainNames && !moved) return { ...p, confidence: 'low', reason: `address matches but the page barely mentions ${brand}` };
+  return { ...p, confidence: null, reason: `page does not mention ${brand}` };
+}
+
+const CONF_RANK = { high: 3, medium: 2, low: 1 };
+
+// brands on products that have no manufacturer website yet
+async function discoverList(env, url) {
+  const retry = url.searchParams.get('retry') === '1';
+  const since = new Date(Date.now() - DISCOVER_RETRY_DAYS * 86400000).toISOString();
+  const [brandRows, mfrs, tries] = await Promise.all([
+    env.DB.prepare("SELECT TRIM(brand) AS brand, COUNT(*) AS n FROM products WHERE brand IS NOT NULL AND TRIM(brand) != '' GROUP BY TRIM(brand) COLLATE NOCASE ORDER BY COUNT(*) DESC").all(),
+    env.DB.prepare('SELECT brand, domain FROM manufacturers').all(),
+    env.DB.prepare('SELECT brand, tried_at, found FROM manufacturer_discovery').all(),
+  ]);
+  const hasSite = new Set(mfrs.results.filter((m) => clean(m.domain)).map((m) => m.brand.toLowerCase()));
+  const tried = new Map(tries.results.map((t) => [t.brand.toLowerCase(), t]));
+  const brands = [], recent = [];
+  let withSite = 0, generic = 0;
+  for (const r of brandRows.results) {
+    const k = r.brand.toLowerCase();
+    if (hasSite.has(k)) { withSite++; continue; }
+    if (GENERIC_BRANDS.has(alnum(r.brand))) { generic++; continue; }
+    const t = tried.get(k);
+    const row = { brand: r.brand, products: r.n, triedAt: t?.tried_at || null };
+    if (t && !t.found && t.tried_at > since && !retry) recent.push(row);
+    else brands.push(row);
+  }
+  return json({ retryDays: DISCOVER_RETRY_DAYS, brands, recentMisses: recent, withSite, generic });
+}
+
+// tries the likely addresses for one brand; returns the best match (or none) and what was tried. Saves nothing
+// except the time of the attempt, so a "not found" brand is not retried for a week unless asked.
+async function discoverBrand(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const brand = clean(b.brand);
+  if (!brand) return json({ error: 'brand required' }, 400);
+  const guesses = brandDomainGuesses(brand);
+  const tried = [];
+  let best = null;
+  for (const host of guesses) {
+    const s = scoreProbe(brand, await probeSite(env, host));
+    tried.push({ host, finalHost: s.finalHost || null, title: s.title || s.siteName || null, confidence: s.confidence, reason: s.reason });
+    if (s.confidence && (!best || CONF_RANK[s.confidence] > CONF_RANK[best.confidence])) best = s;
+    if (best?.confidence === 'high') break;
+  }
+  await env.DB
+    .prepare('INSERT OR REPLACE INTO manufacturer_discovery (brand, tried_at, found) VALUES (?, ?, ?)')
+    .bind(brand, new Date().toISOString(), best ? normalHost(best.finalHost) : null)
+    .run();
+  return json({
+    brand,
+    found: best ? { domain: normalHost(best.finalHost), url: best.url, title: best.title || best.siteName || best.ogTitle || '', confidence: best.confidence, reason: best.reason } : null,
+    tried,
+  });
+}
+
+// saves reviewed results: { items: [{ brand, domain, confidence? }] }. A brand that already has a website is
+// left alone (edit it in the table instead). The confidence is kept so the table can show it was found automatically.
+async function saveDiscovered(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const items = Array.isArray(b.items) ? b.items.slice(0, 500) : [];
+  const existing = new Map((await env.DB.prepare('SELECT id, brand, domain, recipe FROM manufacturers').all()).results.map((m) => [m.brand.toLowerCase(), m]));
+  const stmts = [];
+  const result = { saved: 0, skipped: [] };
+  for (const it of items) {
+    const brand = clean(it?.brand);
+    const host = normalHost(it?.domain);
+    if (!brand || !host) { result.skipped.push(`${brand || '?'}: no valid website`); continue; }
+    const conf = ['high', 'medium', 'low'].includes(it.confidence) ? it.confidence : null;
+    const discovered = conf ? { confidence: conf, at: new Date().toISOString() } : null;
+    const m = existing.get(brand.toLowerCase());
+    if (m && clean(m.domain)) { result.skipped.push(`${m.brand}: already has ${m.domain}`); continue; }
+    if (m) {
+      const recipe = m.recipe ? JSON.parse(m.recipe) : {};
+      delete recipe.robots;
+      if (discovered) recipe.discovered = discovered; else delete recipe.discovered;
+      stmts.push(env.DB.prepare('UPDATE manufacturers SET domain = ?, recipe = ? WHERE id = ?').bind(host, Object.keys(recipe).length ? JSON.stringify(recipe) : null, m.id));
+    } else {
+      stmts.push(env.DB.prepare('INSERT INTO manufacturers (brand, domain, recipe) VALUES (?, ?, ?)').bind(brand, host, discovered ? JSON.stringify({ discovered }) : null));
+    }
+    existing.set(brand.toLowerCase(), { brand, domain: host });
+    result.saved++;
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json(result);
 }
 
 // ---------- bulk manufacturer indexing (driven from the browser, one product at a time per site) ----------
@@ -3089,6 +3274,9 @@ export default {
       if ((m = path.match(/^\/api\/settings\/([a-z_]+)$/)) && method === 'PUT') return await putSetting(env, m[1], request);
       if (path === '/api/manufacturers' && method === 'GET') return await listManufacturers(env);
       if (path === '/api/manufacturers/pending' && method === 'GET') return await manufacturerPending(env, url);
+      if (path === '/api/manufacturers/discover' && method === 'GET') return await discoverList(env, url);
+      if (path === '/api/manufacturers/discover' && method === 'POST') return await discoverBrand(env, request);
+      if (path === '/api/manufacturers/discovered' && method === 'POST') return await saveDiscovered(env, request);
       if (path === '/api/import/domains' && method === 'POST') return await importDomains(env, request);
       if (path === '/api/manufacturers' && method === 'POST') return await createManufacturer(env, request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'PUT') return await updateManufacturer(env, +m[1], request);

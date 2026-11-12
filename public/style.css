@@ -591,3 +591,17 @@ a.tab { text-decoration: none; color: var(--muted); display: inline-block; }
 .ref-block { margin-top: 16px; }
 td .ok, span.ok { color: var(--good); }
 .tabs { flex-wrap: wrap; }
+
+/* References: condensed tables and detail popups */
+table.data.compact th, table.data.compact td { padding-top: 6px; padding-bottom: 6px; vertical-align: middle; }
+table.data.compact input[type="text"] { width: 100%; min-width: 140px; }
+td.nowrap, .nowrap { white-space: nowrap; }
+dialog.modal.wide { width: min(900px, calc(100vw - 32px)); }
+dialog.modal .modal-body { margin-top: 8px; }
+dialog.modal .field input, dialog.modal .field textarea { width: 100%; }
+.table-filter { min-width: 180px; }
+.find-review { margin-top: 12px; }
+.conf { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.8em; font-weight: 600; white-space: nowrap; background: var(--bg); }
+.conf-high { background: var(--good-bg); color: var(--good); }
+.conf-medium { background: var(--warn-bg); }
+.conf-low { background: var(--bad-bg); color: var(--bad); }
