@@ -29,3 +29,8 @@ Protect the Worker with Cloudflare Access (Zero Trust -> Access -> Applications 
 
 - "Median of the rest" = median of all prices for that day excluding the lowest.
 - Pages behind bot protection (Cloudflare challenge, JS-only rendering) cannot be read by a plain fetch; set a manual recipe or add a browser-rendering step later.
+
+## Find a page with a search engine / category attributes
+
+- **Find via search** (product page, Websites table): runs one search per button press. Set a Worker secret `BRAVE_SEARCH_KEY` (Brave Search API) or `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` (Google Programmable Search). Without a key the popup offers Google/Bing links and a paste-a-link checker.
+- **References > Categories**: starter categories with attributes (laptop, router, ...), editable. Values are stored in the product specs. "Pull specs" reads manufacturer pages in batches of 10 and only when pressed.

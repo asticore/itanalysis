@@ -238,6 +238,7 @@ async function productDetail(env, id, url) {
     competitors: comps.results, pages: pages.results,
     equivalents, columns, custom: custom.get(id) || {},
     manufacturer: mfr ? mfrOut(mfr) : null, manufacturerPage: mfrPage || null,
+    category: await categoryOf(env, p), categories: (await loadCategories(env)).map((c) => ({ id: c.id, name: c.name })),
   });
 }
 
@@ -2296,6 +2297,7 @@ async function ensureExtraTables(env) {
     ].map((q) => env.DB.prepare(q))
   );
   await dropListingPages(env);
+  await ensureCategoryTables(env);
 }
 
 // one-off: pages found automatically before listing pages were refused (search results, "featured", categories)
@@ -3070,7 +3072,13 @@ async function manufacturerLookup(env, productId, request) {
   const ow = b.overwrite === true;
   const pick = (cur, found) => (ow ? found ?? cur : cur ?? found);
   const old = parseSpecs(p.specs) || {};
-  const specs = ow ? { ...old, ...d.specs } : { ...d.specs, ...old };
+  let specs = ow ? { ...old, ...d.specs } : { ...d.specs, ...old };
+  // the product's category decides which attributes to read from the page (CPU, RAM, ...); set values are kept
+  const cat = await categoryOf(env, p);
+  if (cat) {
+    const pageText = htmlText(page.html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')).slice(0, 60000);
+    specs = withAttributes(specs, attributesFrom(cat.attributes, d.specs, `${d.name || ''} ${d.description || ''} ${pageText.slice(0, 4000)}`), ow).specs;
+  }
   const next = {
     ean: p.ean ?? (await freeValue(env.DB, 'ean', d.gtin, p.id)),
     mpn: p.mpn ?? (await freeValue(env.DB, 'mpn', d.mpn, p.id)),
@@ -3103,6 +3111,644 @@ async function manufacturerLookup(env, productId, request) {
   await env.DB.batch(stmts);
   const updated = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(p.id).first();
   return json({ ok: true, url: page.url, via, filled, learned: !!learned, product: productRow(updated) });
+}
+
+// ---------- search-engine page lookup (only when a button is pressed) ----------
+// One search-engine API call per press. Results are shown for review; nothing is saved until the user picks one.
+// Provider: Brave Search API (BRAVE_SEARCH_KEY) or Google Programmable Search (GOOGLE_CSE_KEY + GOOGLE_CSE_CX).
+// Without a key the app offers search links that open in the user's own browser plus a paste-and-check box.
+const SEARCH_RESULTS = 10;
+const SEARCH_TIMEOUT_MS = 10000;
+const SEARCH_MIN_GAP_MS = 1200;
+let lastSearchAt = 0;
+
+const userError = (msg) => Object.assign(new Error(msg), { userError: true });
+
+function searchProvider(env) {
+  if (clean(env.BRAVE_SEARCH_KEY)) return 'brave';
+  if (clean(env.GOOGLE_CSE_KEY) && clean(env.GOOGLE_CSE_CX)) return 'google';
+  return null;
+}
+const PROVIDER_LABEL = { brave: 'Brave Search', google: 'Google Programmable Search' };
+
+const bareHost = (d) =>
+  clean(d)?.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '').replace(/^www\./i, '').toLowerCase() || null;
+
+// identifiers worth searching for, most specific first (SKU first: that is what Matt searches by)
+const lookupIds = (p) => [...new Set([p.sku, p.mpn, p.ean].map(clean).filter((t) => t && t.length >= 3))];
+
+// ready-made queries for one product on one site: "SKU" site:domain, then variants
+function lookupQueries(p, host, siteName) {
+  const ids = lookupIds(p);
+  const out = [];
+  const add = (label, q) => q && !out.some((x) => x.q === q) && out.push({ label, q });
+  const brand = clean(p.brand);
+  if (ids[0] && host) add('SKU on the site', `"${ids[0]}" site:${host}`);
+  if (clean(p.mpn) && host) add('MPN on the site', `"${clean(p.mpn)}" site:${host}`);
+  if (ids[0] && siteName) add('SKU + site name', `${ids[0]} ${siteName}`);
+  if (brand && ids[0] && host) add('Brand + SKU on the site', `${brand} ${ids[0]} site:${host}`);
+  const words = clean(p.name) || clean(p.description)?.split(/\s+/).slice(0, 8).join(' ');
+  if (words && host) add('Description on the site', `${words} site:${host}`);
+  return out;
+}
+
+const searchLinks = (q) => ({
+  google: `https://www.google.com/search?q=${encodeURIComponent(q)}`,
+  bing: `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
+  duckduckgo: `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
+});
+
+async function webSearch(env, q) {
+  const provider = searchProvider(env);
+  if (!provider) throw userError('No search engine key is set.');
+  const wait = lastSearchAt + SEARCH_MIN_GAP_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastSearchAt = Date.now();
+  let url;
+  const headers = { accept: 'application/json' };
+  if (provider === 'brave') {
+    url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${SEARCH_RESULTS}`;
+    headers['x-subscription-token'] = env.BRAVE_SEARCH_KEY;
+  } else {
+    url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(env.GOOGLE_CSE_KEY)}` +
+      `&cx=${encodeURIComponent(env.GOOGLE_CSE_CX)}&num=${SEARCH_RESULTS}&q=${encodeURIComponent(q)}`;
+  }
+  let r;
+  try {
+    r = await fetch(url, { headers, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
+  } catch {
+    throw userError(`${PROVIDER_LABEL[provider]} did not answer. Try again in a minute.`);
+  }
+  if (r.status === 429) throw userError(`${PROVIDER_LABEL[provider]} says too many searches right now (or the monthly allowance is used up). Try again later.`);
+  if (r.status === 401 || r.status === 403) throw userError(`${PROVIDER_LABEL[provider]} refused the API key (HTTP ${r.status}). Check the secret.`);
+  if (!r.ok) throw userError(`${PROVIDER_LABEL[provider]} error: HTTP ${r.status}.`);
+  const data = await r.json().catch(() => ({}));
+  const raw = provider === 'brave'
+    ? (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description }))
+    : (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet }));
+  return {
+    provider,
+    results: raw
+      .filter((x) => typeof x.url === 'string' && /^https?:\/\//i.test(x.url))
+      .map((x) => ({ url: x.url, title: htmlText(x.title).slice(0, 200), snippet: htmlText(x.snippet).slice(0, 300) })),
+  };
+}
+
+// the site a lookup is for: a retail website (competitors, kind web) or the product's manufacturer
+async function lookupTarget(env, p, b) {
+  if (b.target === 'manufacturer') {
+    const m = await manufacturerFor(env, clean(p.brand));
+    if (!m || !clean(m.domain)) throw userError(`No manufacturer website saved for ${clean(p.brand) || 'this brand'}.`);
+    m._table = 'manufacturers';
+    return { kind: 'manufacturer', site: m, host: bareHost(m.domain), name: m.brand };
+  }
+  const c = await env.DB.prepare(`SELECT * FROM competitors WHERE id = ? AND ${WEB_WITH_DOMAIN}`).bind(+b.siteId || 0).first();
+  if (!c) throw userError('Website not found (or it has no domain).');
+  return { kind: 'web', site: c, host: bareHost(c.domain), name: c.name };
+}
+
+// POST /api/lookup/search { productId, target: 'web'|'manufacturer', siteId?, q? }
+// -> { provider, query, queries, links, results: [{ url, title, snippet, onSite, listing, idMatch, takenBy, current }] }
+async function lookupSearch(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(+b.productId || 0).first();
+  if (!p) return json({ error: 'product not found' }, 404);
+  const t = await lookupTarget(env, p, b);
+  const queries = lookupQueries(p, t.host, t.name);
+  const q = clean(b.q)?.slice(0, 300) || queries[0]?.q;
+  if (!q) return json({ error: 'The product has no SKU, MPN, EAN or description to search for.' }, 400);
+  const provider = searchProvider(env);
+  const base = { provider, providerLabel: PROVIDER_LABEL[provider] || null, query: q, queries, links: searchLinks(q), host: t.host };
+  // suggest: only the ready-made queries and links, no search is made
+  if (!provider || b.suggest === true) return json({ ...base, results: [] });
+
+  const { results } = await webSearch(env, q);
+  const current = t.kind === 'web'
+    ? await mappedPage(env, p.id, t.site.id)
+    : await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE product_id = ?').bind(p.id).first();
+  // which result urls another product already owns on this website
+  let owners = new Map();
+  if (t.kind === 'web' && results.length) {
+    const keys = results.map((r) => pageKey(r.url));
+    const rows = await env.DB
+      .prepare(
+        `SELECT pp.url, pr.id, pr.sku FROM product_pages pp JOIN products pr ON pr.id = pp.product_id
+         WHERE pp.competitor_id = ? AND pp.product_id != ? AND pp.url IN (${keys.map(() => '?').join(',')})`
+      )
+      .bind(t.site.id, p.id, ...keys)
+      .all();
+    owners = new Map(rows.results.map((r) => [r.url, r.sku || `#${r.id}`]));
+  }
+  const ids = lookupIds(p).map(alnum).filter((x) => x.length >= 3);
+  const out = results.map((r) => {
+    const key = pageKey(r.url);
+    const onSite = sameSite(r.url, `https://${t.host}`);
+    let path = '';
+    try { path = alnum(decodeURIComponent(new URL(r.url).pathname)); } catch {}
+    const text = alnum(`${r.title} ${r.snippet}`);
+    return {
+      ...r,
+      url: key,
+      onSite,
+      listing: isListingUrl(key),
+      idInUrl: ids.some((x) => path.includes(x)),
+      idMatch: ids.some((x) => path.includes(x) || text.includes(x)),
+      takenBy: owners.get(key) || null,
+      current: !!current && pageKey(current.url) === key,
+    };
+  });
+  // usable pages first, then the ones mentioning our identifier
+  const score = (r) => (r.onSite && !r.listing && !r.takenBy ? 4 : 0) + (r.idInUrl ? 2 : 0) + (r.idMatch ? 1 : 0);
+  out.sort((a, b2) => score(b2) - score(a));
+  return json({ ...base, results: out });
+}
+
+// POST /api/lookup/check { productId, target, siteId?, url } -> reads that one page (robots.txt + pacing) and says
+// whether it looks like this product's own page: { ok, reason, price, title, url }
+async function lookupCheck(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(+b.productId || 0).first();
+  if (!p) return json({ error: 'product not found' }, 404);
+  const t = await lookupTarget(env, p, b);
+  const u = clean(b.url);
+  if (!u || !/^https?:\/\//i.test(u)) return json({ error: 'Give a full http(s) link.' }, 400);
+  if (!sameSite(u, `https://${t.host}`)) return json({ ok: false, url: u, reason: `not on ${t.host}` });
+  if (isListingUrl(u)) return json({ ok: false, url: u, reason: 'search, category or listing page, not a product page' });
+  const paused = activeBlock(t.site);
+  if (paused) return json({ error: `${t.name} asked us to back off; paused until ${paused}.`, blocked: true, until: paused }, 409);
+  const fetchPage = await fetcherFor(env, t.site);
+  if (!fetchPage) return json({ error: `Could not reach ${t.host}.` }, 409);
+  if (!allowed(fetchPage.robots, u)) return json({ ok: false, url: u, reason: 'robots.txt does not allow reading this page' });
+  const html = await fetchPage(u);
+  if (fetchPage.blockedUntil) return json({ error: `${t.name} asked us to back off; paused until ${fetchPage.blockedUntil}.`, blocked: true }, 409);
+  if (!html) return json({ ok: false, url: u, reason: 'page did not load (gone or not found)' });
+  const landed = pageKey(fetchPage.lastUrl || u);
+  const v = productPageVerdict(html, landed, p);
+  const recipe = t.site.recipe ? JSON.parse(t.site.recipe) : {};
+  const price = t.kind === 'web' ? priceFromHtml(html, recipe)?.price ?? null : null;
+  const title = metaTag(html, 'og:title') || htmlText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '').slice(0, 200) || null;
+  return json({ ok: v.ok, reason: v.ok ? null : v.reason, url: landed, redirected: landed !== pageKey(u), price, title });
+}
+
+// ---------- product categories and their attributes ----------
+// Categories (laptop, router, ...) each hold attribute definitions (CPU, RAM, Wi-Fi standard, ...).
+// Values are stored in products.specs under the attribute label, so the dashboard attribute filters pick them up.
+// Nothing here fetches: sorting and filling use saved data; "Pull specs" runs the manufacturer lookup per button press.
+const CATEGORY_SEED_KEY = 'categories_seeded_v1';
+const CATEGORY_PULL_MAX = 10;
+const DEFAULT_CATEGORIES = [
+  ['Laptop', 'laptop, notebook, ultrabook, chromebook, macbook, 2-in-1', [
+    ['Processor', 'cpu, processor, processor model, processor type, processor name'],
+    ['RAM', 'memory, ram, installed memory, system memory, installed ram, standard memory'],
+    ['Storage', 'storage, ssd, hard drive, hdd, storage capacity, total storage capacity, drive capacity, internal storage'],
+    ['Screen size', 'screen size, display size, diagonal size, display diagonal, screen'],
+    ['Resolution', 'resolution, display resolution, native resolution, screen resolution'],
+    ['Graphics', 'graphics, gpu, graphics card, video card, graphics processor, graphics adapter'],
+    ['Operating system', 'operating system, os, platform'],
+    ['Weight', 'weight, product weight, net weight'],
+  ]],
+  ['Desktop', 'desktop, pc, workstation, tower, mini pc, all-in-one, aio, small form factor, sff', [
+    ['Processor', 'cpu, processor, processor model, processor type'],
+    ['RAM', 'memory, ram, installed memory, system memory'],
+    ['Storage', 'storage, ssd, hard drive, hdd, storage capacity, drive capacity'],
+    ['Graphics', 'graphics, gpu, graphics card, video card'],
+    ['Operating system', 'operating system, os'],
+    ['Form factor', 'form factor, chassis, case type'],
+  ]],
+  ['Monitor', 'monitor, display, lcd, led monitor', [
+    ['Screen size', 'screen size, display size, diagonal size, panel size, viewable size'],
+    ['Resolution', 'resolution, native resolution, max resolution, display resolution'],
+    ['Panel type', 'panel type, panel, panel technology, display technology'],
+    ['Refresh rate', 'refresh rate, max refresh rate, vertical refresh rate'],
+    ['Response time', 'response time'],
+    ['Inputs', 'inputs, video inputs, ports, connectivity, interfaces, connectors, input ports'],
+    ['Brightness', 'brightness, luminance'],
+  ]],
+  ['Router', 'router, modem router, wireless router, mesh, mesh system, gateway', [
+    ['Wi-Fi standard', 'wi-fi standard, wifi standard, wireless standard, wireless standards, wi-fi, wifi, wlan, standards, 802.11'],
+    ['Speed', 'speed, wireless speed, wi-fi speed, max speed, data rate, wireless data rate, throughput'],
+    ['Bands', 'bands, frequency band, frequency, frequency bands, band'],
+    ['WAN port', 'wan, wan port, wan ports, internet port'],
+    ['LAN ports', 'lan, lan ports, ethernet ports, ethernet, ports'],
+    ['Mesh', 'mesh, easymesh, mesh support'],
+    ['Antennas', 'antennas, antenna'],
+  ]],
+  ['Switch', 'switch, network switch, ethernet switch, poe switch', [
+    ['Ports', 'ports, number of ports, port count, ethernet ports, rj45 ports'],
+    ['Port speed', 'port speed, speed, ethernet, data transfer rate, interface'],
+    ['Managed', 'managed, management, switch type, management type'],
+    ['PoE', 'poe, poe budget, power over ethernet, poe ports, poe power budget'],
+    ['SFP / uplink', 'sfp, sfp ports, uplink, uplink ports, fibre ports'],
+    ['Rack mountable', 'rack mountable, rack mount, mounting'],
+  ]],
+  ['Access point', 'access point, wireless access point, wap', [
+    ['Wi-Fi standard', 'wi-fi standard, wifi standard, wireless standard, wi-fi, wifi, 802.11'],
+    ['Speed', 'speed, wireless speed, data rate, max speed'],
+    ['Bands', 'bands, frequency band, frequency'],
+    ['PoE', 'poe, power over ethernet, power supply, power'],
+    ['Ports', 'ports, ethernet ports, lan'],
+  ]],
+  ['NAS', 'nas, network attached storage, diskstation', [
+    ['Drive bays', 'drive bays, bays, number of bays, hdd bays'],
+    ['Processor', 'cpu, processor'],
+    ['RAM', 'memory, ram, system memory'],
+    ['Network ports', 'lan, lan ports, network ports, ethernet'],
+    ['RAID', 'raid, raid levels, raid support'],
+  ]],
+  ['Storage drive', 'ssd, hdd, hard drive, solid state drive, nvme, m.2, portable drive, external drive', [
+    ['Capacity', 'capacity, storage capacity, size'],
+    ['Interface', 'interface, connection, bus'],
+    ['Form factor', 'form factor'],
+    ['Read speed', 'read speed, sequential read, max read speed'],
+    ['Write speed', 'write speed, sequential write, max write speed'],
+  ]],
+  ['Memory', 'ram, memory module, dimm, sodimm, so-dimm, ddr4, ddr5', [
+    ['Capacity', 'capacity, memory size, size, total capacity'],
+    ['Memory type', 'memory type, type, technology'],
+    ['Speed', 'speed, memory speed, frequency, data rate'],
+    ['Form factor', 'form factor, module type'],
+  ]],
+  ['Graphics card', 'graphics card, video card, gpu, geforce, radeon', [
+    ['GPU', 'gpu, graphics processor, chipset, graphics engine'],
+    ['Video memory', 'memory, video memory, memory size, vram'],
+    ['Outputs', 'outputs, ports, display outputs, interfaces'],
+    ['Power', 'power, power consumption, recommended psu, tdp'],
+  ]],
+  ['Printer', 'printer, multifunction, mfp, all-in-one printer, laser printer, inkjet', [
+    ['Print technology', 'print technology, printing technology, technology'],
+    ['Colour', 'colour, color, print colour, colour printing'],
+    ['Print speed', 'print speed, print speed black, printing speed, ppm'],
+    ['Functions', 'functions, functionality, type'],
+    ['Duplex', 'duplex, automatic duplex, double-sided printing'],
+    ['Connectivity', 'connectivity, interfaces, connection'],
+  ]],
+  ['Tablet', 'tablet, ipad', [
+    ['Screen size', 'screen size, display size, display'],
+    ['Storage', 'storage, capacity, internal storage'],
+    ['RAM', 'memory, ram'],
+    ['Processor', 'processor, cpu, chip'],
+    ['Connectivity', 'connectivity, network, cellular, wireless'],
+    ['Operating system', 'operating system, os'],
+  ]],
+  ['UPS', 'ups, uninterruptible power supply', [
+    ['Capacity (VA)', 'capacity, va, power capacity, output power capacity'],
+    ['Power (W)', 'watts, output power, real power, power'],
+    ['Outlets', 'outlets, output connections, sockets'],
+    ['Topology', 'topology, ups type, type'],
+  ]],
+  ['Headset', 'headset, headphones, headphone, earbuds, earphones', [
+    ['Connection', 'connection, connectivity, connector, interface'],
+    ['Wireless', 'wireless, bluetooth'],
+    ['Noise cancelling', 'noise cancelling, noise canceling, anc, active noise cancellation'],
+    ['Microphone', 'microphone, mic'],
+  ]],
+  ['Keyboard', 'keyboard', [
+    ['Connection', 'connection, connectivity, interface, connection type'],
+    ['Layout', 'layout, keyboard layout'],
+    ['Key switch', 'switch, key switch, switch type'],
+  ]],
+  ['Mouse', 'mouse, mice', [
+    ['Connection', 'connection, connectivity, interface, connection type'],
+    ['DPI', 'dpi, resolution, sensor resolution, max dpi'],
+    ['Buttons', 'buttons, number of buttons'],
+  ]],
+];
+
+// words that turn "Laptop Bag" or "Monitor Arm" into an accessory, not the product itself
+const ACCESSORY_WORDS = new Set(`bag backpack sleeve case cover stand mount arm bracket charger adapter adaptor cable dock
+  docking battery lock protector skin cooler tray rail kit replacement spare cleaning cleaner`.split(/\s+/).filter(Boolean));
+
+// fallback readers for common attributes when the spec table does not carry them (applied to page text)
+const ATTR_PATTERNS = {
+  processor: /\b((?:intel\s+)?core\s+(?:ultra\s+)?[3579]\s*[- ]?\w*\d\w*|(?:intel\s+)?core\s+i[3579][- ]\w+|(?:amd\s+)?ryzen\s+(?:ai\s+)?[3579]\s+\w*\d\w*|apple\s+m\d(?:\s+(?:pro|max|ultra))?|snapdragon\s+x\s*\w*|(?:intel\s+)?(?:celeron|pentium|xeon)\s+[\w-]+)/i,
+  ram: /\b(\d{1,3}\s?GB)\s*(?:of\s+)?(?:LP)?(?:DDR\d\w*\s*)?(?:RAM|memory)\b/i,
+  storage: /\b(\d+(?:\.\d+)?\s?(?:TB|GB))\s*(?:PCIe\s*)?(?:NVMe\s*)?(?:M\.2\s*)?(?:SSD|HDD|eMMC|storage)\b/i,
+  'screen size': /\b(\d{1,2}(?:\.\d)?)\s?(?:"|”|''|-?\s?inch(?:es)?\b|in\b)/i,
+  resolution: /\b(\d{3,4}\s?x\s?\d{3,4}|4K(?:\s?UHD)?|QHD|WQHD|FHD|Full HD|UHD|1080p|1440p|2160p)\b/i,
+  'refresh rate': /\b(\d{2,3}\s?Hz)\b/i,
+  'wi fi standard': /\b(Wi-?Fi\s?(?:7|6E|6|5)|802\.11\s?(?:be|ax|ac|n))\b/i,
+  speed: /\b(AX\d{3,5}|BE\d{3,5}|AC\d{3,5}|\d+(?:\.\d+)?\s?[GM]bps)\b/i,
+  ports: /\b(\d{1,2})[-\s]?ports?\b/i,
+  poe: /\b(PoE\+{0,2}|802\.3a[ft]|802\.3bt)\b/i,
+  'operating system': /\b(Windows\s+1[01]\s*(?:Home|Pro)?|macOS|ChromeOS|Chrome OS)\b/i,
+  capacity: /\b(\d+(?:\.\d+)?\s?(?:TB|GB))\b/i,
+  'drive bays': /\b(\d{1,2})[-\s]?bay\b/i,
+};
+
+const normKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9.+]+/g, ' ').trim();
+const splitList = (s) => [...new Set(String(s || '').split(/[,\n;]/).map((x) => x.trim().toLowerCase()).filter(Boolean))].slice(0, 30);
+const wordsIn = (text) => ` ${normKey(text)} `;
+
+async function ensureCategoryTables(env) {
+  await env.DB.batch([
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS categories (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+         keywords TEXT,
+         created_at TEXT DEFAULT CURRENT_TIMESTAMP)`
+    ),
+    env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS category_attributes (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         category_id INTEGER NOT NULL REFERENCES categories(id),
+         label TEXT NOT NULL,
+         aliases TEXT,
+         sort INTEGER NOT NULL DEFAULT 0,
+         UNIQUE (category_id, label COLLATE NOCASE))`
+    ),
+  ]);
+  const cols = (await env.DB.prepare('PRAGMA table_info(products)').all()).results;
+  if (!cols.some((c) => c.name === 'category_id')) {
+    await env.DB.prepare('ALTER TABLE products ADD COLUMN category_id INTEGER').run();
+  }
+  if (await env.DB.prepare('SELECT 1 FROM app_settings WHERE key = ?').bind(CATEGORY_SEED_KEY).first()) return;
+  // first use: create the starter categories and their attributes (kept, edited or deleted by the user afterwards)
+  for (const [name, keywords, attrs] of DEFAULT_CATEGORIES) {
+    await env.DB.prepare('INSERT OR IGNORE INTO categories (name, keywords) VALUES (?, ?)').bind(name, keywords).run();
+    const c = await env.DB.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').bind(name).first();
+    await env.DB.batch(attrs.map(([label, aliases], i) =>
+      env.DB.prepare('INSERT OR IGNORE INTO category_attributes (category_id, label, aliases, sort) VALUES (?, ?, ?, ?)')
+        .bind(c.id, label, aliases, i)));
+  }
+  await env.DB.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)').bind(CATEGORY_SEED_KEY, new Date().toISOString()).run();
+}
+
+async function loadCategories(env) {
+  const [cats, attrs] = await Promise.all([
+    env.DB.prepare('SELECT id, name, keywords FROM categories ORDER BY name COLLATE NOCASE').all(),
+    env.DB.prepare('SELECT id, category_id, label, aliases, sort FROM category_attributes ORDER BY sort, id').all(),
+  ]);
+  const by = new Map(cats.results.map((c) => [c.id, { ...c, attributes: [] }]));
+  for (const a of attrs.results) by.get(a.category_id)?.attributes.push({ id: a.id, label: a.label, aliases: a.aliases || '' });
+  return [...by.values()];
+}
+
+// the category a product belongs to from its name/description, or null.
+// The earliest keyword wins; a keyword followed closely by an accessory word ("laptop bag") does not count.
+function detectCategory(cats, text) {
+  const hay = wordsIn(text);
+  const toks = normKey(text).split(' ');
+  let best = null;
+  for (const c of cats) {
+    for (const kw of splitList(c.keywords)) {
+      const k = normKey(kw);
+      if (!k) continue;
+      const at = hay.indexOf(` ${k} `);
+      const plural = at < 0 ? hay.indexOf(` ${k}s `) : -1;
+      const pos = at >= 0 ? at : plural;
+      if (pos < 0) continue;
+      // token index of the word after the keyword
+      const before = hay.slice(0, pos).trim();
+      const idx = (before ? before.split(' ').length : 0) + k.split(' ').length;
+      if (toks.slice(idx, idx + 2).some((w) => ACCESSORY_WORDS.has(w) || ACCESSORY_WORDS.has(w.replace(/s$/, '')))) continue;
+      if (!best || pos < best.pos || (pos === best.pos && k.length > best.len)) best = { id: c.id, pos, len: k.length };
+    }
+  }
+  return best?.id ?? null;
+}
+
+// values for a category's attributes from a spec table (and page/description text as a fallback)
+// -> { label: value } for the attributes found; existing values are not looked at here
+function attributesFrom(attrs, specs, text) {
+  const entries = Object.entries(specs || {})
+    .filter(([, v]) => v != null && typeof v !== 'object' && String(v).trim())
+    .map(([k, v]) => [normKey(k), String(v).trim().slice(0, 200), k]);
+  const labels = new Set(attrs.map((a) => normKey(a.label)));
+  const out = {};
+  for (const a of attrs) {
+    const names = [a.label, ...splitList(a.aliases)].map(normKey).filter(Boolean);
+    // 1. a spec key equal to the label or an alias; 2. a spec key containing one as a whole word
+    let hit = null;
+    for (const n of names) {
+      hit = entries.find(([k, , orig]) => k === n && orig !== a.label);
+      if (hit) break;
+    }
+    if (!hit) {
+      for (const n of names) {
+        if (n.length < 3) continue;
+        hit = entries.find(([k, , orig]) => orig !== a.label && !labels.has(k) && ` ${k} `.includes(` ${n} `));
+        if (hit) break;
+      }
+    }
+    if (hit) { out[a.label] = hit[1]; continue; }
+    const re = ATTR_PATTERNS[normKey(a.label)];
+    const m = re && text ? String(text).match(re) : null;
+    if (m) out[a.label] = (m[1] || m[0]).replace(/\s+/g, ' ').trim();
+  }
+  return out;
+}
+
+// merge attribute values into a product's specs; set values win unless overwrite. Returns { specs, filled }
+function withAttributes(specs, found, overwrite = false) {
+  const next = { ...(specs || {}) };
+  const filled = [];
+  for (const [k, v] of Object.entries(found)) {
+    const cur = next[k];
+    if (cur != null && String(cur).trim() !== '' && !overwrite) continue;
+    if (cur === v) continue;
+    next[k] = v;
+    filled.push(k);
+  }
+  return { specs: next, filled };
+}
+
+async function categoryOf(env, p) {
+  if (!p.category_id) return null;
+  const cats = await loadCategories(env);
+  return cats.find((c) => c.id === p.category_id) || null;
+}
+
+const productText = (p, extra = '') => [p.name, p.description, extra].map(clean).filter(Boolean).join(' \n ');
+
+async function listCategories(env) {
+  const [cats, counts, none] = await Promise.all([
+    loadCategories(env),
+    env.DB.prepare('SELECT category_id, specs FROM products WHERE category_id IS NOT NULL').all(),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM products WHERE category_id IS NULL').first(),
+  ]);
+  const stats = new Map();
+  for (const r of counts.results) {
+    const s = stats.get(r.category_id) || stats.set(r.category_id, { products: 0, complete: 0 }).get(r.category_id);
+    s.products++;
+    const c = cats.find((x) => x.id === r.category_id);
+    const sp = parseSpecs(r.specs) || {};
+    if (c && c.attributes.length && c.attributes.every((a) => clean(sp[a.label] == null ? null : String(sp[a.label])))) s.complete++;
+  }
+  return json({
+    categories: cats.map((c) => ({ ...c, ...(stats.get(c.id) || { products: 0, complete: 0 }) })),
+    uncategorised: none?.n || 0,
+    pullBatch: CATEGORY_PULL_MAX,
+  });
+}
+
+async function saveCategory(env, id, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const name = clean(b.name)?.slice(0, 60);
+  const keywords = b.keywords === undefined ? undefined : splitList(b.keywords).join(', ');
+  if (id == null) {
+    if (!name) return json({ error: 'name required' }, 400);
+    if (await env.DB.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').bind(name).first()) {
+      return json({ error: `A category called “${name}” already exists` }, 409);
+    }
+    const r = await env.DB.prepare('INSERT INTO categories (name, keywords) VALUES (?, ?)').bind(name, keywords ?? name.toLowerCase()).run();
+    return json({ id: r.meta.last_row_id });
+  }
+  if (name && await env.DB.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE AND id != ?').bind(name, id).first()) {
+    return json({ error: `A category called “${name}” already exists` }, 409);
+  }
+  const r = await env.DB
+    .prepare('UPDATE categories SET name = COALESCE(?, name), keywords = COALESCE(?, keywords) WHERE id = ?')
+    .bind(name ?? null, keywords ?? null, id)
+    .run();
+  if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  return json({ ok: true });
+}
+
+async function deleteCategory(env, id) {
+  // products keep their attribute values in specs; only the category link and definitions go
+  await env.DB.batch([
+    env.DB.prepare('UPDATE products SET category_id = NULL WHERE category_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM category_attributes WHERE category_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM categories WHERE id = ?').bind(id),
+  ]);
+  return json({ ok: true });
+}
+
+async function saveAttribute(env, categoryId, attrId, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const label = clean(b.label)?.slice(0, 60);
+  const aliases = b.aliases === undefined ? undefined : splitList(b.aliases).join(', ');
+  if (attrId == null) {
+    if (!label) return json({ error: 'label required' }, 400);
+    if (!(await env.DB.prepare('SELECT id FROM categories WHERE id = ?').bind(categoryId).first())) return json({ error: 'not found' }, 404);
+    if (await env.DB.prepare('SELECT id FROM category_attributes WHERE category_id = ? AND label = ? COLLATE NOCASE').bind(categoryId, label).first()) {
+      return json({ error: `This category already has “${label}”` }, 409);
+    }
+    const max = await env.DB.prepare('SELECT MAX(sort) AS s FROM category_attributes WHERE category_id = ?').bind(categoryId).first();
+    const r = await env.DB
+      .prepare('INSERT INTO category_attributes (category_id, label, aliases, sort) VALUES (?, ?, ?, ?)')
+      .bind(categoryId, label, aliases ?? '', (max?.s ?? -1) + 1)
+      .run();
+    return json({ id: r.meta.last_row_id });
+  }
+  const cur = await env.DB.prepare('SELECT * FROM category_attributes WHERE id = ?').bind(attrId).first();
+  if (!cur) return json({ error: 'not found' }, 404);
+  if (label && await env.DB.prepare('SELECT id FROM category_attributes WHERE category_id = ? AND label = ? COLLATE NOCASE AND id != ?').bind(cur.category_id, label, attrId).first()) {
+    return json({ error: `This category already has “${label}”` }, 409);
+  }
+  await env.DB
+    .prepare('UPDATE category_attributes SET label = COALESCE(?, label), aliases = COALESCE(?, aliases) WHERE id = ?')
+    .bind(label ?? null, aliases ?? null, attrId)
+    .run();
+  return json({ ok: true });
+}
+
+async function deleteAttribute(env, attrId) {
+  await env.DB.prepare('DELETE FROM category_attributes WHERE id = ?').bind(attrId).run();
+  return json({ ok: true });
+}
+
+// POST /api/categories/sort { all? } -> puts uncategorised products (or all with all:true) into a category by keywords.
+// Uses saved names/descriptions only: nothing is fetched.
+async function sortCategories(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const cats = await loadCategories(env);
+  const rows = (await env.DB
+    .prepare(`SELECT id, name, description, category_id FROM products ${b.all === true ? '' : 'WHERE category_id IS NULL'}`)
+    .all()).results;
+  const stmts = [];
+  const counts = {};
+  let none = 0;
+  for (const p of rows) {
+    const id = detectCategory(cats, productText(p));
+    if (!id) { none++; continue; }
+    if (id === p.category_id) continue;
+    stmts.push(env.DB.prepare('UPDATE products SET category_id = ? WHERE id = ?').bind(id, p.id));
+    const name = cats.find((c) => c.id === id).name;
+    counts[name] = (counts[name] || 0) + 1;
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json({ ok: true, sorted: stmts.length, notMatched: none, byCategory: counts });
+}
+
+async function setProductCategory(env, productId, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const cid = b.categoryId == null || b.categoryId === '' ? null : +b.categoryId;
+  if (cid != null && !(await env.DB.prepare('SELECT id FROM categories WHERE id = ?').bind(cid).first())) {
+    return json({ error: 'category not found' }, 404);
+  }
+  const r = await env.DB.prepare('UPDATE products SET category_id = ? WHERE id = ?').bind(cid, productId).run();
+  if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  return json({ ok: true });
+}
+
+// PUT /api/products/:id/attributes { values: { label: value } } -> blank clears; other specs are kept
+async function setProductAttributes(env, productId, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const p = await env.DB.prepare('SELECT id, specs FROM products WHERE id = ?').bind(productId).first();
+  if (!p) return json({ error: 'not found' }, 404);
+  const specs = parseSpecs(p.specs) || {};
+  for (const [k, v] of Object.entries(b.values || {})) {
+    const key = clean(k)?.slice(0, 60);
+    if (!key) continue;
+    const val = v == null ? null : clean(String(v))?.slice(0, 200);
+    if (val == null) delete specs[key];
+    else specs[key] = val;
+  }
+  await env.DB.prepare('UPDATE products SET specs = ? WHERE id = ?')
+    .bind(Object.keys(specs).length ? JSON.stringify(specs) : null, productId).run();
+  return json({ ok: true, specs });
+}
+
+// POST /api/categories/:id/apply -> fills blank attribute values from each product's saved specs and description (no fetching)
+async function applyCategory(env, categoryId) {
+  const cat = (await loadCategories(env)).find((c) => c.id === categoryId);
+  if (!cat) return json({ error: 'not found' }, 404);
+  const rows = (await env.DB.prepare('SELECT id, name, description, specs FROM products WHERE category_id = ?').bind(categoryId).all()).results;
+  const stmts = [];
+  let values = 0;
+  for (const p of rows) {
+    const old = parseSpecs(p.specs) || {};
+    const { specs, filled } = withAttributes(old, attributesFrom(cat.attributes, old, productText(p)));
+    if (!filled.length) continue;
+    values += filled.length;
+    stmts.push(env.DB.prepare('UPDATE products SET specs = ? WHERE id = ?').bind(JSON.stringify(specs), p.id));
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json({ ok: true, products: stmts.length, values });
+}
+
+// GET /api/categories/:id/pending?after= -> next products in the category missing an attribute value
+// whose brand has a manufacturer website. The browser pulls them one by one, then stops (one batch per click).
+async function categoryPending(env, categoryId, url) {
+  const cat = (await loadCategories(env)).find((c) => c.id === categoryId);
+  if (!cat) return json({ error: 'not found' }, 404);
+  const after = +url.searchParams.get('after') || 0;
+  const rows = (await env.DB
+    .prepare(
+      `SELECT p.id, p.sku, p.brand, p.specs, m.blocked FROM products p
+       JOIN (SELECT brand, recipe AS blocked FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != '') m
+         ON TRIM(p.brand) = m.brand COLLATE NOCASE
+       WHERE p.category_id = ? ORDER BY p.id`
+    )
+    .bind(categoryId)
+    .all()).results;
+  const missing = rows.filter((p) => {
+    const sp = parseSpecs(p.specs) || {};
+    return cat.attributes.some((a) => sp[a.label] == null || String(sp[a.label]).trim() === '');
+  });
+  const next = missing.filter((p) => p.id > after).slice(0, CATEGORY_PULL_MAX);
+  const total = (await env.DB.prepare('SELECT COUNT(*) AS n FROM products WHERE category_id = ?').bind(categoryId).first())?.n || 0;
+  return json({
+    products: next.map((p) => {
+      const sp = parseSpecs(p.specs) || {};
+      return { id: p.id, sku: p.sku, brand: p.brand, missing: cat.attributes.filter((a) => sp[a.label] == null || String(sp[a.label]).trim() === '').map((a) => a.label) };
+    }),
+    waiting: missing.length,
+    noSite: total - rows.length,
+    total,
+  });
 }
 
 // ---------- feed parsers ----------
@@ -3596,6 +4242,20 @@ export default {
       if ((m = path.match(/^\/api\/products\/(\d+)\/custom\/(\d+)$/)) && method === 'PUT') {
         return await setCustomValue(env, +m[1], +m[2], request);
       }
+      if (path === '/api/lookup/search' && method === 'POST') return await lookupSearch(env, request);
+      if (path === '/api/lookup/check' && method === 'POST') return await lookupCheck(env, request);
+      if (path === '/api/categories' && method === 'GET') return await listCategories(env);
+      if (path === '/api/categories' && method === 'POST') return await saveCategory(env, null, request);
+      if (path === '/api/categories/sort' && method === 'POST') return await sortCategories(env, request);
+      if ((m = path.match(/^\/api\/categories\/(\d+)$/)) && method === 'PUT') return await saveCategory(env, +m[1], request);
+      if ((m = path.match(/^\/api\/categories\/(\d+)$/)) && method === 'DELETE') return await deleteCategory(env, +m[1]);
+      if ((m = path.match(/^\/api\/categories\/(\d+)\/attributes$/)) && method === 'POST') return await saveAttribute(env, +m[1], null, request);
+      if ((m = path.match(/^\/api\/categories\/(\d+)\/apply$/)) && method === 'POST') return await applyCategory(env, +m[1]);
+      if ((m = path.match(/^\/api\/categories\/(\d+)\/pending$/)) && method === 'GET') return await categoryPending(env, +m[1], url);
+      if ((m = path.match(/^\/api\/attributes\/(\d+)$/)) && method === 'PUT') return await saveAttribute(env, null, +m[1], request);
+      if ((m = path.match(/^\/api\/attributes\/(\d+)$/)) && method === 'DELETE') return await deleteAttribute(env, +m[1]);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/category$/)) && method === 'PUT') return await setProductCategory(env, +m[1], request);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/attributes$/)) && method === 'PUT') return await setProductAttributes(env, +m[1], request);
       if (path === '/api/columns' && method === 'GET') return json({ columns: await listColumns(env) });
       if (path === '/api/columns' && method === 'POST') return await addColumn(env, request);
       if ((m = path.match(/^\/api\/columns\/(\d+)$/)) && method === 'PUT') return await renameColumn(env, +m[1], request);

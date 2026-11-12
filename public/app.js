@@ -1140,12 +1140,14 @@ function pageCell(productId, comp, url, indexed) {
   const show = () => {
     const edit = el('button', { type: 'button', class: 'linkish small' }, indexed ? 'Edit page' : 'Set page');
     edit.addEventListener('click', editor);
+    const find = el('button', { type: 'button', class: 'linkish small' }, 'Find via search');
+    find.addEventListener('click', () => openPageSearch(productId, comp, indexed, () => render()));
     td.replaceChildren(...[
       url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', title: url, text: hostOf(url) }) : null,
       indexed
         ? el('div', { class: 'muted small', title: indexed.url, text: indexed.manual ? 'set manually' : 'page indexed' })
         : null,
-      el('div', {}, edit)].filter(Boolean));
+      el('div', {}, edit, ' ', find)].filter(Boolean));
   };
   const save = async (value, btn) => {
     btn.disabled = true;
@@ -1892,6 +1894,7 @@ function prettyRecipe(recipe) {
 
 const REF_TABS = [
   { id: 'manufacturers', label: 'Manufacturers’ websites' },
+  { id: 'categories', label: 'Categories' },
   { id: 'feeds', label: 'Competitors / our feed' },
   { id: 'retail', label: 'Retail website feeds' },
 ];
@@ -1916,6 +1919,8 @@ async function viewReferences(match, params) {
       mfrIndexSection(),
       domainImportSection('manufacturers'),
     ];
+  } else if (tab === 'categories') {
+    body = [categoriesSection(await api('/api/categories'))];
   } else if (tab === 'feeds') {
     const list = await api('/api/competitors');
     body = [
@@ -3467,6 +3472,7 @@ function productDetails(id, product, data = {}) {
           src ? el('span', {}, 'Source: ', el('a', { href: src, target: '_blank', rel: 'noopener noreferrer', text: hostOf(src) }), ' · ') : null,
           product.enriched_at ? `Details enriched ${fmtWhen(product.enriched_at)}` : 'Not enriched yet'),
         el('div', { class: 'actions' }, relookBtn))),
+    categoryBlock(id, product, data),
     manufacturerBlock(id, product, data),
     el('h2', { text: 'Specs' }),
     specs.length
@@ -4047,3 +4053,307 @@ async function saveFeedMapping() {
 }
 
 boot();
+
+/* ==========================================================================
+   Find a product's page with a search engine (button only; nothing saved until you pick a result)
+   ========================================================================== */
+
+function openPageSearch(productId, comp, indexed, onSaved) {
+  const pid = encodeURIComponent(productId);
+  const body = el('div', { class: 'stack-form' });
+  const modal = openRefModal(`Find ${comp.name} page`, body, { wide: true });
+  const qIn = el('input', { type: 'text', 'aria-label': 'Search query', placeholder: 'e.g. "SKU" site:example.com' });
+  const status = el('p', { class: 'muted small', role: 'status' });
+  const chips = el('div', { class: 'actions' });
+  const links = el('p', { class: 'muted small' });
+  const list = el('div', { class: 'stack-form' });
+  const pasteIn = el('input', { type: 'url', 'aria-label': 'Page link', placeholder: `Paste a ${comp.name} page link to check` });
+  const manual = !!indexed?.manual;
+
+  const useBtnFor = (url, btn) => async () => {
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/products/${pid}/pages/${encodeURIComponent(comp.id)}`, { method: 'PUT', body: { url } });
+      notify('ok', `${comp.name}: page set. Pulls now read ${r.url}`);
+      closeRefModal();
+      onSaved();
+    } catch (err) {
+      notify('error', `${comp.name}: ${err.message}`);
+      btn.disabled = false;
+    }
+  };
+
+  const checkBtnFor = (url, out, btn) => async () => {
+    btn.disabled = true;
+    out.className = 'muted small';
+    out.textContent = 'Reading the page (one request, follows robots.txt)…';
+    try {
+      const r = await api('/api/lookup/check', { method: 'POST', body: { productId, target: 'web', siteId: comp.id, url } });
+      out.className = `small ${r.ok ? '' : 'recipe-msg bad'}`;
+      out.textContent = r.ok
+        ? `Looks like this product's page${r.title ? `: ${r.title}` : ''}${r.price != null ? ` · price ${money(r.price)}` : ''}${r.redirected ? ` · redirects to ${r.url}` : ''}`
+        : `Not a match: ${r.reason}`;
+    } catch (err) {
+      out.className = 'recipe-msg bad small';
+      out.textContent = err.message;
+    }
+    btn.disabled = false;
+  };
+
+  const resultRow = r => {
+    const out = el('div', { class: 'muted small' });
+    const useBtn = el('button', { type: 'button', class: 'btn small' }, 'Use this page');
+    const chk = el('button', { type: 'button', class: 'btn ghost small' }, 'Check page');
+    const why = manual ? 'A page was set by hand; clear it first.'
+      : !r.onSite ? `Not on ${comp.domain}`
+      : r.listing ? 'Search/listing page, not a product page'
+      : r.takenBy ? `Already set for ${r.takenBy}`
+      : r.current ? 'Already the saved page' : null;
+    useBtn.disabled = !!why;
+    if (why) useBtn.title = why;
+    useBtn.addEventListener('click', useBtnFor(r.url, useBtn));
+    chk.disabled = !r.onSite || r.listing;
+    chk.addEventListener('click', checkBtnFor(r.url, out, chk));
+    return el('div', { class: 'card-block' },
+      el('div', {}, el('a', { href: safeUrl(r.url) || '#', target: '_blank', rel: 'noopener noreferrer', text: r.title || r.url })),
+      el('div', { class: 'muted small', text: r.url }),
+      r.snippet ? el('div', { class: 'small', text: r.snippet }) : null,
+      el('div', { class: 'muted small', text: [r.idInUrl ? 'SKU/MPN in link' : r.idMatch ? 'SKU/MPN in result text' : 'identifier not seen', why].filter(Boolean).join(' · ') }),
+      el('div', { class: 'actions' }, useBtn, chk), out);
+  };
+
+  let busy = false;
+  const search = async q => {
+    if (busy) return;
+    busy = true;
+    status.textContent = 'Searching…';
+    list.replaceChildren();
+    try {
+      const r = await api('/api/lookup/search', { method: 'POST', body: { productId, target: 'web', siteId: comp.id, q: q || undefined } });
+      if (!qIn.value || !q) qIn.value = r.query;
+      chips.replaceChildren(...r.queries.map(x => {
+        const b = el('button', { type: 'button', class: 'btn ghost small', title: x.q }, x.label);
+        b.addEventListener('click', () => { qIn.value = x.q; search(x.q); });
+        return b;
+      }));
+      links.replaceChildren('Open in your browser: ',
+        ...[['Google', r.links.google], ['Bing', r.links.bing], ['DuckDuckGo', r.links.duckduckgo]].flatMap(([n, u]) =>
+          [el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: n }), ' · ']), 'then paste the link below.');
+      if (!r.provider) {
+        status.textContent = 'No search engine key is set, so results cannot be listed here. Use the links to search in your browser, paste the page link below to check it, or add BRAVE_SEARCH_KEY (or GOOGLE_CSE_KEY + GOOGLE_CSE_CX) as a Worker secret.';
+      } else if (!r.results.length) {
+        status.textContent = `${r.providerLabel}: no results for ${r.query}. Try another query.`;
+      } else {
+        status.textContent = `${r.providerLabel}: ${r.results.length} result${r.results.length === 1 ? '' : 's'} for ${r.query}. Nothing is saved until you press Use this page.`;
+        list.replaceChildren(...r.results.map(resultRow));
+      }
+    } catch (err) {
+      status.textContent = '';
+      list.replaceChildren(el('p', { class: 'recipe-msg bad', text: err.message }));
+    }
+    busy = false;
+  };
+
+  const go = el('button', { type: 'button', class: 'btn' }, 'Search');
+  go.addEventListener('click', () => search(qIn.value.trim()));
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') go.click(); });
+  const pasteOut = el('div', { class: 'muted small' });
+  const pasteCheck = el('button', { type: 'button', class: 'btn ghost small' }, 'Check page');
+  const pasteUse = el('button', { type: 'button', class: 'btn small' }, 'Use this page');
+  pasteUse.disabled = manual;
+  if (manual) pasteUse.title = 'A page was set by hand; clear it first.';
+  pasteCheck.addEventListener('click', () => { const u = pasteIn.value.trim(); if (u) checkBtnFor(u, pasteOut, pasteCheck)(); });
+  pasteUse.addEventListener('click', () => { const u = pasteIn.value.trim(); if (u) useBtnFor(u, pasteUse)(); });
+
+  body.append(
+    el('p', { class: 'muted small', text: 'One search per press. Pick a result to read it first, then save it as this product’s page. Hand-set pages are never replaced.' }),
+    el('div', { class: 'inline-form' }, qIn, go), chips, status, list, links,
+    el('div', { class: 'inline-form' }, pasteIn, pasteCheck, pasteUse), pasteOut);
+  // the queries are suggested when the popup opens, but no search runs until Search is pressed
+  api('/api/lookup/search', { method: 'POST', body: { productId, target: 'web', siteId: comp.id, suggest: true } })
+    .then(r => {
+      qIn.value = r.query;
+      chips.replaceChildren(...r.queries.map(x => {
+        const b = el('button', { type: 'button', class: 'btn ghost small', title: x.q }, x.label);
+        b.addEventListener('click', () => { qIn.value = x.q; search(x.q); });
+        return b;
+      }));
+      links.replaceChildren('Open in your browser: ',
+        ...[['Google', r.links.google], ['Bing', r.links.bing], ['DuckDuckGo', r.links.duckduckgo]].flatMap(([n, u]) =>
+          [el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: n }), ' · ']), 'then paste the link below.');
+      status.textContent = r.provider ? `Press Search to look up ${r.providerLabel} (one request).` : 'No search engine key is set: use the browser links, or paste a page link to check it.';
+    }).catch(err => { status.textContent = err.message; });
+}
+
+/* ==========================================================================
+   Categories and their attributes (References > Categories)
+   Pulling specs happens only when the button is pressed: one batch, then it stops.
+   ========================================================================== */
+
+const catPull = { running: false, after: {} };   // category id -> last product id handled
+
+function categoriesSection(data) {
+  const host = el('div', {});
+  const reload = () => render();
+
+  const sortBtn = el('button', { type: 'button', class: 'btn' }, 'Sort products into categories');
+  sortBtn.addEventListener('click', async () => {
+    sortBtn.disabled = true;
+    try {
+      const r = await api('/api/categories/sort', { method: 'POST', body: {} });
+      notify('ok', `Sorted ${r.sorted} product${r.sorted === 1 ? '' : 's'} by name and description; ${r.notMatched} not matched. Nothing was fetched.`);
+    } catch (e) { notify('error', e.message); }
+    reload();
+  });
+  const nameIn = el('input', { type: 'text', placeholder: 'New category, e.g. Docking station', 'aria-label': 'New category name' });
+  const addForm = el('form', { class: 'inline-form', onsubmit: async e => {
+    e.preventDefault();
+    if (!nameIn.value.trim()) return;
+    try { await api('/api/categories', { method: 'POST', body: { name: nameIn.value.trim() } }); } catch (ex) { notify('error', ex.message); }
+    reload();
+  } }, nameIn, el('button', { type: 'submit', class: 'btn small' }, 'Add category'));
+
+  const tbody = el('tbody', {}, data.categories.map(c => openRow(() => openCategoryModal(c, reload), [
+    el('td', { text: c.name }),
+    el('td', { class: 'num', text: String(c.products) }),
+    el('td', { class: 'num', text: c.products ? `${c.complete} / ${c.products}` : '—' }),
+    el('td', { class: 'muted small', text: c.attributes.map(a => a.label).join(', ') || 'no attributes' }),
+    el('td', {}, editBtn(() => openCategoryModal(c, reload))),
+  ], c.name)));
+  host.append(
+    el('p', { class: 'muted small', text: 'Each category has attribute definitions (laptop: processor, RAM, storage, screen). Values are saved with the product’s specs, so they show on its page and become dashboard attribute filters. Sorting and filling use saved names and descriptions only. Pulling from a manufacturer site happens only when you press Pull, in batches of ' + data.pullBatch + '.' }),
+    el('div', { class: 'actions' }, sortBtn, el('span', { class: 'muted small', text: `${data.uncategorised} product${data.uncategorised === 1 ? '' : 's'} without a category` })),
+    addForm,
+    el('div', { class: 'table-wrap' }, el('table', { class: 'data' },
+      el('thead', {}, el('tr', {}, ['Category', 'Products', 'All attributes set', 'Attributes', ''].map((h, i) => el('th', { class: i === 1 || i === 2 ? 'num' : '', text: h })))),
+      tbody)));
+  return el('section', { class: 'ref-block' }, el('h2', { text: 'Categories' }), host);
+}
+
+function openCategoryModal(c, reload) {
+  const body = el('div', { class: 'stack-form' });
+  openRefModal(`${c.name} attributes`, body, { wide: true, onClose: reload });
+  const msg = el('p', { class: 'muted small', role: 'status' });
+  const say = t => { msg.textContent = t; };
+  const act = (btn, fn) => async () => {
+    btn.disabled = true;
+    try { await fn(); } catch (e) { say(e.message); notify('error', e.message); }
+    btn.disabled = false;
+  };
+
+  const nameIn = el('input', { type: 'text', value: c.name, 'aria-label': 'Category name' });
+  const kwIn = el('input', { type: 'text', value: c.keywords || '', 'aria-label': 'Keywords' });
+  const saveCat = el('button', { type: 'button', class: 'btn small' }, 'Save category');
+  saveCat.addEventListener('click', act(saveCat, async () => {
+    await api(`/api/categories/${c.id}`, { method: 'PUT', body: { name: nameIn.value.trim(), keywords: kwIn.value } });
+    say('Saved. Use “Sort products” to apply new keywords.');
+  }));
+
+  const rows = c.attributes.map(a => {
+    const l = el('input', { type: 'text', value: a.label, 'aria-label': 'Attribute name' });
+    const al = el('input', { type: 'text', value: a.aliases, 'aria-label': `Other names for ${a.label}`, placeholder: 'other names used on websites' });
+    const sv = el('button', { type: 'button', class: 'btn ghost small' }, 'Save');
+    sv.addEventListener('click', act(sv, async () => { await api(`/api/attributes/${a.id}`, { method: 'PUT', body: { label: l.value.trim(), aliases: al.value } }); say(`Saved ${l.value}.`); }));
+    const del = el('button', { type: 'button', class: 'btn ghost small' }, 'Delete');
+    del.addEventListener('click', act(del, async () => { await api(`/api/attributes/${a.id}`, { method: 'DELETE' }); closeRefModal(); }));
+    return el('tr', {}, el('td', {}, l), el('td', {}, al), el('td', {}, sv, ' ', del));
+  });
+  const newL = el('input', { type: 'text', placeholder: 'New attribute', 'aria-label': 'New attribute name' });
+  const newA = el('input', { type: 'text', placeholder: 'other names (optional)', 'aria-label': 'Other names' });
+  const addA = el('button', { type: 'button', class: 'btn small' }, 'Add');
+  addA.addEventListener('click', act(addA, async () => {
+    if (!newL.value.trim()) return;
+    await api(`/api/categories/${c.id}/attributes`, { method: 'POST', body: { label: newL.value.trim(), aliases: newA.value } });
+    closeRefModal();
+  }));
+
+  const applyBtn = el('button', { type: 'button', class: 'btn' }, 'Fill from saved details');
+  applyBtn.addEventListener('click', act(applyBtn, async () => {
+    const r = await api(`/api/categories/${c.id}/apply`, { method: 'POST' });
+    say(`Filled ${r.values} value${r.values === 1 ? '' : 's'} on ${r.products} product${r.products === 1 ? '' : 's'} from saved specs and descriptions. Nothing was fetched.`);
+  }));
+
+  const pullBtn = el('button', { type: 'button', class: 'btn' }, 'Pull specs from manufacturer sites');
+  pullBtn.addEventListener('click', async () => {
+    if (catPull.running) return;
+    catPull.running = true;
+    pullBtn.disabled = true;
+    try {
+      const after = catPull.after[c.id] || 0;
+      const q = await api(`/api/categories/${c.id}/pending?after=${after}`);
+      if (!q.products.length) {
+        catPull.after[c.id] = 0;
+        say(q.waiting ? 'End of the list. Press again to start over.' : `Nothing to pull: every product with a manufacturer website already has these attributes${q.noSite ? ` (${q.noSite} product${q.noSite === 1 ? ' has' : 's have'} no manufacturer website saved)` : ''}.`);
+      } else {
+        let ok = 0, miss = 0, stopped = null;
+        for (let i = 0; i < q.products.length; i++) {
+          const p = q.products[i];
+          say(`Reading manufacturer site ${i + 1} of ${q.products.length} (${p.sku || p.id})…`);
+          try {
+            const r = await api(`/api/products/${p.id}/manufacturer`, { method: 'POST', body: { bulk: true } });
+            if (r.filled && r.filled.length) ok++; else miss++;
+          } catch (e) {
+            miss++;
+            if (e.status === 409) { stopped = e.message; break; }
+          }
+          catPull.after[c.id] = p.id;
+        }
+        say(`Batch done: ${ok} product${ok === 1 ? '' : 's'} updated, ${miss} with nothing new or not found.${stopped ? ' Stopped: ' + stopped : ''} ${q.waiting - q.products.length > 0 ? 'Press again for the next batch.' : ''}`);
+        notify('ok', `Spec pull for ${c.name}: ${ok} updated.`);
+      }
+    } catch (e) { say(e.message); notify('error', e.message); }
+    catPull.running = false;
+    pullBtn.disabled = false;
+  });
+
+  const delCat = el('button', { type: 'button', class: 'btn ghost small' }, 'Delete category');
+  delCat.addEventListener('click', act(delCat, async () => {
+    if (!confirm(`Delete ${c.name}? Products keep their saved values.`)) return;
+    await api(`/api/categories/${c.id}`, { method: 'DELETE' });
+    closeRefModal();
+  }));
+
+  body.append(
+    el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
+    el('label', { class: 'field' }, el('span', { text: 'Keywords (words in a product name or description that put it here)' }), kwIn),
+    el('div', { class: 'actions' }, saveCat),
+    el('h3', { text: 'Attributes' }),
+    el('div', { class: 'table-wrap' }, el('table', { class: 'data' },
+      el('thead', {}, el('tr', {}, ['Attribute', 'Other names on websites', ''].map(h => el('th', { text: h })))),
+      el('tbody', {}, rows, el('tr', {}, el('td', {}, newL), el('td', {}, newA), el('td', {}, addA))))),
+    el('div', { class: 'actions' }, applyBtn, pullBtn, delCat),
+    el('p', { class: 'muted small', text: `${c.products} product${c.products === 1 ? '' : 's'} in this category. Pull reads each product’s page on its brand’s website (saved on the Manufacturers tab), follows robots.txt, waits between requests and stops if the site asks us to back off. Values you set by hand are never replaced.` }),
+    msg);
+}
+
+// category picker and attribute editing on a product page
+function categoryBlock(id, product, data) {
+  const cats = data.categories || [];
+  const cur = data.category;
+  const sel = el('select', { 'aria-label': 'Category' },
+    el('option', { value: '', text: '(none)' }),
+    ...cats.map(c => el('option', { value: c.id, text: c.name, selected: cur?.id === c.id })));
+  sel.addEventListener('change', async () => {
+    try { await api(`/api/products/${encodeURIComponent(id)}/category`, { method: 'PUT', body: { categoryId: sel.value || null } }); } catch (e) { notify('error', e.message); }
+    render();
+  });
+  const specs = product.specs && typeof product.specs === 'object' ? product.specs : {};
+  const inputs = (cur?.attributes || []).map(a => {
+    const input = el('input', { type: 'text', value: specs[a.label] ?? '', 'aria-label': a.label, maxlength: 200 });
+    let last = specs[a.label] ?? '';
+    input.addEventListener('change', async () => {
+      const v = input.value.trim();
+      if (v === last) return;
+      try {
+        await api(`/api/products/${encodeURIComponent(id)}/attributes`, { method: 'PUT', body: { values: { [a.label]: v } } });
+        last = v;
+        notify('ok', `Saved ${a.label}.`);
+      } catch (e) { notify('error', e.message); }
+    });
+    return el('label', { class: 'field' }, el('span', { text: a.label }), input);
+  });
+  return el('div', {},
+    el('h2', { text: 'Category' }),
+    el('label', { class: 'field' }, el('span', { text: 'Product category' }), sel),
+    inputs.length ? el('div', { class: 'custom-grid' }, inputs) : el('p', { class: 'muted small', text: cur ? 'This category has no attributes yet.' : 'Pick a category to get its attributes (CPU, RAM and so on). “Search manufacturer site” fills them in.' }));
+}
