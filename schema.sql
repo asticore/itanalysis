@@ -138,6 +138,15 @@ CREATE TABLE IF NOT EXISTS manufacturer_pages (
   checked_at TEXT
 );
 
+-- every page url in a manufacturer's sitemap
+CREATE TABLE IF NOT EXISTS manufacturer_site_pages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
+  url TEXT NOT NULL,
+  gtin TEXT, mpn TEXT, sku TEXT, name TEXT,
+  UNIQUE (manufacturer_id, url)
+);
+
 -- user-defined dashboard columns and their values
 CREATE TABLE IF NOT EXISTS custom_columns (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

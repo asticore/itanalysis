@@ -605,3 +605,8 @@ dialog.modal .field input, dialog.modal .field textarea { width: 100%; }
 .conf-high { background: var(--good-bg); color: var(--good); }
 .conf-medium { background: var(--warn-bg); }
 .conf-low { background: var(--bad-bg); color: var(--bad); }
+
+/* bulk recipe / sitemap tools above the website and manufacturer tables */
+.bulk-bar { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--border, #d0d7de); border-radius: 8px; }
+.bulk-bar p { margin: 0 0 4px; }
+th input[type=checkbox], td input[type=checkbox] { margin: 0; }

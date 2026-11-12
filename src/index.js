@@ -312,12 +312,12 @@ async function saveBlock(env, competitorId, e, table) {
 }
 
 // wraps a one-shot fetch step so a block is saved and reported instead of thrown
-async function guard(env, competitorId, fn) {
+async function guard(env, competitorId, fn, table) {
   try {
     return await fn();
   } catch (e) {
     if (!e.blocked) throw e;
-    return { blocked: true, until: await saveBlock(env, competitorId, e) };
+    return { blocked: true, until: await saveBlock(env, competitorId, e, table) };
   }
 }
 
@@ -873,9 +873,13 @@ function sitemapVerdict(total, productLike, sitemapCount) {
   return { lists: false, note: `Only ${productLike.toLocaleString('en-AU')} of ${total.toLocaleString('en-AU')} URLs look like product pages (no product sitemap, product paths or product-style slugs). This site may not list products.` };
 }
 
-async function indexSitemap(env, competitorId) {
-  const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
-  if (!c || !c.domain) return { error: 'competitor with domain not found' };
+// table: 'competitors' (pages in site_pages) or 'manufacturers' (pages in manufacturer_site_pages)
+async function indexSitemap(env, competitorId, table) {
+  const t = siteTable(table);
+  const pageTable = t === 'manufacturers' ? 'manufacturer_site_pages' : 'site_pages';
+  const idCol = t === 'manufacturers' ? 'manufacturer_id' : 'competitor_id';
+  const c = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(competitorId).first();
+  if (!c || !c.domain) return { error: 'website with domain not found' };
   const until = activeBlock(c);
   if (until) return { blocked: true, until };
   const base = baseOf(c);
@@ -945,8 +949,8 @@ async function indexSitemap(env, competitorId) {
   const stmts = list.map(([u, title]) =>
     env.DB
       .prepare(
-        `INSERT INTO site_pages (competitor_id, url, name) VALUES (?,?,?)
-         ON CONFLICT (competitor_id, url) DO UPDATE SET name = COALESCE(site_pages.name, excluded.name)`
+        `INSERT INTO ${pageTable} (${idCol}, url, name) VALUES (?,?,?)
+         ON CONFLICT (${idCol}, url) DO UPDATE SET name = COALESCE(${pageTable}.name, excluded.name)`
       )
       .bind(competitorId, u, title)
   );
@@ -955,7 +959,7 @@ async function indexSitemap(env, competitorId) {
   // learn whether this site puts brands / product types in its urls (decides how crawl narrows)
   const urlStyle = buildMatcher(await productsForMatching(env)).profile(list.map(([url, name]) => ({ url, name })));
   const verdict = sitemapVerdict(list.length, productLike, sitemaps.length);
-  const fresh = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
+  const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(competitorId).first();
   const recipe = {
     ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}),
     sitemaps,
@@ -967,7 +971,7 @@ async function indexSitemap(env, competitorId) {
     listsProductsNote: verdict.note,
     urlStyle,
   };
-  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
+  await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), competitorId).run();
   return { pages: list.length, productLike, sitemaps: sitemaps.length, skippedSitemaps: skippedSitemaps.length, listsProducts: verdict.lists, note: verdict.note, urlStyle };
 }
 
@@ -1751,23 +1755,30 @@ async function unblock(env, id) {
 }
 
 // every stored page of one website, newest sitemap order, with a search box and paging (read only)
-async function sitePages(env, id, url) {
-  const c = await env.DB.prepare('SELECT id, name, domain FROM competitors WHERE id = ?').bind(id).first();
+async function sitePages(env, id, url, table) {
+  const mfr = siteTable(table) === 'manufacturers';
+  const c = await env.DB.prepare(mfr ? 'SELECT id, brand AS name, domain FROM manufacturers WHERE id = ?' : 'SELECT id, name, domain FROM competitors WHERE id = ?').bind(id).first();
   if (!c) return json({ error: 'not found' }, 404);
   const q = clean(url.searchParams.get('q'));
   const limit = Math.min(200, Math.max(1, +url.searchParams.get('limit') || 100));
   const offset = Math.max(0, +url.searchParams.get('offset') || 0);
   const like = q ? `%${q.replace(/[\\%_]/g, '\\$&')}%` : null;
-  const where = `sp.competitor_id = ?1 AND (?2 IS NULL OR sp.url LIKE ?2 ESCAPE '\\' OR sp.name LIKE ?2 ESCAPE '\\' OR sp.sku LIKE ?2 ESCAPE '\\' OR sp.mpn LIKE ?2 ESCAPE '\\')`;
+  const where = `sp.${mfr ? 'manufacturer_id' : 'competitor_id'} = ?1 AND (?2 IS NULL OR sp.url LIKE ?2 ESCAPE '\\' OR sp.name LIKE ?2 ESCAPE '\\' OR sp.sku LIKE ?2 ESCAPE '\\' OR sp.mpn LIKE ?2 ESCAPE '\\')`;
   const [total, rows] = await Promise.all([
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM site_pages sp WHERE ${where}`).bind(id, like).first(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM ${mfr ? 'manufacturer_site_pages' : 'site_pages'} sp WHERE ${where}`).bind(id, like).first(),
     env.DB
       .prepare(
-        `SELECT sp.id, sp.url, sp.name, sp.sku, sp.mpn, sp.last_price, sp.fetched_at, pr.sku AS product_sku
-         FROM site_pages sp
-         LEFT JOIN product_pages pp ON pp.competitor_id = sp.competitor_id AND pp.url = sp.url
-         LEFT JOIN products pr ON pr.id = pp.product_id
-         WHERE ${where} ORDER BY sp.id LIMIT ?3 OFFSET ?4`
+        mfr
+          ? `SELECT sp.id, sp.url, sp.name, sp.sku, sp.mpn, NULL AS last_price, NULL AS fetched_at, pr.sku AS product_sku
+             FROM manufacturer_site_pages sp
+             LEFT JOIN manufacturer_pages mp ON mp.manufacturer_id = sp.manufacturer_id AND mp.url = sp.url
+             LEFT JOIN products pr ON pr.id = mp.product_id
+             WHERE ${where} ORDER BY sp.id LIMIT ?3 OFFSET ?4`
+          : `SELECT sp.id, sp.url, sp.name, sp.sku, sp.mpn, sp.last_price, sp.fetched_at, pr.sku AS product_sku
+             FROM site_pages sp
+             LEFT JOIN product_pages pp ON pp.competitor_id = sp.competitor_id AND pp.url = sp.url
+             LEFT JOIN products pr ON pr.id = pp.product_id
+             WHERE ${where} ORDER BY sp.id LIMIT ?3 OFFSET ?4`
       )
       .bind(id, like, limit, offset)
       .all(),
@@ -2358,6 +2369,13 @@ async function ensureExtraTables(env) {
          manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
          url TEXT NOT NULL,
          checked_at TEXT)`,
+      // every page url in a manufacturer's sitemap (same idea as site_pages for retail websites)
+      `CREATE TABLE IF NOT EXISTS manufacturer_site_pages (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
+         url TEXT NOT NULL,
+         gtin TEXT, mpn TEXT, sku TEXT, name TEXT,
+         UNIQUE (manufacturer_id, url))`,
       `CREATE TABLE IF NOT EXISTS custom_columns (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          label TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -2588,6 +2606,8 @@ const mfrOut = (m) => {
     blockedUntil: activeBlock(m),
     discovered: recipe.discovered || null,
     structure: recipe.structure || null,
+    indexedAt: recipe.indexedAt || null, pageCount: recipe.pageCount ?? null,
+    listsProducts: recipe.listsProducts ?? null, listsProductsNote: recipe.listsProductsNote || null,
   };
 };
 
@@ -2659,6 +2679,7 @@ async function updateManufacturer(env, id, request) {
 async function deleteManufacturer(env, id) {
   await env.DB.batch([
     env.DB.prepare('DELETE FROM manufacturer_pages WHERE manufacturer_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM manufacturer_site_pages WHERE manufacturer_id = ?').bind(id),
     env.DB.prepare('DELETE FROM manufacturers WHERE id = ?').bind(id),
   ]);
   return json({ ok: true });
@@ -4607,6 +4628,10 @@ export default {
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
       if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url), 'manufacturers');
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/index$/)) && method === 'POST') {
+        return json(await guard(env, +m[1], () => indexSitemap(env, +m[1], 'manufacturers'), 'manufacturers'));
+      }
       if (path === '/api/discover' && method === 'GET') return await retailerList(env);
       if (path === '/api/discover/search' && method === 'POST') return await retailerSearch(env, await request.json().catch(() => ({})));
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
