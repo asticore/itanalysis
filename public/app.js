@@ -835,7 +835,9 @@ async function checkAll(productId, btn) {
     const failed = results.filter(x => x.error || x.price === null || x.price === undefined);
     notify(failed.length ? 'warn' : 'ok',
       `Checked ${results.length} websites: ${results.length - failed.length} priced, ${failed.length} failed.`,
-      results.map(x => `${x.name}: ${x.price !== null && x.price !== undefined ? money(x.price) : (x.error || 'no price found')}`));
+      results.map(x => `${x.name}: ${x.price !== null && x.price !== undefined
+        ? money(x.price)
+        : [x.error || 'no price found', ...(x.tried || [])].join(' | ')}`));
   } catch (e) {
     notify('error', e.message, e.details);
   }
@@ -1427,11 +1429,15 @@ function websiteCard(c) {
         return;
       }
     }
+    // The server merges with COALESCE, so null means "keep current". To clear a
+    // stored value, send an empty one: {} for the recipe, '' for the domain.
+    if (!recipe && c.recipe) recipe = {};
+    const domain = domainIn.value.trim() || (c.domain ? '' : null);
     saveBtn.disabled = true;
     try {
       await api(`/api/competitors/${encodeURIComponent(c.id)}`, {
         method: 'PUT',
-        body: { domain: domainIn.value.trim() || null, recipe },
+        body: { domain, recipe },
       });
       notify('ok', `Saved “${c.name}”.`);
     } catch (e) {
