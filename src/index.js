@@ -95,7 +95,7 @@ async function dashboard(env, url) {
   const brand = clean(url.searchParams.get('brand'));
   const prods = await env.DB
     .prepare(
-      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, o.price AS own
+      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, p.specs, o.price AS own
        FROM products p ${all ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2)
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
@@ -148,11 +148,12 @@ async function dashboard(env, url) {
       wholesaleLow: lowest(others.flatMap((x) => h.get(x) || [])),
     };
   };
-  const out = prods.results.map(({ description, ...p }) => {
+  const out = prods.results.map(({ description, specs, ...p }) => {
     const ws = stats(w.get(p.id) || []), hs = stats(h.get(p.id) || []);
     return {
       ...p,
       type: productType(description || p.name),
+      specs: parseSpecs(specs) || {},
       pages: pagesBy.get(p.id) || 0,
       mfrPage: mfrPageSet.has(p.id),
       mfrSite: !!p.brand && mfrBrandSet.has(p.brand.trim().toLowerCase()),
@@ -1360,6 +1361,331 @@ async function refreshPrices(env, competitorId, limit = 15) {
   return blocked ? { blocked: true, until: blocked, ...out } : out;
 }
 
+// ---------- site structure analysis (only when the user presses "Work out recipe") ----------
+// At most 5 paced requests: robots.txt, home page, one sitemap (+ one child sitemap), one product page.
+// The result is the site's recipe: where products are listed, what their links look like, the search URL,
+// and where the price / EAN / MPN / SKU sit on a product page. Values typed in by hand are kept.
+const ANALYZE_MAX_FETCHES = 5;
+const ANALYZE_SAMPLE = 3000;
+const ID_LABELS = {
+  gtin: /\b(ean|gtin|barcode|upc|ean13|ean-13)\b/i,
+  mpn: /\b(mpn|manufacturer part(?: number| no\.?| #)?|mfr\.? part|part (?:number|no\.?|#)|model (?:number|no\.?))\b/i,
+  sku: /\b(sku|product code|item code|stock code|item #|item no\.?)\b/i,
+};
+
+// one url pattern for a list of product urls: "/product/{slug}.html", "/{category}/{slug}-{id}"
+function urlPattern(urls) {
+  const paths = [];
+  for (const u of urls) {
+    try { paths.push(new URL(u).pathname.replace(/\/+$/, '') || '/'); } catch {}
+  }
+  if (!paths.length) return null;
+  const segsOf = (p) => p.split('/').filter(Boolean);
+  const depthCount = new Map();
+  for (const p of paths) { const d = segsOf(p).length; depthCount.set(d, (depthCount.get(d) || 0) + 1); }
+  const [depth, nDepth] = [...depthCount].sort((a, b) => b[1] - a[1])[0];
+  const same = paths.map(segsOf).filter((s) => s.length === depth);
+  const parts = [];
+  for (let i = 0; i < depth; i++) {
+    const vals = same.map((s) => s[i]);
+    const distinct = new Set(vals);
+    const last = i === depth - 1;
+    const top = [...distinct].map((v) => [v, vals.filter((x) => x === v).length]).sort((a, b) => b[1] - a[1])[0];
+    if (top[1] / vals.length >= 0.8) { parts.push(top[0]); continue; }
+    if (vals.every((v) => /^\d+$/.test(v))) { parts.push('{id}'); continue; }
+    if (!last) { parts.push(distinct.size <= Math.max(3, vals.length * 0.3) ? '{category}' : '{slug}'); continue; }
+    const ext = vals.map((v) => (v.match(/\.[a-z0-9]{2,5}$/i) || [''])[0].toLowerCase());
+    const extTop = ext.filter((e) => e === ext[0]).length / ext.length >= 0.8 ? ext[0] : '';
+    const endsId = vals.filter((v) => /[-_]\d{3,}(\.[a-z]+)?$/i.test(v)).length / vals.length >= 0.8;
+    parts.push(`{slug}${endsId ? '-{id}' : ''}${extTop}`);
+  }
+  const template = '/' + parts.join('/');
+  // a literal path part shared by most product urls is what search-result links are filtered by
+  const literal = parts.find((x) => !x.startsWith('{'));
+  const ext = (parts[parts.length - 1] || '').match(/\.[a-z0-9]{2,5}$/i)?.[0] || null;
+  const linkPattern = literal ? `/${literal}/` : ext || null;
+  const withDigits = same.filter((s) => /\d/.test(s[s.length - 1] || '')).length / Math.max(1, same.length);
+  return {
+    template,
+    share: Math.round((nDepth / paths.length) * 100),
+    linkPattern,
+    codeInSlug: withDigits >= 0.5,
+    examples: same.slice(0, 3).map((s) => '/' + s.join('/')),
+  };
+}
+
+// the search url of a site: JSON-LD WebSite SearchAction, then a search form on the page
+function searchFromHome(html, base) {
+  for (const b of jsonLdBlocks(html)) {
+    let tpl = null;
+    const walk = (o) => {
+      if (tpl || !o || typeof o !== 'object') return;
+      if (Array.isArray(o)) return o.forEach(walk);
+      const pa = o.potentialAction;
+      for (const a of [].concat(pa || [])) {
+        const t = typeof a?.target === 'string' ? a.target : a?.target?.urlTemplate;
+        const m = t && t.match(/\{([^}]+)\}/);
+        if (m && /search/i.test([].concat(a['@type'] || []).join(' '))) tpl = t.replace(m[0], '{q}');
+      }
+      Object.values(o).forEach(walk);
+    };
+    walk(b);
+    if (tpl) { try { return { url: new URL(tpl, base).href.replace('%7Bq%7D', '{q}'), via: 'JSON-LD SearchAction' }; } catch {} }
+  }
+  for (const f of html.matchAll(/<form\b([^>]*)>([\s\S]{0,4000}?)<\/form>/gi)) {
+    const attrs = parseAttrs(f[1]);
+    if ((attrs.method || 'get').toLowerCase() !== 'get') continue;
+    const inputs = [...f[2].matchAll(/<input\b([^>]*)>/gi)].map((m) => parseAttrs(m[1]));
+    const box = inputs.find((i) => /^(q|s|search|query|keyword|keywords|term|text|searchterm|search_query)$/i.test(i.name || '')) ||
+      inputs.find((i) => (i.type || '').toLowerCase() === 'search' && i.name);
+    if (!box) continue;
+    const action = attrs.action || '/';
+    if (!/search|find|result|\?|^\/?$/i.test(action) && !/search/i.test(f[1])) continue;
+    try {
+      const u = new URL(action.replace(/&amp;/g, '&'), base);
+      for (const i of inputs) {
+        if ((i.type || '').toLowerCase() === 'hidden' && i.name && i.value != null) u.searchParams.set(i.name, i.value);
+      }
+      u.searchParams.set(box.name, '__Q__');
+      return { url: u.href.replace('__Q__', '{q}'), via: 'search form' };
+    } catch {}
+  }
+  return null;
+}
+
+function platformOf(html) {
+  if (/cdn\.shopify\.com|Shopify\.theme/i.test(html)) return 'Shopify';
+  if (/Magento_|mage\/|data-mage-init/i.test(html)) return 'Magento';
+  if (/woocommerce/i.test(html)) return 'WooCommerce';
+  if (/bigcommerce/i.test(html)) return 'BigCommerce';
+  if (/neto\.com\.au|NETO\b|maropost/i.test(html)) return 'Neto / Maropost';
+  if (/__NEXT_DATA__/.test(html)) return 'Next.js';
+  if (/prestashop/i.test(html)) return 'PrestaShop';
+  if (/opencart|route=product\/product/i.test(html)) return 'OpenCart';
+  return null;
+}
+
+// where the identifiers and price sit on one product page
+function productPageMap(html) {
+  const out = { price: null, ids: {}, jsonld: [], meta: [], microdata: [], specsTable: false };
+  const hit = priceFromHtml(html, null, true);
+  if (hit) out.price = { ...hit.spot, label: spotLabel(hit.spot), sample: hit.price };
+  // JSON-LD Product fields present
+  const fields = new Set();
+  const walk = (o) => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) return o.forEach(walk);
+    if (/Product/i.test([].concat(o['@type'] || []).join(' '))) {
+      for (const k of ['name', 'brand', 'sku', 'mpn', 'gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'image', 'description', 'offers', 'additionalProperty', 'category']) {
+        if (o[k] != null && o[k] !== '') fields.add(k);
+      }
+      const off = [].concat(o.offers || [])[0];
+      if (off && (off.price != null || off.lowPrice != null)) fields.add('offers.price');
+      if (off?.availability) fields.add('offers.availability');
+    }
+    Object.values(o).forEach(walk);
+  };
+  jsonLdBlocks(html).forEach(walk);
+  out.jsonld = [...fields];
+  for (const k of ['og:type', 'og:title', 'product:price:amount', 'og:price:amount', 'product:brand', 'product:retailer_item_id', 'product:availability']) {
+    if (metaContent(html, k)) out.meta.push(k);
+  }
+  for (const k of ['price', 'sku', 'mpn', 'gtin13', 'gtin', 'brand', 'name']) {
+    if (new RegExp(`itemprop=["']${k}["']`, 'i').test(html)) out.microdata.push(k);
+  }
+  const gtinKey = out.jsonld.find((k) => /^gtin/.test(k));
+  const idSpot = (k, ld, md) => {
+    if (ld) return `JSON-LD ${ld}`;
+    if (md) return `itemprop="${md}"`;
+    return null;
+  };
+  out.ids.gtin = idSpot('gtin', gtinKey, out.microdata.find((k) => /^gtin/.test(k)));
+  out.ids.mpn = idSpot('mpn', out.jsonld.includes('mpn') && 'mpn', out.microdata.includes('mpn') && 'mpn');
+  out.ids.sku = idSpot('sku', out.jsonld.includes('sku') && 'sku', out.microdata.includes('sku') && 'sku');
+  if (!out.ids.sku && metaContent(html, 'product:retailer_item_id')) out.ids.sku = '<meta product:retailer_item_id>';
+  // labels in a specs table / list ("EAN", "Manufacturer Part Number")
+  const text = stripTags(html.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1>/gi, ' ')).replace(/\s+/g, ' ');
+  for (const [k, re] of Object.entries(ID_LABELS)) {
+    const m = text.match(re);
+    if (m && !out.ids[k]) out.ids[k] = `page text labelled “${m[1]}”`;
+  }
+  out.specsTable = /<(table|dl)\b[^>]*(spec|attribute|feature|detail)/i.test(html);
+  return out;
+}
+
+// one-line description of the pull method for the site (shown on the card and the common-pattern summary)
+function recipeSummary(s) {
+  const bits = [];
+  if (s.find === 'sitemap') bits.push(`find products in the sitemap (${s.urlPattern?.template || 'urls'})`);
+  else if (s.find === 'search') bits.push('find products with site search');
+  if (s.page?.price) bits.push(`price from ${s.page.price.label}`);
+  const ids = Object.entries(s.page?.ids || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase() === 'GTIN' ? 'EAN' : k.toUpperCase()}: ${v}`);
+  if (ids.length) bits.push(ids.join(', '));
+  return bits.join(' · ');
+}
+
+async function analyzeSite(env, table, id) {
+  const t = siteTable(table);
+  const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  if (!clean(row.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const until = activeBlock(row);
+  if (until) return json({ blocked: true, until });
+  row._table = t;
+  const base = baseOf(row);
+  const host = new URL(base).host;
+  const notes = [];
+  let fetches = 0;
+  const s = { analyzedAt: new Date().toISOString(), base, requests: 0 };
+
+  try {
+    // 1. robots.txt (rules + sitemap lines), saved as the site's robots cache
+    let robotsTxt = '';
+    fetches++;
+    const rr = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+    checkBlock(rr);
+    if (rr.ok) robotsTxt = await rr.text();
+    const robots = { fetchedAt: new Date().toISOString(), ...(rr.ok ? parseRobots(robotsTxt) : { disallow: rr.status === 404 || rr.status === 410 ? [] : ['/'], crawlDelay: 0 }) };
+    const sitemapLines = [...robotsTxt.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
+    s.robots = { found: rr.ok, crawlDelay: robots.crawlDelay, disallowRules: robots.disallow.length, sitemaps: sitemapLines.slice(0, 20) };
+    if (robots.crawlDelay) notes.push(`robots.txt asks for ${robots.crawlDelay}s between requests; pulls wait at least that long.`);
+    const pace = throttle(robots, true);
+    const fetchOk = async (url, xml = false) => {
+      if (fetches >= ANALYZE_MAX_FETCHES) return null;
+      if (!allowed(robots, url)) { notes.push(`robots.txt disallows ${new URL(url).pathname}; not opened.`); return null; }
+      fetches++;
+      await pace();
+      try {
+        return xml ? { html: await fetchXml(env, url), url } : await get(env, url);
+      } catch (e) {
+        if (e.blocked) throw e;
+        notes.push(`${url}: ${e.message}`);
+        return null;
+      }
+    };
+
+    // 2. home page: platform and search url
+    const home = await fetchOk(`${base}/`);
+    if (home) {
+      s.platform = platformOf(home.html);
+      s.search = searchFromHome(home.html, home.url || base);
+      if (s.platform === 'Shopify') notes.push('Shopify site: every product also has a /products/{handle}.json page.');
+    }
+
+    // 3. sitemap: robots.txt's (product-named first) or /sitemap.xml; an index opens its first product sitemap
+    const roots = (sitemapLines.length ? sitemapLines : [`${base}/sitemap.xml`])
+      .filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } });
+    roots.sort((a, b) => isProductSitemap(b) - isProductSitemap(a));
+    let urls = [];
+    const sm = { url: null, index: false, children: 0, productSitemaps: [] };
+    if (roots[0]) {
+      const x = await fetchOk(roots[0], true);
+      if (x) {
+        sm.url = roots[0];
+        const locs = sitemapLocs(x.html);
+        if (/<sitemapindex/i.test(x.html) || locs.some(isChildSitemap)) {
+          sm.index = true;
+          const kids = locs.filter(isChildSitemap);
+          sm.children = kids.length;
+          const wanted = kids.filter((u) => !NON_PRODUCT_SITEMAP.test(new URL(u).pathname));
+          sm.productSitemaps = wanted.filter(isProductSitemap).slice(0, 20);
+          const pick = sm.productSitemaps[0] || wanted[0];
+          if (pick) {
+            const y = await fetchOk(pick, true);
+            if (y) { sm.opened = pick; urls = sitemapLocs(y.html); }
+          }
+        } else urls = locs;
+      }
+    }
+    // product urls only: same host, not a listing / tag / blog page
+    urls = urls.filter((u) => {
+      try { const x = new URL(u); return x.host === host && !isChildSitemap(u) && !NON_PRODUCT_URL.test(x.pathname) && !isListingUrl(u) && x.pathname.length > 1; } catch { return false; }
+    }).slice(0, ANALYZE_SAMPLE);
+    const productish = urls.filter((u) => PRODUCT_PATH.test(new URL(u).pathname) || isProductSitemap(sm.opened || sm.url || ''));
+    sm.sampled = urls.length;
+    s.sitemap = sm.url ? sm : null;
+    s.urlPattern = urlPattern(productish.length >= 5 ? productish : urls);
+    s.find = s.urlPattern && urls.length >= 5 ? 'sitemap' : s.search ? 'search' : null;
+    if (!s.sitemap) notes.push('No sitemap found: products will be found with site search.');
+
+    // 4. one product page: a page already indexed to one of our products, else one from the sitemap
+    const known = t === 'competitors'
+      ? await env.DB.prepare('SELECT url FROM product_pages WHERE competitor_id = ? ORDER BY manual DESC, last_ok_at DESC LIMIT 1').bind(id).first()
+      : await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE manufacturer_id = ? LIMIT 1').bind(id).first();
+    const sampleUrl = known?.url || (productish.length ? productish[Math.floor(productish.length / 2)] : urls[Math.floor(urls.length / 2)]);
+    if (sampleUrl) {
+      const pg = await fetchOk(sampleUrl);
+      if (pg) {
+        s.page = { url: pg.url || sampleUrl, ...productPageMap(pg.html) };
+        const shape = pageShape(pg.html);
+        s.page.looksLikeProduct = !!(shape.products || shape.group || s.page.meta.includes('og:type'));
+      }
+    } else notes.push('No product page to look at yet.');
+
+    s.requests = fetches;
+    s.notes = notes;
+    s.summary = recipeSummary(s);
+
+    // save: the analysis plus the recipe keys pulls already use; values set by hand are kept
+    const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(id).first();
+    const recipe = fresh?.recipe ? JSON.parse(fresh.recipe) : {};
+    const filled = [];
+    recipe.robots = robots;
+    if (s.search?.url && !recipe.searchUrl) { recipe.searchUrl = s.search.url; filled.push('searchUrl'); }
+    if (s.urlPattern?.linkPattern && !recipe.linkPattern) { recipe.linkPattern = s.urlPattern.linkPattern; filled.push('linkPattern'); }
+    if (s.page?.price && !recipe.priceSpot) {
+      const { label, sample, ...spot } = s.page.price;
+      recipe.priceSpot = { ...spot, label, learnedAt: s.analyzedAt };
+      if (recipe.method !== 'regex') recipe.method = spot.type;
+      filled.push('priceSpot');
+    }
+    if (s.sitemap && !recipe.sitemaps) {
+      recipe.sitemaps = [s.sitemap.url, ...(s.sitemap.productSitemaps || [])].slice(0, 16);
+      filled.push('sitemaps');
+    }
+    recipe.structure = s;
+    await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
+    return json({ structure: s, filled, recipe });
+  } catch (e) {
+    if (!e.blocked) throw e;
+    return json({ blocked: true, until: await saveBlock(env, id, e, t), requests: fetches });
+  }
+}
+
+// the method most analysed sites share: what to rely on first when pulling product data
+async function structureSummary(env) {
+  const [comps, mfrs] = await Promise.all([
+    env.DB.prepare("SELECT id, name, domain, recipe FROM competitors WHERE kind = 'web'").all(),
+    env.DB.prepare('SELECT id, brand AS name, domain, recipe FROM manufacturers').all(),
+  ]);
+  const sites = [];
+  for (const [kind, rows] of [['retail', comps.results], ['manufacturer', mfrs.results]]) {
+    for (const r of rows) {
+      const st = r.recipe ? JSON.parse(r.recipe).structure : null;
+      if (st) sites.push({ kind, id: r.id, name: r.name, domain: r.domain, s: st });
+    }
+  }
+  const tally = (fn) => {
+    const m = new Map();
+    for (const x of sites) for (const v of [].concat(fn(x.s) || [])) m.set(v, (m.get(v) || 0) + 1);
+    return [...m].sort((a, b) => b[1] - a[1]).map(([value, n]) => ({ value, n }));
+  };
+  const out = {
+    analysed: sites.length,
+    find: tally((s) => s.find || 'unknown'),
+    price: tally((s) => s.page?.price?.label || 'not found'),
+    gtin: tally((s) => s.page?.ids?.gtin?.replace(/“.*”/, 'label') || 'not found'),
+    mpn: tally((s) => s.page?.ids?.mpn?.replace(/“.*”/, 'label') || 'not found'),
+    sku: tally((s) => s.page?.ids?.sku?.replace(/“.*”/, 'label') || 'not found'),
+    platform: tally((s) => s.platform || 'unknown'),
+    sites: sites.map((x) => ({ kind: x.kind, id: x.id, name: x.name, domain: x.domain, summary: x.s.summary, analyzedAt: x.s.analyzedAt })),
+  };
+  // the common denominator: the most shared source for each field, with how many sites have it
+  const top = (list) => list.find((x) => x.value !== 'not found' && x.value !== 'unknown') || null;
+  out.common = { find: top(out.find), price: top(out.price), gtin: top(out.gtin), mpn: top(out.mpn), sku: top(out.sku) };
+  return json(out);
+}
+
 async function unblock(env, id) {
   const c = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(id).first();
   if (!c) return json({ error: 'not found' }, 404);
@@ -1691,7 +2017,10 @@ async function addProduct(env, request) {
       .bind(id, feedDay(env), price)
       .run();
   }
-  return json(await enrichedBody(env, id));
+  // adding a product never fetches a website: details are looked up only when the user asks (enrich: true / Re-lookup button)
+  if (b.enrich === true) return json(await enrichedBody(env, id));
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  return json({ id, enriched: false, product: productRow(p) });
 }
 
 async function enrichedBody(env, id) {
@@ -2172,6 +2501,7 @@ const mfrOut = (m) => {
     searchUrl: recipe.searchUrl || null, linkPattern: recipe.linkPattern || null,
     blockedUntil: activeBlock(m),
     discovered: recipe.discovered || null,
+    structure: recipe.structure || null,
   };
 };
 
@@ -3347,6 +3677,9 @@ export default {
         return json(await refreshPrices(env, +m[1], b.limit));
       }
       if ((m = path.match(/^\/api\/sites\/(\d+)\/unblock$/)) && method === 'POST') return await unblock(env, +m[1]);
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
+      if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
       return json({ error: 'not found' }, 404);
     } catch (e) {
