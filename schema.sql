@@ -97,3 +97,16 @@ CREATE TABLE IF NOT EXISTS feed_sources (
   last_count INTEGER,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+-- one indexed page per (product, competitor); a page belongs to one product only.
+-- Created automatically on first API call; listed here for reference.
+CREATE TABLE IF NOT EXISTS product_pages (
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  competitor_id INTEGER NOT NULL REFERENCES competitors(id),
+  url TEXT NOT NULL,
+  found_via TEXT,          -- sitemap | search | indexed
+  found_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  last_ok_at TEXT,
+  PRIMARY KEY (product_id, competitor_id),
+  UNIQUE (competitor_id, url)
+);
