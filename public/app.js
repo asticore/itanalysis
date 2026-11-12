@@ -1740,7 +1740,8 @@ function siteIndexBlock(c) {
   const crawlBtn = el('button', { type: 'button', class: 'btn small' }, 'Crawl pages');
   const refreshBtn = el('button', { type: 'button', class: 'btn small' }, 'Refresh prices');
   const allBox = el('input', { type: 'checkbox', 'aria-label': `Crawl all pages for ${c.name}` });
-  const allLabel = el('label', { class: 'muted small' }, allBox, ' Crawl all pages (not just ones matching my products)');
+  const allLabel = el('label', { class: 'muted small' }, allBox, ' Looser match (brand or product type alone is enough)');
+  const styleEl = el('div', { class: 'muted small' });
   const base = `/api/sites/${encodeURIComponent(c.id)}`;
   const BATCH = 15;
 
@@ -1790,6 +1791,15 @@ function siteIndexBlock(c) {
       let text = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
       if (s.skipped !== undefined && s.skipped !== null) text += ` · ${fmt(s.skipped)} skipped (robots.txt)`;
       statusEl.textContent = text;
+      const st = s.recipe && s.recipe.urlStyle;
+      const spot = s.recipe && s.recipe.priceSpot;
+      const bits = [];
+      if (st) {
+        const uses = [st.brands && 'brand', st.categories && 'product type'].filter(Boolean);
+        bits.push(uses.length ? `URLs show ${uses.join(' and ')}: crawl only opens pages whose URL matches` : 'URLs show no brand or type: crawl only opens pages whose URL has a product code or model');
+      }
+      if (spot) bits.push(`Price read from ${spot.label || spot.type}`);
+      styleEl.textContent = bits.join(' · ');
       const until = toMs(s.blockedUntil);
       if (until && until > Date.now()) applyPause(until);
       else if (pause && pause.until && pause.until <= Date.now()) { pause = null; paintPause(); }
@@ -1811,6 +1821,8 @@ function siteIndexBlock(c) {
     errEl.textContent = ''; resultEl.textContent = '';
     let done = 0;
     let skipped = 0;
+    let redirected = 0;
+    let ignored = 0;
     let blockedHit = false;
     try {
       let r;
@@ -1818,6 +1830,7 @@ function siteIndexBlock(c) {
         r = await api(`${base}${path}`, { method: 'POST', body });
         done += Number(isCrawl ? r.crawled : r.refreshed) || 0;
         skipped += Number(r.skipped) || 0;
+        if (isCrawl) { redirected += Number(r.redirected) || 0; ignored = Number(r.ignored) || 0; }
         const until = toMs(r.until ?? r.blockedUntil);
         if (r.blocked === true || (until && until > Date.now())) {
           blockedHit = true;
@@ -1829,7 +1842,9 @@ function siteIndexBlock(c) {
       const label = isCrawl ? 'Crawl' : 'Refresh';
       const verb = isCrawl ? 'crawled' : 'refreshed';
       const head = blockedHit ? `${label} paused by site.` : cancel ? `${label} stopped.` : `${label} finished.`;
-      resultEl.textContent = `${head} ${fmt(done)} ${verb}${skipped ? `, ${fmt(skipped)} skipped (robots.txt)` : ''}.`;
+      resultEl.textContent = `${head} ${fmt(done)} ${verb}${skipped ? `, ${fmt(skipped)} skipped (robots.txt)` : ''}` +
+        `${redirected ? `, ${fmt(redirected)} moved to a new URL` : ''}.` +
+        (isCrawl && ignored ? ` ${fmt(ignored)} URLs not opened (don't look like your products).` : '');
     } catch (e) {
       showError(e);
     } finally {
@@ -1843,7 +1858,8 @@ function siteIndexBlock(c) {
     errEl.textContent = ''; resultEl.textContent = '';
     try {
       const r = await api(`${base}/index`, { method: 'POST' });
-      resultEl.textContent = `Indexed ${fmt(r.pages)} product URLs from ${fmt(r.sitemaps)} sitemaps.`;
+      resultEl.textContent = `Indexed ${fmt(r.pages)} product URLs from ${fmt(r.sitemaps)} sitemaps` +
+        (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '.';
     } catch (e) {
       showError(e);
     } finally {
@@ -1881,8 +1897,9 @@ function siteIndexBlock(c) {
 
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site index' }),
-    el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl opens pages to learn EAN/MPN/SKU so price checks can go straight to the right page.' }),
+    el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
     statusEl,
+    styleEl,
     pauseEl,
     el('div', { class: 'actions' }, indexBtn, crawlBtn, refreshBtn),
     el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),

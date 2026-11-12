@@ -225,6 +225,7 @@ async function productDetail(env, id, url) {
 // A recipe is learned per domain and saved on competitors.recipe:
 // { searchUrl: "https://x.com/search?q={q}", linkPattern: "/product", priceSelector?: "regex", method: "jsonld|meta|regex" }
 // It also carries robots: {fetchedAt, disallow, crawlDelay} and blockedUntil (ISO) after a back-off.
+// priceSpot: where the price sits on this site's pages (see readSpot); urlStyle: {brands, categories} learned on Index.
 
 const SEARCH_GUESSES = ['/search?q={q}', '/search?query={q}', '/?s={q}&post_type=product', '/catalogsearch/result/?q={q}', '/search?type=product&q={q}'];
 const BLOCK_STATUS = [429, 403, 503];
@@ -385,31 +386,128 @@ const saveWebPrice = (env, productId, competitorId, price, url) =>
     .bind(productId, competitorId, feedDay(env), price, url)
     .run();
 
-function priceFromHtml(html, recipe) {
-  if (recipe?.method === 'regex' && recipe.priceRegex) {
-    const m = html.match(new RegExp(recipe.priceRegex));
-    const n = m && num(m[1] ?? m[0]);
-    if (n) return { price: n, method: 'regex' };
+// ---------- price extraction ----------
+// Each hit says where on the page the price was found ("spot"); the spot that works for a site is saved
+// on its recipe (recipe.priceSpot) and tried first on later pulls.
+//   { type: 'jsonld' }                               JSON-LD Product offers.price
+//   { type: 'meta', name: 'product:price:amount' }   <meta property=... content=...>
+//   { type: 'itemprop' }                             microdata itemprop="price"
+//   { type: 'attr', attr: 'data-price-amount' }      a data-* attribute holding the number
+//   { type: 'css', tag: 'span', cls: 'price' }       first <tag class="... cls ..."> whose text is a price
+const PRICE_META = ['product:price:amount', 'og:price:amount'];
+const PRICE_ATTRS = ['data-price-amount', 'data-product-price', 'data-price'];
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const stripTags = (s) => s.replace(/<[^>]*>/g, ' ').replace(/&nbsp;|&#160;/gi, ' ');
+// a price as shown on a page: "$1,234.50", "1234.50", "AU$ 99"
+const textPrice = (s) => {
+  const m = stripTags(s).match(/(?:[$€£]|AUD|AU\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/i);
+  return m ? num(m[1].replace(/,/g, '')) : null;
+};
+
+function readSpot(html, spot) {
+  switch (spot?.type) {
+    case 'jsonld': {
+      for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+        try {
+          const found = [];
+          const walk = (o) => {
+            if (!o || typeof o !== 'object') return;
+            if (Array.isArray(o)) return o.forEach(walk);
+            if (o.price != null || o.lowPrice != null) found.push(num(o.price ?? o.lowPrice));
+            Object.values(o).forEach(walk);
+          };
+          walk(JSON.parse(m[1]));
+          const n = found.find((x) => x);
+          if (n) return n;
+        } catch {}
+      }
+      return null;
+    }
+    case 'meta': {
+      const n = reEsc(spot.name);
+      const m = html.match(new RegExp(`${n}["'][^>]*content=["']([^"']+)`, 'i')) ||
+        html.match(new RegExp(`content=["']([^"']+)["'][^>]*${n}`, 'i'));
+      return m ? num(m[1]) : null;
+    }
+    case 'itemprop': {
+      const m = html.match(/itemprop=["']price["'][^>]*content=["']([^"']+)/i) ||
+        html.match(/content=["']([^"']+)["'][^>]*itemprop=["']price["']/i) ||
+        html.match(/itemprop=["']price["'][^>]*>([^<]+)</i);
+      return m ? textPrice(m[1]) : null;
+    }
+    case 'attr': {
+      const m = html.match(new RegExp(`${reEsc(spot.attr)}=["']([\\d.,]+)["']`, 'i'));
+      return m ? num(m[1].replace(/,/g, '')) : null;
+    }
+    case 'css': {
+      const re = new RegExp(
+        `<${reEsc(spot.tag)}\\b[^>]*class=["'][^"']*\\b${reEsc(spot.cls)}\\b[^"']*["'][^>]*>([\\s\\S]{0,300}?)</${reEsc(spot.tag)}>`, 'i');
+      const m = html.match(re);
+      return m ? textPrice(m[1]) : null;
+    }
+    case 'regex': {
+      try {
+        const m = html.match(new RegExp(spot.regex));
+        return m ? num(m[1] ?? m[0]) : null;
+      } catch {
+        return null;
+      }
+    }
   }
-  // JSON-LD offers
-  for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
-    try {
-      const found = [];
-      const walk = (o) => {
-        if (!o || typeof o !== 'object') return;
-        if (Array.isArray(o)) return o.forEach(walk);
-        if (o.price != null || o.lowPrice != null) found.push(num(o.price ?? o.lowPrice));
-        Object.values(o).forEach(walk);
-      };
-      walk(JSON.parse(m[1]));
-      const n = found.find((x) => x);
-      if (n) return { price: n, method: 'jsonld' };
-    } catch {}
-  }
-  const meta = html.match(/(?:product:price:amount|og:price:amount)["'][^>]*content=["']([^"']+)/i) ||
-    html.match(/content=["']([^"']+)["'][^>]*(?:product:price:amount|og:price:amount)/i);
-  if (meta && num(meta[1])) return { price: num(meta[1]), method: 'meta' };
   return null;
+}
+
+// last resort: the first element whose class names a price ("price", "product-price", "Price-amount")
+function guessCssSpot(html) {
+  const re = /<(span|div|p|strong|b|ins|bdi|h[1-6])\b[^>]*class=["']([^"']*price[^"']*)["'][^>]*>([\s\S]{0,300}?)<\/\1>/gi;
+  for (const m of html.matchAll(re)) {
+    if (/\b(was|old|regular|rrp|strike|save|saving|compare)\b/i.test(m[2])) continue;
+    const cls = m[2].split(/\s+/).find((k) => /price/i.test(k));
+    if (!cls) continue;
+    const price = textPrice(m[3]);
+    if (price) return { price, spot: { type: 'css', tag: m[1].toLowerCase(), cls } };
+  }
+  return null;
+}
+
+const spotLabel = (s) =>
+  !s ? null
+    : s.type === 'jsonld' ? 'JSON-LD offers.price'
+    : s.type === 'meta' ? `<meta ${s.name}>`
+    : s.type === 'itemprop' ? 'itemprop="price"'
+    : s.type === 'attr' ? `[${s.attr}]`
+    : s.type === 'css' ? `${s.tag}.${s.cls}`
+    : s.type === 'regex' ? 'custom regex'
+    : s.type;
+
+// price from a page: the site's saved spot first, then the usual places in order of reliability.
+// guess allows class-name (css) spots; it is off for pages that may list several products (search results).
+function priceFromHtml(html, recipe, guess = false) {
+  const tries = [];
+  if (recipe?.priceSpot?.type && (guess || recipe.priceSpot.type !== 'css')) tries.push(recipe.priceSpot);
+  if (recipe?.method === 'regex' && recipe.priceRegex) tries.push({ type: 'regex', regex: recipe.priceRegex });
+  tries.push({ type: 'jsonld' }, ...PRICE_META.map((name) => ({ type: 'meta', name })), { type: 'itemprop' },
+    ...PRICE_ATTRS.map((attr) => ({ type: 'attr', attr })));
+  for (const spot of tries) {
+    const price = readSpot(html, spot);
+    if (price) return { price, method: spot.type, spot };
+  }
+  const g = guess ? guessCssSpot(html) : null;
+  return g ? { price: g.price, method: 'css', spot: g.spot } : null;
+}
+
+const sameSpot = (a, b) => !!a && !!b && ['type', 'name', 'attr', 'tag', 'cls', 'regex'].every((k) => (a[k] ?? null) === (b[k] ?? null));
+
+// save where this site's price lives so the next pull reads it first; no write when it is already saved
+async function rememberPriceSpot(env, competitorId, spot) {
+  if (!spot || spot.type === 'regex') return;
+  const row = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
+  if (!row) return;
+  const recipe = row.recipe ? JSON.parse(row.recipe) : {};
+  if (sameSpot(recipe.priceSpot, spot)) return;
+  recipe.priceSpot = { ...spot, label: spotLabel(spot), learnedAt: new Date().toISOString() };
+  if (recipe.method !== 'regex') recipe.method = spot.type;
+  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
 }
 
 function productLinks(html, base, pattern, max = 5) {
@@ -445,6 +543,175 @@ async function fetchXml(env, url) {
 
 const sitemapLocs = (xml) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => m[1].replace(/&amp;/g, '&'));
 
+// ---------- narrowing sitemap urls to our products before anything is fetched ----------
+// A sitemap url is only crawled when its slug (and sitemap title, if any) looks like one of our products:
+//   identifier in the url (sku / mpn / ean)                      -> always a candidate
+//   otherwise brand (40) + product type (25) + model words (30 each, max 2), and
+//   when the site puts brands in its urls the brand must be there; same for product types.
+// Strict crawl wants two signals (score >= 55, e.g. "hp" + "mouse"); the loose option takes one.
+const NON_PRODUCT_URL = /\/(product-keyword|product-tag|tags?|brands?|category|categories|search|blog|news|articles?|pages?)(\/|$)/i;
+const NON_PRODUCT_SITEMAP = /(^|[/_-])(tags?|categor(y|ies)|cats?|brands?|articles?|blogs?|news|posts?|pages?)([/_.-]|\d)/i;
+const STRICT_SCORE = 55;
+const LOOSE_SCORE = 25;
+const ID_SCORE = 100;
+// product types: a word in our description that also shows up in competitor slugs/paths
+const PRODUCT_TYPES = new Set(`mouse mice keyboard monitor display screen laptop notebook tablet desktop pc workstation
+  printer toner ink cartridge drum scanner projector lamp tv speaker soundbar headset headphone earbud earphone
+  microphone webcam camera dock docking hub adapter adaptor cable charger battery ups pdu switch router modem
+  firewall nas server rack cabinet ssd hdd drive memory ram flash card gpu cpu processor motherboard case cover
+  sleeve bag backpack stand mount arm bracket kvm extender splitter converter transceiver sfp antenna licence
+  license software warranty stylus pen trolley cart locker enclosure fan cooler psu supply phone handset
+  controller tray rail shelf bay whiteboard`.split(/\s+/).filter(Boolean));
+const TYPE_ALIAS = { mice: 'mouse', adaptor: 'adapter', license: 'licence', earphone: 'earbud', docking: 'dock' };
+const stem = (t) => {
+  if (TYPE_ALIAS[t]) return TYPE_ALIAS[t];
+  if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) {
+    const s = t.slice(0, -1);
+    return TYPE_ALIAS[s] || s;
+  }
+  return t;
+};
+const tokensOf = (s) => (s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const slugTokens = (url, title) => {
+  let path = url;
+  try { path = decodeURIComponent(new URL(url).pathname); } catch {}
+  return tokensOf(`${path} ${title || ''}`);
+};
+const alnum = (v) => (clean(v) || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const brandSlug = (b) => tokensOf(b).join('-');
+const hasDigit = (t) => /\d/.test(t);
+// identifiers worth matching: long enough not to collide with words or site ids
+const goodId = (id) => id.length >= 4 && (/^\d+$/.test(id) ? id.length >= 7 : hasDigit(id) || id.length >= 6);
+
+// products: rows with id, brand, sku, mpn, ean, description
+function buildMatcher(products, style = {}) {
+  const ids = new Map();      // normalized identifier -> product id
+  const byId = new Map();     // product id -> { brand, types:Set, models:Set }
+  const typeIdx = new Map();  // brand|type -> [product ids]
+  const typeAny = new Set();  // every type we carry
+  const modelCount = new Map();
+  const brandSet = new Set();
+  for (const p of products) {
+    for (const v of [p.sku, p.mpn]) { const a = alnum(v); if (goodId(a)) ids.set(a, p.id); }
+    const g = normGtin(p.ean);
+    if (g && g.length >= 8) { ids.set(g, p.id); ids.set(g.padStart(13, '0'), p.id); }
+    const brand = brandSlug(p.brand);
+    if (brand) brandSet.add(brand);
+    const words = tokensOf(`${p.description || ''} ${p.name || ''}`);
+    const types = new Set(words.map(stem).filter((t) => PRODUCT_TYPES.has(t)));
+    // model words: letters+digits ("m720", "fs2500"), or a bare model number ("hp 435") that only counts next to the brand
+    const models = new Set(words.filter((t) => (t.length >= 4 && hasDigit(t) && /[a-z]/.test(t)) || /^\d{3,4}$/.test(t)));
+    for (const v of [p.sku, p.mpn]) for (const t of tokensOf(v)) if (t.length >= 4 && hasDigit(t)) models.add(t);
+    for (const t of models) modelCount.set(t, (modelCount.get(t) || 0) + 1);
+    byId.set(p.id, { brand, types, models });
+  }
+  const modelIdx = new Map();
+  for (const [pid, info] of byId) {
+    for (const t of info.types) {
+      typeAny.add(t);
+      const k = `${info.brand}|${t}`;
+      if (!typeIdx.has(k)) typeIdx.set(k, []);
+      typeIdx.get(k).push(pid);
+    }
+    // model words shared by many of our products ("usb3", "65w") say little: keep the rare ones
+    for (const t of info.models) {
+      if (modelCount.get(t) > 5) continue;
+      if (!modelIdx.has(t)) modelIdx.set(t, []);
+      modelIdx.get(t).push(pid);
+    }
+  }
+  const brands = [...brandSet];
+
+  // best match of a url to one of our products: { score, pid, via } or null
+  function match(url, title) {
+    const toks = slugTokens(url, title);
+    for (let i = 0; i < toks.length; i++) {
+      let joined = '';
+      for (let j = i; j < Math.min(toks.length, i + 6); j++) {
+        joined += toks[j];
+        const pid = ids.get(joined);
+        if (pid != null) return { score: ID_SCORE, pid, via: 'id' };
+      }
+    }
+    const dashed = `-${toks.join('-')}-`;
+    const here = brands.filter((b) => dashed.includes(`-${b}-`));
+    if (style.brands && !here.length) return null;
+    const typesHere = new Set(toks.map(stem).filter((t) => PRODUCT_TYPES.has(t)));
+    // candidates: our products of a brand in the url with a type in the url, and products with a model word in it
+    const cand = new Map(); // pid -> { m, n }
+    const add = (pid) => { if (!cand.has(pid)) cand.set(pid, { m: 0, n: 0 }); return cand.get(pid); };
+    for (const b of here) for (const t of typesHere) for (const pid of typeIdx.get(`${b}|${t}`) || []) add(pid);
+    for (const t of new Set(toks)) for (const pid of modelIdx.get(t) || []) add(pid)[/^\d+$/.test(t) ? 'n' : 'm']++;
+    let best = null;
+    for (const [pid, h] of cand) {
+      const info = byId.get(pid);
+      const b = here.includes(info.brand);
+      const c = [...info.types].some((t) => typesHere.has(t));
+      if ((style.brands && !b) || (style.categories && !c)) continue;
+      const models = h.m + (b ? h.n : 0);
+      if (!b && !c && !h.m) continue;
+      const score = (b ? 40 : 0) + (c ? 25 : 0) + 30 * Math.min(models, 2);
+      if (!best || score > best.score) best = { score, pid, via: 'words' };
+    }
+    // one signal only (loose crawl): a brand we carry, or a product type we carry
+    if (!best && here.length && !style.categories) best = { score: 40, pid: null, via: 'brand' };
+    if (!best && !style.brands && [...typesHere].some((t) => typeAny.has(t))) best = { score: 25, pid: null, via: 'type' };
+    return best;
+  }
+
+  // does this site put brands / product types in its urls? Judged on pages that carry one of our
+  // identifiers (so we know which product they are); with too few of those, on how common our brands are.
+  function profile(urls) {
+    let idHits = 0, withBrand = 0, typed = 0, withType = 0, anyBrand = 0, anyType = 0, n = 0;
+    for (const { url, name } of urls) {
+      const toks = slugTokens(url, name);
+      const dashed = `-${toks.join('-')}-`;
+      const stems = new Set(toks.map(stem));
+      n++;
+      if (brands.some((b) => dashed.includes(`-${b}-`))) anyBrand++;
+      if ([...stems].some((t) => PRODUCT_TYPES.has(t))) anyType++;
+      const m = match(url, name);
+      if (m?.via !== 'id') continue;
+      const info = byId.get(m.pid);
+      idHits++;
+      if (info.brand && dashed.includes(`-${info.brand}-`)) withBrand++;
+      if (info.types.size) {
+        typed++;
+        if ([...info.types].some((t) => stems.has(t))) withType++;
+      }
+    }
+    const share = (a, b) => (b ? Math.round((a / b) * 100) / 100 : 0);
+    const byIds = idHits >= 10;
+    const brandShare = byIds ? share(withBrand, idHits) : share(anyBrand, n);
+    const typeShare = typed >= 10 ? share(withType, typed) : share(anyType, n);
+    return {
+      brands: brandShare >= (byIds ? 0.5 : 0.25),
+      categories: typeShare >= (typed >= 10 ? 0.5 : 0.6),
+      brandShare,
+      typeShare,
+      basis: byIds ? `${idHits} pages with our identifiers` : `${n} urls`,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  return { match, profile };
+}
+
+const productsForMatching = async (env) =>
+  (await env.DB.prepare('SELECT id, brand, sku, mpn, ean, description, name FROM products').all()).results;
+
+// page urls with the title some sitemaps carry (<image:title>, <news:title>, <title>)
+function sitemapEntries(xml) {
+  const out = [];
+  for (const m of xml.matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+    const loc = m[1].match(/<loc>\s*([^<\s]+)\s*<\/loc>/i);
+    if (!loc) continue;
+    const t = m[1].match(/<(?:image:|news:)?title>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/(?:image:|news:)?title>/i);
+    out.push({ url: loc[1].replace(/&amp;/g, '&'), title: t ? decodeEntities(t[1]).trim().slice(0, 200) || null : null });
+  }
+  return out.length ? out : sitemapLocs(xml).map((url) => ({ url, title: null }));
+}
+
 async function indexSitemap(env, competitorId) {
   const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!c || !c.domain) return { error: 'competitor with domain not found' };
@@ -452,6 +719,7 @@ async function indexSitemap(env, competitorId) {
   if (until) return { blocked: true, until };
   const base = baseOf(c);
   const host = new URL(base).host;
+  const sitemapPath = (u) => { try { return new URL(u).pathname; } catch { return u; } };
 
   let roots = [];
   try {
@@ -462,16 +730,26 @@ async function indexSitemap(env, competitorId) {
     if (e.blocked) throw e;
   }
   if (!roots.length) roots = [`${base}/sitemap.xml`];
+  // tag / category / brand / blog sitemaps list no product pages: not even downloaded
+  const skippedSitemaps = [];
+  const wanted = (u) => {
+    if (!NON_PRODUCT_SITEMAP.test(sitemapPath(u))) return true;
+    skippedSitemaps.push(u);
+    return false;
+  };
+  if (roots.length > 1) roots = roots.filter(wanted);
 
   const sitemaps = [];
-  const pages = new Set();
-  const takePages = (urls, product) => {
-    for (const u of urls) {
+  const pages = new Map(); // url -> sitemap title
+  let ignored = 0;
+  const takePages = (entries, product) => {
+    for (const { url: u, title } of entries) {
       if (pages.size >= SITEMAP_CAP) return;
       try {
         const x = new URL(u);
         if (x.host !== host || isChildSitemap(u)) continue;
-        if (product || PRODUCT_PATH.test(x.pathname)) pages.add(x.href);
+        if (NON_PRODUCT_URL.test(x.pathname)) { ignored++; continue; }
+        if (product || PRODUCT_PATH.test(x.pathname)) pages.set(x.href, title);
       } catch {}
     }
   };
@@ -484,11 +762,12 @@ async function indexSitemap(env, competitorId) {
     sitemaps.push(root);
     const locs = sitemapLocs(xml);
     if (/<sitemapindex/i.test(xml) || locs.some(isChildSitemap)) children.push(...locs.filter(isChildSitemap));
-    else takePages(locs, isProductSitemap(root));
+    else takePages(sitemapEntries(xml), isProductSitemap(root));
   }
 
   // child sitemaps: product-named ones first, at most 15
   const childUrls = [...new Set(children)]
+    .filter(wanted)
     .sort((a, b) => isProductSitemap(b) - isProductSitemap(a))
     .slice(0, MAX_CHILD_SITEMAPS);
   for (const child of childUrls) {
@@ -496,23 +775,34 @@ async function indexSitemap(env, competitorId) {
     let xml;
     try { xml = await fetchXml(env, child); } catch (e) { if (e.blocked) throw e; continue; }
     sitemaps.push(child);
-    takePages(sitemapLocs(xml), isProductSitemap(child));
+    takePages(sitemapEntries(xml), isProductSitemap(child));
   }
 
   const list = [...pages].slice(0, SITEMAP_CAP);
-  const stmts = list.map((u) =>
-    env.DB.prepare('INSERT OR IGNORE INTO site_pages (competitor_id, url) VALUES (?,?)').bind(competitorId, u)
+  // the sitemap title fills an empty name; a name learned from the page itself is kept
+  const stmts = list.map(([u, title]) =>
+    env.DB
+      .prepare(
+        `INSERT INTO site_pages (competitor_id, url, name) VALUES (?,?,?)
+         ON CONFLICT (competitor_id, url) DO UPDATE SET name = COALESCE(site_pages.name, excluded.name)`
+      )
+      .bind(competitorId, u, title)
   );
   for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
 
+  // learn whether this site puts brands / product types in its urls (decides how crawl narrows)
+  const urlStyle = buildMatcher(await productsForMatching(env)).profile(list.map(([url, name]) => ({ url, name })));
+  const fresh = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
   const recipe = {
-    ...(c.recipe ? JSON.parse(c.recipe) : {}),
+    ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}),
     sitemaps,
+    skippedSitemaps,
     indexedAt: new Date().toISOString(),
     pageCount: list.length,
+    urlStyle,
   };
   await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
-  return { pages: list.length, sitemaps };
+  return { pages: list.length, sitemaps: sitemaps.length, skippedSitemaps: skippedSitemaps.length, ignored, urlStyle };
 }
 
 // product identifiers from JSON-LD Product objects, with microdata and price fallbacks
@@ -668,21 +958,72 @@ async function eachPage(env, sql, competitorId, fn) {
 }
 
 const PENDING_SQL =
-  'SELECT id, url FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL AND id > ? ORDER BY id LIMIT 1000';
+  'SELECT id, url, name FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL AND id > ? ORDER BY id LIMIT 1000';
 
-// our products' identifiers, lowercased, min length 4
-async function ourTerms(env) {
-  const terms = new Set();
-  for (const p of (await env.DB.prepare('SELECT ean, mpn, sku FROM products').all()).results) {
-    for (const v of [p.ean, p.mpn, p.sku]) {
-      const t = clean(v)?.toLowerCase();
-      if (t && t.length >= 4) terms.add(t);
-    }
+// where a fetch ended up. Redirects to the home page or another host mean the product is gone.
+function landing(from, to) {
+  if (!to || pageKey(to) === pageKey(from)) return { moved: false, gone: false, url: pageKey(from) };
+  try {
+    const a = new URL(from), b = new URL(to);
+    const gone = hostKey(a.host) !== hostKey(b.host) || b.pathname === '/' || b.pathname === '';
+    return { moved: true, gone, url: pageKey(to) };
+  } catch {
+    return { moved: false, gone: false, url: pageKey(from) };
   }
-  return [...terms];
 }
 
-async function crawlPages(env, competitorId, limit = 15, all = false) {
+// a page redirected for good: store the new url everywhere the old one was kept.
+// UPDATE OR IGNORE: if the new url is already stored (or owned by another product) the old row stays as it is.
+async function followRedirect(env, competitorId, from, to) {
+  const a = pageKey(from), b = pageKey(to);
+  if (a === b) return;
+  await env.DB.batch([
+    env.DB.prepare('UPDATE OR IGNORE site_pages SET url = ? WHERE competitor_id = ? AND url = ?').bind(b, competitorId, a),
+    env.DB.prepare('UPDATE OR IGNORE product_pages SET url = ? WHERE competitor_id = ? AND url = ?').bind(b, competitorId, a),
+    env.DB.prepare('UPDATE web_prices SET url = ? WHERE competitor_id = ? AND url = ? AND day = ?').bind(b, competitorId, a, feedDay(env)),
+  ]);
+}
+
+// the crawl plan for one site: pending sitemap urls that look like one of our products, best first.
+// Urls already indexed to a product, and products that already have their page, are left out.
+async function crawlPlan(env, c, loose) {
+  const recipe = c.recipe ? JSON.parse(c.recipe) : {};
+  const [products, mappedRows] = await Promise.all([
+    productsForMatching(env),
+    env.DB.prepare('SELECT product_id, url FROM product_pages WHERE competitor_id = ?').bind(c.id).all(),
+  ]);
+  const claimed = new Set(mappedRows.results.map((r) => r.url));
+  const done = new Set(mappedRows.results.map((r) => r.product_id));
+  const rows = [];
+  await eachPage(env, PENDING_SQL, c.id, (r) => rows.push(r));
+
+  let style = recipe.urlStyle;
+  if (!style) {
+    // indexed before url styles were learned: work it out from what is stored and save it
+    style = buildMatcher(products).profile(rows);
+    recipe.urlStyle = style;
+    await env.DB
+      .prepare('SELECT recipe FROM competitors WHERE id = ?').bind(c.id).first()
+      .then((f) => {
+        const r = { ...(f?.recipe ? JSON.parse(f.recipe) : {}), urlStyle: style };
+        return env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(r), c.id).run();
+      });
+  }
+  const { match } = buildMatcher(products.filter((p) => !done.has(p.id)), style);
+  const min = loose ? LOOSE_SCORE : STRICT_SCORE;
+  const picks = [];
+  let ignored = 0;
+  for (const r of rows) {
+    if (claimed.has(r.url) || NON_PRODUCT_URL.test(r.url)) { ignored++; continue; }
+    const m = match(r.url, r.name);
+    if (m && m.score >= min) picks.push({ ...r, score: m.score });
+    else ignored++;
+  }
+  picks.sort((a, b) => b.score - a.score || a.id - b.id);
+  return { picks, ignored, style };
+}
+
+async function crawlPages(env, competitorId, limit = 15, loose = false) {
   const c = await env.DB.prepare('SELECT * FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!c) return { error: 'competitor not found' };
   if (!c.domain) return { error: 'competitor with domain not found' };
@@ -690,53 +1031,60 @@ async function crawlPages(env, competitorId, limit = 15, all = false) {
   if (until) return { blocked: true, until };
   const lim = Math.min(Math.max(+limit || 15, 1), 15);
 
-  // urls containing one of our identifiers go first; others only when all is set
-  const terms = await ourTerms(env);
-  const prio = [], rest = [];
-  let prioTotal = 0;
-  await eachPage(env, PENDING_SQL, competitorId, (r) => {
-    const low = r.url.toLowerCase();
-    if (terms.some((t) => low.includes(t))) { prioTotal++; if (prio.length < lim) prio.push(r); }
-    else if (all && rest.length < lim) rest.push(r);
-  });
-  const rows = [...prio, ...rest].slice(0, lim);
-  const prioIds = new Set(prio.map((r) => r.id));
+  // only urls that look like one of our products are ever fetched; the rest are never opened
+  const { picks, ignored, style } = await crawlPlan(env, c, loose);
+  const rows = picks.slice(0, lim);
 
-  let crawled = 0, skipped = 0, prioDone = 0, blocked = null;
+  let crawled = 0, skipped = 0, moved = 0, done = 0, blocked = null;
   try {
     const robots = await loadRobots(env, c, baseOf(c));
+    const recipe = c.recipe ? JSON.parse(c.recipe) : null;
     const pace = throttle(robots);
     for (const row of rows) {
+      done++;
       if (!allowed(robots, row.url)) {
         skipped++;
         await markFetched(env, row.id);
-      } else {
-        await pace();
-        let f = { gtin: null, mpn: null, sku: null, name: null, price: null };
-        try {
-          f = productFromHtml((await get(env, row.url)).html);
-        } catch (e) {
-          if (e.blocked) throw e;
-        }
-        // fetched_at is set even on failure so the page is not retried forever
-        await env.DB
-          .prepare('UPDATE site_pages SET gtin = ?, mpn = ?, sku = ?, name = ?, last_price = ?, fetched_at = ? WHERE id = ?')
-          .bind(normGtin(f.gtin), normText(f.mpn), normText(f.sku), clean(f.name), f.price, new Date().toISOString(), row.id)
-          .run();
-        crawled++;
+        continue;
       }
-      if (prioIds.has(row.id)) prioDone++;
+      await pace();
+      let f = { gtin: null, mpn: null, sku: null, name: null, price: null };
+      let spot = null;
+      let url = row.url;
+      try {
+        const page = await get(env, row.url);
+        const land = landing(row.url, page.url);
+        if (!land.gone) {
+          f = productFromHtml(page.html);
+          const hit = priceFromHtml(page.html, recipe, true);
+          if (hit) { f.price = hit.price; spot = hit.spot; }
+        }
+        if (land.moved && !land.gone) { url = land.url; moved++; }
+      } catch (e) {
+        if (e.blocked) throw e;
+      }
+      // fetched_at is set even on failure so the page is not retried forever
+      await env.DB
+        .prepare('UPDATE site_pages SET gtin = ?, mpn = ?, sku = ?, name = COALESCE(?, name), last_price = ?, fetched_at = ? WHERE id = ?')
+        .bind(normGtin(f.gtin), normText(f.mpn), normText(f.sku), clean(f.name), f.price, new Date().toISOString(), row.id)
+        .run();
+      if (url !== row.url) await followRedirect(env, c.id, row.url, url);
+      if (spot && (f.gtin || f.mpn || f.sku)) await rememberPriceSpot(env, c.id, spot);
+      crawled++;
     }
   } catch (e) {
     if (!e.blocked) throw e;
     blocked = await saveBlock(env, competitorId, e);
   }
 
-  const { n } = await env.DB
-    .prepare('SELECT COUNT(*) AS n FROM site_pages WHERE competitor_id = ? AND fetched_at IS NULL')
-    .bind(competitorId)
-    .first();
-  const out = { crawled, skipped, remaining: n, prioritised: prioTotal - prioDone };
+  const out = {
+    crawled,
+    skipped,
+    redirected: moved,
+    remaining: picks.length - done,
+    ignored,
+    urlStyle: { brands: !!style?.brands, categories: !!style?.categories },
+  };
   return blocked ? { blocked: true, until: blocked, ...out } : out;
 }
 
@@ -785,16 +1133,21 @@ async function refreshPrices(env, competitorId, limit = 15) {
       }
       await pace();
       try {
-        const html = (await get(env, row.url)).html;
-        const price = priceFromHtml(html, recipe)?.price ?? productFromHtml(html).price;
+        const page = await get(env, row.url);
+        const land = landing(row.url, page.url);
+        const hit = land.gone ? null : priceFromHtml(page.html, recipe, true);
+        const price = hit?.price ?? (land.gone ? null : productFromHtml(page.html).price);
         await env.DB
           .prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?')
           .bind(price ?? null, new Date().toISOString(), row.id)
           .run();
+        const url = land.moved && !land.gone ? land.url : row.url;
+        if (url !== row.url) await followRedirect(env, c.id, row.url, url);
         if (price != null) {
-          await saveWebPrice(env, row.pid, c.id, price, row.url);
+          await saveWebPrice(env, row.pid, c.id, price, url);
+          if (hit?.spot) await rememberPriceSpot(env, c.id, hit.spot);
           // identifier-matched page: index it unless another product already owns it
-          if (!(await claimedByOthers(env, c.id, row.pid, [row.url])).size) await claimPage(env, row.pid, c.id, row.url, 'sitemap');
+          if (!(await claimedByOthers(env, c.id, row.pid, [url])).size) await claimPage(env, row.pid, c.id, url, 'sitemap');
         }
         refreshed++;
       } catch (e) {
@@ -870,10 +1223,18 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       return get(env, url);
     };
     // a found page is indexed to this product unless another product owns it
-    const found = async (price, url, method, via) => {
+    // the url is where the page ended up after redirects; spot is where its price was read
+    const found = async (price, url, method, via, spot) => {
       await saveWebPrice(env, p.id, c.id, price, url);
       const indexed = await claimPage(env, p.id, c.id, url, via);
-      return { price, url, method, indexed };
+      if (spot) await rememberPriceSpot(env, c.id, spot);
+      return { price, url, method, indexed, ...(spot ? { priceAt: spotLabel(spot) } : {}) };
+    };
+    // a fetched page that redirected: keep the final url (unless it is a redirect to the home page / off site)
+    const settle = async (from, page) => {
+      const land = landing(from, page.url);
+      if (land.moved && !land.gone) await followRedirect(env, c.id, from, land.url);
+      return land;
     };
 
     // 0. the page already indexed for this product: no searching
@@ -881,10 +1242,17 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     if (mapped) {
       try {
         const page = await polite(mapped.url);
-        const fallback = productFromHtml(page.html).price;
-        const hit = priceFromHtml(page.html, recipe) || (fallback != null ? { price: fallback, method: 'jsonld' } : null);
-        if (hit) return await found(hit.price, mapped.url, 'indexed', 'indexed');
-        return { error: 'indexed page found but it shows no price', url: mapped.url, tried: [mapped.url] };
+        const land = await settle(mapped.url, page);
+        if (land.gone) {
+          // redirected to the home page or off site: the product is gone there
+          await unclaimPage(env, p.id, c.id);
+          tried.push(`${mapped.url}: now redirects to ${page.url}, searching again`);
+        } else {
+          const fallback = productFromHtml(page.html).price;
+          const hit = priceFromHtml(page.html, recipe, true) || (fallback != null ? { price: fallback, method: 'jsonld' } : null);
+          if (hit) return { ...(await found(hit.price, land.url, 'indexed', 'indexed', hit.spot)), ...(land.moved ? { redirectedFrom: mapped.url } : {}) };
+          return { error: 'indexed page found but it shows no price', url: land.url, tried: [land.url] };
+        }
       } catch (e) {
         if (e.blocked) throw e;
         // page gone: forget it and look again
@@ -912,12 +1280,14 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       } else if (sp) {
         try {
           const page = await polite(sp.url);
-          const hit = priceFromHtml(page.html, recipe);
+          const land = landing(sp.url, page.url);
+          const hit = land.gone ? null : priceFromHtml(page.html, recipe, true);
           await env.DB
             .prepare('UPDATE site_pages SET last_price = ?, fetched_at = ? WHERE id = ?')
             .bind(hit?.price ?? null, new Date().toISOString(), sp.id)
             .run();
-          if (hit) return await found(hit.price, sp.url, 'sitemap', 'sitemap');
+          if (land.moved && !land.gone) await followRedirect(env, c.id, sp.url, land.url);
+          if (hit) return await found(hit.price, land.url, 'sitemap', 'sitemap', hit.spot);
         } catch (e) {
           if (e.blocked) throw e;
         }
@@ -926,7 +1296,16 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       }
     }
 
-    // 2. guess search urls; result links another product already owns are skipped, not fetched
+    // 2. guess search urls; result links another product already owns are skipped, not fetched,
+    // and only links whose url looks like this product (identifier, or brand/type as the site uses them) are opened
+    const { match: linkMatch } = buildMatcher([p], recipe?.urlStyle || {});
+    const likely = (links) => {
+      const scored = links.map((l) => ({ l, m: linkMatch(l) }));
+      const byId = scored.filter((x) => x.m?.via === 'id');
+      if (byId.length) return byId.map((x) => x.l);
+      if (!recipe?.urlStyle?.brands && !recipe?.urlStyle?.categories) return links;
+      return scored.filter((x) => x.m).sort((a, b) => b.m.score - a.m.score).map((x) => x.l);
+    };
     const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
     for (const term of terms) {
       for (const tpl of searches) {
@@ -941,8 +1320,10 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
             hit = null;
             const links = productLinks(s.html, s.url, recipe?.linkPattern, 40);
             const taken = await claimedByOthers(env, c.id, p.id, links);
-            const free = links.filter((l) => !taken.has(pageKey(l))).slice(0, 5);
+            const open = links.filter((l) => !taken.has(pageKey(l)));
+            const free = likely(open).slice(0, 5);
             if (taken.size) tried.push(`${searchUrl}: skipped ${taken.size} page(s) already indexed to other products`);
+            if (open.length > free.length) tried.push(`${searchUrl}: left ${open.length - free.length} result link(s) that do not look like this product`);
             for (const link of free) {
               let page;
               try {
@@ -952,14 +1333,18 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
                 continue;
               }
               if (!page.html.includes(term)) continue; // must mention our identifier
-              hit = priceFromHtml(page.html, recipe);
-              if (hit) { pageUrl = link; break; }
+              const land = landing(link, page.url);
+              if (land.gone) continue;
+              hit = priceFromHtml(page.html, recipe, true);
+              if (hit) { pageUrl = land.url; break; }
             }
           }
           if (hit) {
-            const learned = { ...(recipe || {}), searchUrl: tpl, method: recipe?.method || hit.method };
+            const now = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(c.id).first();
+            const cur = now?.recipe ? JSON.parse(now.recipe) : {};
+            const learned = { ...cur, searchUrl: tpl, method: cur.method || hit.method };
             await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(learned), c.id).run();
-            return { ...(await found(hit.price, pageUrl, hit.method, 'search')), learned: !recipe?.searchUrl };
+            return { ...(await found(hit.price, pageKey(pageUrl), hit.method, 'search', hit.spot)), learned: !recipe?.searchUrl };
           }
           tried.push(`${searchUrl}: no price`);
         } catch (e) {
