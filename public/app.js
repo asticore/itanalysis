@@ -186,6 +186,7 @@ const state = {
     noBrandValue: '(none)',
     includeNoPrice: false,
     filters: { ...EMPTY_FILTERS },
+    attrFilters: [],   // dynamic filters built from product data: [{ key, value }]
     sort: { key: 'name', dir: 1 },
     products: [],
     columns: [],       // custom columns: [{ id, label }]
@@ -653,7 +654,42 @@ const FILTER_LABELS = {
 };
 const NO_TYPE = '(none)';
 
-const activeFilterCount = () => Object.entries(state.dash.filters).filter(([, v]) => v !== '' && v !== null).length;
+const activeFilterCount = () => Object.entries(state.dash.filters).filter(([, v]) => v !== '' && v !== null).length +
+  state.dash.attrFilters.filter(a => a.value !== '').length;
+
+// ---- dynamic filters: built from what the loaded products actually carry (spec attributes and custom columns) ----
+const FACET_MAX_VALUES = 60;
+const factText = v => {
+  if (v === null || v === undefined || typeof v === 'object') return '';
+  const t = String(v).trim();
+  return t.length > 80 ? '' : t;
+};
+// value of one product for a facet key ('s:<spec name>' or 'c:<column id>'); '' when it has none
+function facetValue(p, key) {
+  if (key.startsWith('c:')) return factText(p.custom?.[key.slice(2)]);
+  return factText(p.specs?.[key.slice(2)]);
+}
+// every attribute worth filtering on: 2 to 60 distinct values, set on at least 2 products
+function buildFacets(products) {
+  const facets = new Map();
+  const add = (key, label, p) => {
+    const v = facetValue(p, key);
+    if (!v) return;
+    const f = facets.get(key) || facets.set(key, { key, label, n: 0, values: new Map() }).get(key);
+    f.n++;
+    f.values.set(v, (f.values.get(v) || 0) + 1);
+  };
+  const colLabel = new Map((state.dash.columns || []).map(c => [`c:${c.id}`, c.label]));
+  for (const p of products) {
+    for (const k of Object.keys(p.specs || {})) add(`s:${k}`, k, p);
+    for (const k of Object.keys(p.custom || {})) add(`c:${k}`, colLabel.get(`c:${k}`) || `Column ${k}`, p);
+  }
+  return [...facets.values()]
+    .filter(f => f.n >= 2 && f.values.size >= 2 && f.values.size <= FACET_MAX_VALUES)
+    .sort((a, b) => b.n - a.n || a.label.localeCompare(b.label));
+}
+const facetOptions = f => [...f.values].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], undefined, { numeric: true }));
+
 
 // one product against the dashboard filters
 function passesFilters(p) {
@@ -677,6 +713,9 @@ function passesFilters(p) {
   if (f.mfr === 'page' && !p.mfrPage) return false;
   if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
   if (f.mfr === 'nosite' && p.mfrSite) return false;
+  for (const a of state.dash.attrFilters) {
+    if (a.value !== '' && facetValue(p, a.key).toLowerCase() !== a.value.toLowerCase()) return false;
+  }
   const min = f.min === '' ? null : Number(f.min);
   const max = f.max === '' ? null : Number(f.max);
   if (min !== null && Number.isFinite(min) && !(hasOwn && p.own >= min)) return false;
@@ -720,6 +759,7 @@ function paintFilters() {
   const n = activeFilterCount();
   const any = [['', 'Any'], ['yes', 'Yes'], ['no', 'No']];
   const sites = s.webSites || 0;
+  const facets = buildFacets(s.products);
 
   dashUI.filters.replaceChildren(
     el('div', { class: 'toolbar filter-bar' },
@@ -736,8 +776,50 @@ function paintFilters() {
       select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
       n ? el('button', {
         type: 'button', class: 'btn ghost small clear-filters',
-        onclick: () => { s.filters = { ...EMPTY_FILTERS }; paintFilters(); renderDashSummary(); renderDashTable(); },
-      }, `Clear ${n} filter${n === 1 ? '' : 's'}`) : null));
+        onclick: () => { s.filters = { ...EMPTY_FILTERS }; s.attrFilters = []; paintFilters(); renderDashSummary(); renderDashTable(); },
+      }, `Clear ${n} filter${n === 1 ? '' : 's'}`) : null),
+    attrFilterBar(facets));
+}
+
+// filters made from the products' own attributes: pick an attribute, then one of the values the products have
+function attrFilterBar(facets) {
+  const s = state.dash;
+  const byKey = new Map(facets.map(f => [f.key, f]));
+  const used = new Set(s.attrFilters.map(a => a.key));
+  const rows = s.attrFilters.map((a, i) => {
+    const f = byKey.get(a.key);
+    const label = f ? f.label : a.key.slice(2);
+    const opts = f ? facetOptions(f) : [];
+    if (a.value && !opts.some(o => o[0] === a.value)) opts.push([a.value, 0]);
+    return el('div', { class: 'field attr-filter' },
+      el('span', { text: label }),
+      el('div', { class: 'range' },
+        el('select', {
+          'aria-label': label,
+          onchange: e => { a.value = e.target.value; paintFilters(); renderDashSummary(); renderDashTable(); },
+        }, [el('option', { value: '', text: `Any ${label.toLowerCase()}`, selected: a.value === '' }),
+          ...opts.map(([v, c]) => el('option', { value: v, text: c ? `${v} (${c})` : v, selected: a.value === v }))]),
+        el('button', {
+          type: 'button', class: 'btn ghost small', 'aria-label': `Remove ${label} filter`,
+          onclick: () => { s.attrFilters.splice(i, 1); paintFilters(); renderDashSummary(); renderDashTable(); },
+        }, '×')));
+  });
+  const free = facets.filter(f => !used.has(f.key));
+  const add = free.length
+    ? el('label', { class: 'field' },
+      el('span', { text: 'Filter by product attribute' }),
+      el('select', {
+        'aria-label': 'Add an attribute filter',
+        onchange: e => {
+          if (!e.target.value) return;
+          s.attrFilters.push({ key: e.target.value, value: '' });
+          paintFilters();
+        },
+      }, [el('option', { value: '', text: '+ Add attribute filter…' }),
+        ...free.map(f => el('option', { value: f.key, text: `${f.label} (${f.n} products, ${f.values.size} values)` }))]))
+    : null;
+  if (!rows.length && !add) return el('p', { class: 'muted small', text: 'No product attributes to filter on yet: specs and custom columns appear here once products have them.' });
+  return el('div', { class: 'toolbar filter-bar attr-filters' }, ...rows, add);
 }
 
 async function loadDashboard() {
@@ -807,6 +889,7 @@ function filterLabel() {
     if (v === '' || k === 'min' || k === 'max') continue;
     parts.push(k === 'type' ? (v === NO_TYPE ? 'no type' : v) : (FILTER_LABELS[k]?.[v] || v));
   }
+  for (const a of s.attrFilters) if (a.value !== '') parts.push(`${a.key.slice(2)}: ${a.value}`);
   if (f.min !== '' || f.max !== '') parts.push(`our price ${f.min || '0'}–${f.max || '∞'}`);
   return parts.length ? parts.join(', ') : 'all shown products';
 }
@@ -1791,6 +1874,7 @@ async function viewReferences(match, params) {
       el('p', { class: 'muted small', text: 'One website per brand. Used to find each product’s page on its manufacturer’s site and fill in its details.' }),
       mfrFindSection(),
       manufacturersSection(mfrs.manufacturers || []),
+      commonPatternSection(),
       mfrIndexSection(),
       domainImportSection('manufacturers'),
     ];
@@ -1807,6 +1891,7 @@ async function viewReferences(match, params) {
     body = [
       el('p', { class: 'muted small', text: 'Competitor retail websites whose prices are pulled from the dashboard. Nothing is fetched until you press a button.' }),
       domainImportSection('web'),
+      commonPatternSection(),
       websiteSection(list.filter(c => c.kind === 'web')),
     ];
   }
@@ -2327,6 +2412,7 @@ function openMfrModal(m) {
   el('label', { class: 'field' }, el('span', { text: 'Search URL (optional)' }), searchIn),
   el('p', { class: 'muted small', text: 'A product page’s “Search manufacturer site” button looks the product up on this site (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
   m.linkPattern ? el('p', { class: 'muted small' }, 'Learned product link pattern: ', el('code', { text: m.linkPattern })) : null,
+  m.domain ? structureBlock('manufacturer', m.id, m.brand, { structure: m.structure }) : null,
   m.blockedUntil
     ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
       el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
@@ -2461,7 +2547,81 @@ function websiteCard(c, inModal = false) {
     el('label', { class: 'field' }, el('span', { text: 'Domain' }), domainIn),
     el('label', { class: 'field' }, el('span', { text: 'Recipe (JSON)' }), recipeIn),
     el('div', { class: 'actions' }, saveBtn, msg),
+    structureBlock('retail', c.id, c.name, parseRecipe(c.recipe)),
     siteIndexBlock(c));
+}
+
+// "Work out recipe": looks at how one site is built (robots.txt, home page, a sitemap, one product page) in at most
+// 5 paced requests and saves the result as its recipe. Runs only when the button is pressed.
+function structureBlock(kind, id, name, recipeObj, onDone) {
+  const base = kind === 'manufacturer' ? `/api/manufacturers/${encodeURIComponent(id)}` : `/api/sites/${encodeURIComponent(id)}`;
+  const out = el('div', { role: 'status', class: 'small' });
+  const btn = el('button', { type: 'button', class: 'btn small' }, 'Work out recipe');
+  const paint = (st, filled) => {
+    const rows = [];
+    const row = (k, v) => v ? rows.push(el('tr', {}, el('th', { text: k }), el('td', {}, v))) : null;
+    row('Platform', st.platform);
+    row('robots.txt', st.robots ? (st.robots.found ? `found · ${st.robots.disallowRules} rules${st.robots.crawlDelay ? ` · crawl-delay ${st.robots.crawlDelay}s` : ''}` : 'none') : null);
+    row('Sitemap', st.sitemap ? `${st.sitemap.url}${st.sitemap.index ? ` (index of ${st.sitemap.children} sitemaps${st.sitemap.productSitemaps?.length ? `, ${st.sitemap.productSitemaps.length} product` : ''})` : ''}` : 'not found');
+    row('Product URL pattern', st.urlPattern ? el('span', {}, el('code', { text: st.urlPattern.template }), ` (${st.urlPattern.share}% of ${st.sitemap?.sampled || 0} sampled urls)`) : null);
+    row('Search URL', st.search ? el('span', {}, el('code', { text: st.search.url }), ` via ${st.search.via}`) : 'not found');
+    row('Price', st.page?.price ? `${st.page.price.label} (sample ${st.page.price.sample})` : st.page ? 'not found on the sample page' : null);
+    row('EAN / barcode', st.page && (st.page.ids.gtin || 'not found'));
+    row('MPN', st.page && (st.page.ids.mpn || 'not found'));
+    row('SKU', st.page && (st.page.ids.sku || 'not found'));
+    row('JSON-LD fields', st.page?.jsonld?.length ? st.page.jsonld.join(', ') : null);
+    row('Meta tags', st.page?.meta?.length ? st.page.meta.join(', ') : null);
+    row('Sample page', st.page ? el('a', { href: safeUrl(st.page.url) || '#', target: '_blank', rel: 'noopener noreferrer', text: st.page.url }) : null);
+    out.replaceChildren(
+      el('p', { text: `Analysed ${fmtWhen(st.analyzedAt)} with ${st.requests} request${st.requests === 1 ? '' : 's'}.${st.summary ? ' Recipe: ' + st.summary + '.' : ''}` }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' }, el('tbody', {}, rows))),
+      filled && filled.length ? el('p', { class: 'ok', text: `Saved to the recipe: ${filled.join(', ')} (values you set by hand are kept).` }) : null,
+      ...(st.notes || []).map(n => el('p', { class: 'muted', text: n })));
+  };
+  if (recipeObj && recipeObj.structure) paint(recipeObj.structure, null);
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.replaceChildren(spinner(), ' Looking at the site…');
+    try {
+      const r = await api(`${base}/analyze`, { method: 'POST' });
+      if (r.blocked) {
+        out.replaceChildren(el('p', { class: 'bad', text: `The site asked us to back off. Paused until ${fmtWhen(r.until)}.` }));
+      } else {
+        paint(r.structure, r.filled);
+        notify('ok', `${name}: recipe worked out.`);
+        if (onDone) onDone();
+      }
+    } catch (e) {
+      notify('error', e.message, e.details);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Work out recipe';
+    }
+  });
+  return el('div', { class: 'site-index' },
+    el('h4', { text: 'Site structure' }),
+    el('p', { class: 'muted small', text: 'Looks at robots.txt, the home page, one sitemap and one product page (5 requests at most, paced) to find the product URL pattern, search URL and where the price, EAN, MPN and SKU are. Saved as this site’s recipe. Only runs when you press the button.' }),
+    el('div', { class: 'actions' }, btn),
+    out);
+}
+
+// what the analysed sites have in common: the method to try first when pulling product data
+function commonPatternSection() {
+  const host = el('section', { class: 'card-block', 'aria-label': 'Common pattern' }, el('p', { class: 'muted', text: 'Loading…' }));
+  api('/api/structure').then(r => {
+    if (!r.analysed) {
+      host.replaceChildren(el('h2', { text: 'Common pattern' }), el('p', { class: 'muted', text: 'No sites analysed yet. Open a site and press “Work out recipe”.' }));
+      return;
+    }
+    const top = l => l.map(x => `${x.value} (${x.n})`).join(' · ');
+    const rows = [['Find products', r.find], ['Price', r.price], ['EAN', r.gtin], ['MPN', r.mpn], ['SKU', r.sku], ['Platform', r.platform]];
+    host.replaceChildren(
+      el('h2', { text: 'Common pattern' }),
+      el('p', { class: 'muted small', text: `From ${r.analysed} analysed site${r.analysed === 1 ? '' : 's'}. The most shared source is what product pulls rely on first.` }),
+      el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' }, el('tbody', {}, rows.map(([k, l]) =>
+        el('tr', {}, el('th', { text: k }), el('td', { class: 'small', text: top(l) || '—' })))))));
+  }).catch(e => host.replaceChildren(el('p', { class: 'bad', text: e.message })));
+  return host;
 }
 
 // Sitemap index and page crawl controls for one website.
@@ -2854,9 +3014,7 @@ function addSinglePanel() {
       setBusy(true);
       try {
         const r = await api('/api/products', { method: 'POST', body });
-        flash = r.enriched
-          ? { kind: 'ok', text: 'Product added and details found.' }
-          : { kind: 'warn', text: 'Product added, but no details were found. Try Re-lookup details.' };
+        flash = { kind: 'ok', text: 'Product added. No website was contacted; press Re-lookup details when you want its details looked up.' };
         closeAddProduct();
         location.hash = productLink(r.id);
       } catch (ex) {
@@ -2901,7 +3059,7 @@ function addBulkPanel() {
           addModal.changed = true;
           list.append(el('li', {},
             el('a', { href: productLink(r.id), text: sku, onclick: () => closeAddProduct() }),
-            r.enriched ? ' — ok, enriched' : ' — ok, not enriched'));
+            ' — added'));
         } catch (ex) {
           list.append(el('li', { class: 'bad' }, `${sku} — error: ${ex.message}`));
         }
