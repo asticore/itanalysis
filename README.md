@@ -32,5 +32,5 @@ Protect the Worker with Cloudflare Access (Zero Trust -> Access -> Applications 
 
 ## Find a page with a search engine / category attributes
 
-- **Find via search** (product page, Websites table): runs one search per button press. Set a Worker secret `BRAVE_SEARCH_KEY` (Brave Search API) or `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` (Google Programmable Search). Without a key the popup offers Google/Bing links and a paste-a-link checker.
+- **Find via search** (product page, Websites table): one search per button press, with a short pause, using DuckDuckGo's keyless HTML endpoint by default (queries like `"SKU" site:domain`). If DuckDuckGo rate-limits or shows a captcha you get a clear message and it is not retried. Optional fallbacks when it fails: Worker secret `BRAVE_SEARCH_KEY` or `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX`; last, the site's own search page. Requests identify us with the `CONTACT` var.
 - **References > Categories**: starter categories with attributes (laptop, router, ...), editable. Values are stored in the product specs. "Pull specs" reads manufacturer pages in batches of 10 and only when pressed.
