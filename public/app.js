@@ -4118,6 +4118,9 @@ function openPageSearch(productId, comp, indexed, onSaved) {
       el('div', {}, el('a', { href: safeUrl(r.url) || '#', target: '_blank', rel: 'noopener noreferrer', text: r.title || r.url })),
       el('div', { class: 'muted small', text: r.url }),
       r.snippet ? el('div', { class: 'small', text: r.snippet }) : null,
+      r.page ? el('div', { class: `small ${r.page.error || r.page.ok === false ? 'recipe-msg bad' : ''}`, text: r.page.error ||
+        [r.page.ok ? 'Looks like this product' : `Not confirmed: ${r.page.reason}`, r.page.price != null ? `price ${money(r.page.price)}` : null,
+          r.page.sku ? `SKU ${r.page.sku}` : null, r.page.mpn ? `MPN ${r.page.mpn}` : null, r.page.gtin ? `EAN ${r.page.gtin}` : null].filter(Boolean).join(' · ') }) : null,
       el('div', { class: 'muted small', text: [r.idInUrl ? 'SKU/MPN in link' : r.idMatch ? 'SKU/MPN in result text' : 'identifier not seen', why].filter(Boolean).join(' · ') }),
       el('div', { class: 'actions' }, useBtn, chk), out);
   };
@@ -4139,12 +4142,10 @@ function openPageSearch(productId, comp, indexed, onSaved) {
       links.replaceChildren('Open in your browser: ',
         ...[['Google', r.links.google], ['Bing', r.links.bing], ['DuckDuckGo', r.links.duckduckgo]].flatMap(([n, u]) =>
           [el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: n }), ' · ']), 'then paste the link below.');
-      if (!r.provider) {
-        status.textContent = 'No search engine key is set, so results cannot be listed here. Use the links to search in your browser, paste the page link below to check it, or add BRAVE_SEARCH_KEY (or GOOGLE_CSE_KEY + GOOGLE_CSE_CX) as a Worker secret.';
-      } else if (!r.results.length) {
-        status.textContent = `${r.providerLabel}: no results for ${r.query}. Try another query.`;
+      if (!r.results.length) {
+        status.textContent = r.note || `${r.providerLabel}: no results for ${r.query}. Try another query.`;
       } else {
-        status.textContent = `${r.providerLabel}: ${r.results.length} result${r.results.length === 1 ? '' : 's'} for ${r.query}. Nothing is saved until you press Use this page.`;
+        status.textContent = `${r.note || `${r.providerLabel}: ${r.results.length} result${r.results.length === 1 ? '' : 's'} for ${r.query}.`} Nothing is saved until you press Use this page.`;
         list.replaceChildren(...r.results.map(resultRow));
       }
     } catch (err) {
@@ -4181,7 +4182,7 @@ function openPageSearch(productId, comp, indexed, onSaved) {
       links.replaceChildren('Open in your browser: ',
         ...[['Google', r.links.google], ['Bing', r.links.bing], ['DuckDuckGo', r.links.duckduckgo]].flatMap(([n, u]) =>
           [el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: n }), ' · ']), 'then paste the link below.');
-      status.textContent = r.provider ? `Press Search to look up ${r.providerLabel} (one request).` : 'No search engine key is set: use the browser links, or paste a page link to check it.';
+      status.textContent = r.provider ? `Press Search to look up ${r.providerLabel} (one request).` : `Press Search to read ${comp.name}'s own search page (no search key set; one paced request, robots.txt respected).`;
     }).catch(err => { status.textContent = err.message; });
 }
 
