@@ -1830,6 +1830,9 @@ const feedsState = {
   competitors: [],
   results: new Map(),   // feed id -> { ok, text } from the last pull; survives re-renders
   pulling: new Set(),   // feed ids with a pull in progress
+  editing: new Map(),   // feed id -> draft URL while the "Change URL" form is open
+  saving: new Set(),    // feed ids whose URL is being saved
+  pullingAll: false,
   mapping: null,        // Test & map panel: { id, feed, loading, error, headers, sample, rowCount, format, values, saved, saving }
 };
 
@@ -1858,7 +1861,7 @@ async function viewFeeds() {
     type: 'text', autocomplete: 'off', placeholder: 'New competitor name', 'aria-label': 'New wholesale competitor name',
   });
   const quickBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Add competitor');
-  const submitBtn = el('button', { type: 'submit', class: 'btn' }, 'Add feed');
+  const submitBtn = el('button', { type: 'submit', class: 'btn' }, 'Save feed');
   const compBox = el('div', { class: 'form-row', hidden: true },
     el('label', { class: 'field grow' }, el('span', { text: 'Competitor' }), compSel),
     el('div', { class: 'inline-form' }, quickIn, quickBtn));
@@ -1884,6 +1887,8 @@ async function viewFeeds() {
     el('div', { class: 'actions' }, submitBtn)));
 
   const addBtn = el('button', { type: 'button', class: 'btn', 'aria-expanded': 'false' }, 'New feed');
+  const pullAllBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Pull all now');
+  pullAllBtn.addEventListener('click', () => pullAllFeeds());
   addBtn.addEventListener('click', () => {
     const opening = addHost.hidden;
     addHost.hidden = !opening;
@@ -1901,7 +1906,7 @@ async function viewFeeds() {
   });
 
   feedsUI = {
-    addHost, addBtn, nameIn, urlIn, ownRadio, wlRadio, compSel, compBox, quickIn, quickBtn, submitBtn,
+    addHost, addBtn, pullAllBtn, nameIn, urlIn, ownRadio, wlRadio, compSel, compBox, quickIn, quickBtn, submitBtn,
     mapHost: el('div', {}),
     listHost: el('div', {}),
   };
@@ -1921,8 +1926,8 @@ async function viewFeeds() {
     el('div', { class: 'header-row' },
       el('div', {},
         el('h1', { text: 'Feeds' }),
-        el('p', { class: 'muted small', text: 'Daily automatic pull runs at 17:00 UTC.' })),
-      addBtn),
+        el('p', { class: 'muted small', text: 'Save a feed URL once, then press Pull now to fetch the latest feed. A daily automatic pull also runs at 17:00 UTC.' })),
+      el('div', { class: 'actions' }, pullAllBtn, addBtn)),
     addHost,
     feedsUI.mapHost,
     feedsUI.listHost);
@@ -1969,6 +1974,10 @@ async function loadFeeds() {
 
 function paintFeedList() {
   const host = feedsUI.listHost;
+  const anyEnabled = feedsState.list.some(f => f.enabled);
+  feedsUI.pullAllBtn.hidden = !feedsState.list.length;
+  feedsUI.pullAllBtn.disabled = feedsState.pullingAll || !anyEnabled;
+  feedsUI.pullAllBtn.replaceChildren(...(feedsState.pullingAll ? [spinner(), ' Pulling all…'] : ['Pull all now']));
   if (!feedsState.list.length) {
     host.replaceChildren(el('p', { class: 'muted', text: 'No feeds yet. Add your own feed or a wholesale competitor feed.' }));
     return;
@@ -1992,6 +2001,13 @@ function feedCard(f) {
 
   const pullBtn = el('button', { type: 'button', class: 'btn small', disabled: pulling }, pulling ? [spinner(), ' Pulling…'] : 'Pull now');
   pullBtn.addEventListener('click', () => pullFeed(f));
+  const editing = feedsState.editing.has(key);
+  const editBtn = el('button', { type: 'button', class: 'btn ghost small', 'aria-expanded': String(editing) }, 'Change URL');
+  editBtn.addEventListener('click', () => {
+    if (editing) feedsState.editing.delete(key); else feedsState.editing.set(key, '');
+    paintFeedList();
+    if (!editing) feedsUI.listHost.querySelector(`[data-feed-url-input="${key}"]`)?.focus();
+  });
   const mapBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Test & map');
   mapBtn.addEventListener('click', () => openMapping(f));
   const delBtn = el('button', { type: 'button', class: 'btn danger small' }, 'Delete');
@@ -2002,7 +2018,10 @@ function feedCard(f) {
       el('h3', { text: f.name || `Feed #${f.id}` }),
       el('span', { class: `feed-type ${isOwn ? 'own' : 'wholesale'}`, text: isOwn ? 'Our feed' : 'Wholesale' })),
     el('p', { class: 'muted small', text: isOwn ? 'Our own catalogue' : `Competitor: ${f.competitor_name || '—'}` }),
-    el('code', { class: 'feed-url', text: f.url || '' }),
+    el('div', { class: 'feed-url-row' },
+      el('span', { class: 'muted small', text: 'Saved URL' }),
+      el('code', { class: 'feed-url', text: f.url || '' })),
+    editing ? feedUrlForm(f) : null,
     el('label', { class: 'switch' }, enabledBox, enabledText),
     el('dl', { class: 'meta feed-meta' },
       el('div', {},
@@ -2016,7 +2035,7 @@ function feedCard(f) {
             ? el('span', { class: 'muted small', text: ` · ${f.last_count} rows` })
             : null))),
     el('div', { class: 'actions' },
-      pullBtn, mapBtn, delBtn,
+      pullBtn, editBtn, mapBtn, delBtn,
       result ? el('span', { class: `feed-result ${result.ok ? 'ok' : 'bad'}`, role: 'status', text: result.text }) : null));
 }
 
@@ -2035,7 +2054,7 @@ async function setFeedEnabled(f, box, label) {
   box.disabled = false;
 }
 
-async function pullFeed(f) {
+async function pullFeed(f, opts = {}) {
   const key = String(f.id);
   feedsState.pulling.add(key);
   feedsState.results.delete(key);
@@ -2044,16 +2063,85 @@ async function pullFeed(f) {
   try {
     const r = await api(`/api/feeds/${encodeURIComponent(f.id)}/pull`, { method: 'POST' });
     const failed = !!(r && r.error) || (r && r.ok === false);
+    const status = (r && (r.status || r.error)) || '';
     const text = failed
-      ? `Failed: ${r.error || r.last_status || 'unknown error'}`
-      : `Pulled: ${(r && r.last_status) || 'ok'}`;
+      ? `Failed: ${status.replace(/^error:\s*/, '') || 'unknown error'}`
+      : `Updated: ${status.replace(/^ok:\s*/, '') || 'ok'}`;
     feedsState.results.set(key, { ok: !failed, text });
   } catch (e) {
     feedsState.results.set(key, { ok: false, text: `Failed: ${e.message}` });
   }
   feedsState.pulling.delete(key);
+  if (!opts.batch) {
+    await loadFeeds();
+    paintMapping();
+  }
+  return feedsState.results.get(key);
+}
+
+// Pulls every enabled feed one after another (own feeds first, like the daily run).
+async function pullAllFeeds() {
+  const feeds = feedsState.list
+    .filter(f => f.enabled)
+    .sort((a, b) => (a.kind === 'own' ? 0 : 1) - (b.kind === 'own' ? 0 : 1));
+  if (!feeds.length) return;
+  feedsState.pullingAll = true;
+  let ok = 0;
+  for (const f of feeds) {
+    const r = await pullFeed(f, { batch: true });
+    if (r && r.ok) ok++;
+  }
+  feedsState.pullingAll = false;
   await loadFeeds();
   paintMapping();
+  notify(ok === feeds.length ? 'ok' : 'error', `Pulled ${ok} of ${feeds.length} feeds.`);
+}
+
+// Inline form to replace a saved URL. The saved URL is never sent back to the browser in full,
+// so the box starts empty and the new URL replaces it.
+function feedUrlForm(f) {
+  const key = String(f.id);
+  const saving = feedsState.saving.has(key);
+  const input = el('input', {
+    type: 'text', autocomplete: 'off', spellcheck: 'false', inputmode: 'url',
+    placeholder: 'Paste the new feed URL (https://…)', 'aria-label': `New feed URL for ${f.name}`,
+    'data-feed-url-input': key, value: feedsState.editing.get(key) || '', disabled: saving,
+  });
+  input.addEventListener('input', () => feedsState.editing.set(key, input.value));
+  const saveBtn = el('button', { type: 'submit', class: 'btn small', disabled: saving }, saving ? [spinner(), ' Saving…'] : 'Save & pull now');
+  const saveOnlyBtn = el('button', { type: 'button', class: 'btn ghost small', disabled: saving }, 'Save only');
+  const cancelBtn = el('button', { type: 'button', class: 'btn ghost small', disabled: saving }, 'Cancel');
+  saveOnlyBtn.addEventListener('click', () => saveFeedUrl(f, input.value, false));
+  cancelBtn.addEventListener('click', () => { feedsState.editing.delete(key); paintFeedList(); });
+  return el('form', {
+    class: 'stack-form feed-url-form',
+    onsubmit: e => { e.preventDefault(); saveFeedUrl(f, input.value, true); },
+  },
+  input,
+  el('p', { class: 'muted small', text: 'The URL may contain an access token. It is stored server-side only and shown masked.' }),
+  el('div', { class: 'actions' }, saveBtn, saveOnlyBtn, cancelBtn));
+}
+
+async function saveFeedUrl(f, value, pullAfter) {
+  const key = String(f.id);
+  const url = String(value || '').trim();
+  if (!url) { notify('error', 'Paste the new feed URL.'); return; }
+  if (!/^https:\/\//i.test(url)) { notify('error', 'The feed URL must start with https://'); return; }
+  feedsState.saving.add(key);
+  paintFeedList();
+  try {
+    await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body: { url } });
+    feedsState.editing.delete(key);
+    notify('ok', `${f.name}: feed URL saved.`);
+  } catch (e) {
+    notify('error', e.message, e.details);
+    feedsState.saving.delete(key);
+    paintFeedList();
+    return;
+  }
+  feedsState.saving.delete(key);
+  if (pullAfter) await pullFeed(f);
+  else await loadFeeds();
 }
 
 async function deleteFeed(f) {
@@ -2086,7 +2174,7 @@ async function submitFeed() {
   f.submitBtn.replaceChildren(spinner(), ' Saving…');
   try {
     const created = await api('/api/feeds', { method: 'POST', body });
-    notify('ok', `Feed “${name}” added.`);
+    notify('ok', `Feed “${name}” saved. Check the column mapping, then press Pull now.`);
     f.nameIn.value = '';
     f.urlIn.value = '';
     f.addHost.hidden = true;
@@ -2101,7 +2189,7 @@ async function submitFeed() {
     notify('error', e.message, e.details);
   } finally {
     f.submitBtn.disabled = false;
-    f.submitBtn.replaceChildren('Add feed');
+    f.submitBtn.replaceChildren('Save feed');
   }
 }
 

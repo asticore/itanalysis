@@ -1396,14 +1396,17 @@ async function updateFeed(env, id, request) {
     cur.kind === 'own' ? null : b.competitor_id !== undefined ? (+b.competitor_id || null) : cur.competitor_id;
   if (cur.kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
   const mapping = b.mapping === undefined ? cur.mapping : cleanMapping(b.mapping);
+  // a new url may serve a different format; let the next pull detect it again
+  const urlChanged = !!url && url !== cur.url;
   await env.DB
-    .prepare('UPDATE feed_sources SET name = ?, url = ?, mapping = ?, enabled = ?, competitor_id = ? WHERE id = ?')
+    .prepare('UPDATE feed_sources SET name = ?, url = ?, mapping = ?, enabled = ?, competitor_id = ?, format = ? WHERE id = ?')
     .bind(
       clean(b.name) ?? cur.name,
       url ?? cur.url,
       mapping,
       b.enabled === undefined ? cur.enabled : b.enabled ? 1 : 0,
       competitor_id,
+      urlChanged ? null : cur.format,
       id
     )
     .run();
