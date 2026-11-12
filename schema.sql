@@ -110,3 +110,44 @@ CREATE TABLE IF NOT EXISTS product_pages (
   PRIMARY KEY (product_id, competitor_id),
   UNIQUE (competitor_id, url)
 );
+
+-- The tables below are also created automatically on first API call; listed here for reference.
+
+-- equivalent products: rows with the same group_id are interchangeable
+CREATE TABLE IF NOT EXISTS product_equivalents (
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  group_id INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_product_equivalents_group ON product_equivalents(group_id);
+
+-- manufacturer website per brand (recipe holds searchUrl, robots cache and back-off like competitors.recipe)
+CREATE TABLE IF NOT EXISTS manufacturers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  brand TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  domain TEXT,
+  recipe TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+-- the product's page on its manufacturer's site, reused on later lookups
+CREATE TABLE IF NOT EXISTS manufacturer_pages (
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
+  url TEXT NOT NULL,
+  checked_at TEXT
+);
+
+-- user-defined dashboard columns and their values
+CREATE TABLE IF NOT EXISTS custom_columns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  label TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS product_custom_values (
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  column_id INTEGER NOT NULL REFERENCES custom_columns(id),
+  value TEXT NOT NULL,
+  PRIMARY KEY (product_id, column_id)
+);
+
+-- small app settings, e.g. dash_columns: JSON list of visible dashboard column keys
+CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT);

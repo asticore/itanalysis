@@ -112,17 +112,41 @@ async function dashboard(env, url) {
     return m;
   };
   const w = group(web.results), h = group(whole.results);
+  // equivalents: prices of the other products in each product's group, same day
+  const [eqRows, ownDay, columns, custom] = await Promise.all([
+    env.DB.prepare('SELECT product_id, group_id FROM product_equivalents').all(),
+    env.DB.prepare('SELECT product_id, price FROM own_prices WHERE day = ?').bind(day).all(),
+    listColumns(env),
+    customValues(env),
+  ]);
+  const groupBy = new Map(eqRows.results.map((r) => [r.product_id, r.group_id]));
+  const members = new Map();
+  for (const r of eqRows.results) (members.get(r.group_id) || members.set(r.group_id, []).get(r.group_id)).push(r.product_id);
+  const ownBy = new Map(ownDay.results.map((r) => [r.product_id, r.price]));
+  const equivOf = (id) => {
+    const g = groupBy.get(id);
+    if (g == null) return null;
+    const others = members.get(g).filter((x) => x !== id);
+    return {
+      count: others.length,
+      ownLow: lowest(others.map((x) => ownBy.get(x))),
+      webLow: lowest(others.flatMap((x) => w.get(x) || [])),
+      wholesaleLow: lowest(others.flatMap((x) => h.get(x) || [])),
+    };
+  };
   const out = prods.results.map((p) => {
     const ws = stats(w.get(p.id) || []), hs = stats(h.get(p.id) || []);
     return {
       ...p,
       web: ws, wholesale: hs,
+      equiv: equivOf(p.id),
+      custom: custom.get(p.id) || {},
       // undercutting: someone on the web is cheaper than us
       webUndercut: p.own != null && ws.low != null && ws.low < p.own,
       wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
-  return json({ day, products: out });
+  return json({ day, products: out, columns });
 }
 
 const NO_BRAND = '(none)';
@@ -182,9 +206,18 @@ async function productDetail(env, id, url) {
     .prepare('SELECT competitor_id, url, found_via, found_at, last_ok_at FROM product_pages WHERE product_id = ?')
     .bind(id)
     .all();
+  const [equivalents, columns, custom, mfr, mfrPage] = await Promise.all([
+    equivalentsOf(env, id, day),
+    listColumns(env),
+    customValues(env, id),
+    manufacturerFor(env, clean(p.brand)),
+    env.DB.prepare('SELECT url, checked_at FROM manufacturer_pages WHERE product_id = ?').bind(id).first(),
+  ]);
   return json({
     day, product: productRow(p), own: own.results, web: web.results, wholesale: whole.results,
     competitors: comps.results, pages: pages.results,
+    equivalents, columns, custom: custom.get(id) || {},
+    manufacturer: mfr ? mfrOut(mfr) : null, manufacturerPage: mfrPage || null,
   });
 }
 
@@ -243,11 +276,16 @@ const activeBlock = (c) => {
   return until && Date.parse(until) > Date.now() ? until : null;
 };
 
-async function saveBlock(env, competitorId, e) {
+// table: 'competitors' (default) or 'manufacturers'; both keep robots + back-off in recipe
+const SITE_TABLES = new Set(['competitors', 'manufacturers']);
+const siteTable = (t) => (SITE_TABLES.has(t) ? t : 'competitors');
+
+async function saveBlock(env, competitorId, e, table) {
+  const t = siteTable(table);
   const until = new Date(Date.now() + e.ms).toISOString();
-  const row = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
+  const row = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(competitorId).first();
   const recipe = { ...(row?.recipe ? JSON.parse(row.recipe) : {}), blockedUntil: until };
-  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
+  await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), competitorId).run();
   return until;
 }
 
@@ -308,7 +346,7 @@ async function loadRobots(env, comp, base) {
   robots = { fetchedAt: new Date().toISOString(), ...robots };
   recipe.robots = robots;
   comp.recipe = JSON.stringify(recipe); // keep the in-memory row in step with the saved one
-  await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(comp.recipe, comp.id).run();
+  await env.DB.prepare(`UPDATE ${siteTable(comp._table)} SET recipe = ? WHERE id = ?`).bind(comp.recipe, comp.id).run();
   return robots;
 }
 
@@ -560,6 +598,7 @@ async function ensureProductPages(env) {
          UNIQUE (competitor_id, url))`
     )
     .run();
+  await ensureExtraTables(env);
   productPagesReady = true;
 }
 
@@ -1091,7 +1130,7 @@ async function fetcherFor(env, c) {
     const robots = await loadRobots(env, c, baseOf(c));
     const pace = throttle(robots);
     let stopped = false;
-    return async (url) => {
+    const fetchPage = async (url) => {
       if (stopped || !allowed(robots, url)) return null;
       await pace();
       try {
@@ -1099,13 +1138,15 @@ async function fetcherFor(env, c) {
       } catch (e) {
         if (e.blocked) {
           stopped = true;
-          await saveBlock(env, c.id, e);
+          fetchPage.blockedUntil = await saveBlock(env, c.id, e, c._table);
         }
         return null;
       }
     };
+    fetchPage.robots = robots;
+    return fetchPage;
   } catch (e) {
-    if (e.blocked) await saveBlock(env, c.id, e);
+    if (e.blocked) await saveBlock(env, c.id, e, c._table);
     return null;
   }
 }
@@ -1261,6 +1302,441 @@ async function enrichProduct(env, productId) {
     )
     .run();
   return true;
+}
+
+// ---------- equivalents, manufacturer sites, custom columns, settings ----------
+// Created on first API call (like product_pages); listed in schema.sql for reference.
+async function ensureExtraTables(env) {
+  await env.DB.batch(
+    [
+      `CREATE TABLE IF NOT EXISTS product_equivalents (
+         product_id INTEGER PRIMARY KEY REFERENCES products(id),
+         group_id INTEGER NOT NULL)`,
+      'CREATE INDEX IF NOT EXISTS idx_product_equivalents_group ON product_equivalents(group_id)',
+      `CREATE TABLE IF NOT EXISTS manufacturers (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         brand TEXT NOT NULL UNIQUE COLLATE NOCASE,
+         domain TEXT,
+         recipe TEXT,
+         created_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
+      `CREATE TABLE IF NOT EXISTS manufacturer_pages (
+         product_id INTEGER PRIMARY KEY REFERENCES products(id),
+         manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
+         url TEXT NOT NULL,
+         checked_at TEXT)`,
+      `CREATE TABLE IF NOT EXISTS custom_columns (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         label TEXT NOT NULL UNIQUE COLLATE NOCASE,
+         created_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
+      `CREATE TABLE IF NOT EXISTS product_custom_values (
+         product_id INTEGER NOT NULL REFERENCES products(id),
+         column_id INTEGER NOT NULL REFERENCES custom_columns(id),
+         value TEXT NOT NULL,
+         PRIMARY KEY (product_id, column_id))`,
+      'CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT)',
+    ].map((q) => env.DB.prepare(q))
+  );
+}
+
+const lowest = (arr) => {
+  const v = arr.filter((x) => x != null);
+  return v.length ? Math.min(...v) : null;
+};
+
+// --- equivalents: products in the same group are interchangeable ---
+const groupOf = async (env, id) =>
+  (await env.DB.prepare('SELECT group_id FROM product_equivalents WHERE product_id = ?').bind(id).first())?.group_id ?? null;
+
+async function equivalentsOf(env, id, day) {
+  const g = await groupOf(env, id);
+  if (g == null) return [];
+  return (
+    await env.DB
+      .prepare(
+        `SELECT p.id, p.sku, p.name, p.brand, p.mpn, p.ean, p.image,
+           (SELECT price FROM own_prices WHERE product_id = p.id AND day = ?2) AS own,
+           (SELECT MIN(price) FROM web_prices WHERE product_id = p.id AND day = ?2) AS webLow,
+           (SELECT MIN(price) FROM wholesale_prices WHERE product_id = p.id AND day = ?2) AS wholesaleLow
+         FROM product_equivalents e JOIN products p ON p.id = e.product_id
+         WHERE e.group_id = ?1 AND p.id != ?3
+         ORDER BY p.sku IS NULL, p.sku, p.name`
+      )
+      .bind(g, day, id)
+      .all()
+  ).results;
+}
+
+async function linkEquivalent(env, id, request) {
+  const b = await request.json().catch(() => ({}));
+  const other = Number(b.product_id);
+  if (!Number.isInteger(other) || other === id) return json({ error: 'product_id of another product required' }, 400);
+  const found = await env.DB.prepare('SELECT COUNT(*) AS n FROM products WHERE id IN (?, ?)').bind(id, other).first();
+  if (found.n !== 2) return json({ error: 'product not found' }, 404);
+  const [ga, gb] = await Promise.all([groupOf(env, id), groupOf(env, other)]);
+  if (ga != null && ga === gb) return json({ ok: true, group_id: ga });
+  let g = ga ?? gb;
+  if (g == null) g = ((await env.DB.prepare('SELECT MAX(group_id) AS m FROM product_equivalents').first())?.m || 0) + 1;
+  const stmts = [];
+  // both already grouped: merge b's group into a's
+  if (ga != null && gb != null) stmts.push(env.DB.prepare('UPDATE product_equivalents SET group_id = ? WHERE group_id = ?').bind(ga, gb));
+  stmts.push(
+    env.DB.prepare('INSERT OR IGNORE INTO product_equivalents (product_id, group_id) VALUES (?, ?)').bind(id, g),
+    env.DB.prepare('INSERT OR IGNORE INTO product_equivalents (product_id, group_id) VALUES (?, ?)').bind(other, g)
+  );
+  await env.DB.batch(stmts);
+  return json({ ok: true, group_id: g });
+}
+
+// takes `other` out of id's group; a group left with one product is dissolved
+async function unlinkEquivalent(env, id, other) {
+  const g = await groupOf(env, id);
+  if (g == null || (await groupOf(env, other)) !== g) return json({ error: 'not linked' }, 404);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM product_equivalents WHERE product_id = ?').bind(other),
+    env.DB
+      .prepare(
+        'DELETE FROM product_equivalents WHERE group_id = ?1 AND (SELECT COUNT(*) FROM product_equivalents WHERE group_id = ?1) < 2'
+      )
+      .bind(g),
+  ]);
+  return json({ ok: true });
+}
+
+// light product search for pickers: SKU first, then name
+async function searchProducts(env, url) {
+  const q = clean(url.searchParams.get('q'));
+  const like = q ? `%${q}%` : null;
+  const rows = await env.DB
+    .prepare(
+      `SELECT id, sku, name, brand, mpn, ean FROM products
+       WHERE ?1 IS NULL OR sku LIKE ?1 OR name LIKE ?1 OR mpn LIKE ?1 OR ean LIKE ?1 OR brand LIKE ?1
+       ORDER BY sku IS NULL, sku, name LIMIT 20`
+    )
+    .bind(like)
+    .all();
+  return json({ products: rows.results });
+}
+
+// --- custom columns the user adds and fills ---
+const listColumns = async (env) =>
+  (await env.DB.prepare('SELECT id, label FROM custom_columns ORDER BY id').all()).results;
+
+async function customValues(env, productId) {
+  const rows = (
+    await env.DB
+      .prepare(
+        productId == null
+          ? 'SELECT product_id, column_id, value FROM product_custom_values'
+          : 'SELECT product_id, column_id, value FROM product_custom_values WHERE product_id = ?'
+      )
+      .bind(...(productId == null ? [] : [productId]))
+      .all()
+  ).results;
+  const m = new Map();
+  for (const r of rows) (m.get(r.product_id) || m.set(r.product_id, {}).get(r.product_id))[r.column_id] = r.value;
+  return m;
+}
+
+async function addColumn(env, request) {
+  const b = await request.json().catch(() => ({}));
+  const label = clean(b.label)?.slice(0, 60);
+  if (!label) return json({ error: 'label required' }, 400);
+  if (await env.DB.prepare('SELECT id FROM custom_columns WHERE label = ? COLLATE NOCASE').bind(label).first()) {
+    return json({ error: `A column called “${label}” already exists` }, 409);
+  }
+  const r = await env.DB.prepare('INSERT INTO custom_columns (label) VALUES (?)').bind(label).run();
+  return json({ id: r.meta.last_row_id, label });
+}
+
+async function renameColumn(env, id, request) {
+  const b = await request.json().catch(() => ({}));
+  const label = clean(b.label)?.slice(0, 60);
+  if (!label) return json({ error: 'label required' }, 400);
+  if (await env.DB.prepare('SELECT id FROM custom_columns WHERE label = ? COLLATE NOCASE AND id != ?').bind(label, id).first()) {
+    return json({ error: `A column called “${label}” already exists` }, 409);
+  }
+  const r = await env.DB.prepare('UPDATE custom_columns SET label = ? WHERE id = ?').bind(label, id).run();
+  if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  return json({ ok: true });
+}
+
+async function deleteColumn(env, id) {
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM product_custom_values WHERE column_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM custom_columns WHERE id = ?').bind(id),
+  ]);
+  return json({ ok: true });
+}
+
+// blank value clears the cell
+async function setCustomValue(env, productId, columnId, request) {
+  const b = await request.json().catch(() => ({}));
+  const [p, c] = await Promise.all([
+    env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(productId).first(),
+    env.DB.prepare('SELECT id FROM custom_columns WHERE id = ?').bind(columnId).first(),
+  ]);
+  if (!p || !c) return json({ error: 'not found' }, 404);
+  const value = clean(b.value)?.slice(0, 1000) ?? null;
+  if (value == null) {
+    await env.DB.prepare('DELETE FROM product_custom_values WHERE product_id = ? AND column_id = ?').bind(productId, columnId).run();
+  } else {
+    await env.DB
+      .prepare('INSERT OR REPLACE INTO product_custom_values (product_id, column_id, value) VALUES (?, ?, ?)')
+      .bind(productId, columnId, value)
+      .run();
+  }
+  return json({ ok: true, value });
+}
+
+// --- small app settings (e.g. which dashboard columns are shown) ---
+const SETTING_KEYS = new Set(['dash_columns']);
+
+async function getSetting(env, key) {
+  if (!SETTING_KEYS.has(key)) return json({ error: 'unknown setting' }, 404);
+  const row = await env.DB.prepare('SELECT value FROM app_settings WHERE key = ?').bind(key).first();
+  let value = null;
+  try {
+    value = row ? JSON.parse(row.value) : null;
+  } catch {}
+  return json({ key, value });
+}
+
+async function putSetting(env, key, request) {
+  if (!SETTING_KEYS.has(key)) return json({ error: 'unknown setting' }, 404);
+  const b = await request.json().catch(() => ({}));
+  const v = b.value;
+  if (!Array.isArray(v) || v.length > 100 || !v.every((x) => typeof x === 'string' && x.length <= 40)) {
+    return json({ error: 'value must be a list of column keys' }, 400);
+  }
+  await env.DB.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)').bind(key, JSON.stringify(v)).run();
+  return json({ ok: true });
+}
+
+// --- manufacturer websites, one per brand; same polite crawler rules as competitor sites ---
+const MFR_MAX_FETCHES = 12;
+
+const mfrOut = (m) => {
+  const recipe = m.recipe ? JSON.parse(m.recipe) : {};
+  return {
+    id: m.id, brand: m.brand, domain: m.domain, products: m.products ?? undefined,
+    searchUrl: recipe.searchUrl || null, linkPattern: recipe.linkPattern || null,
+    blockedUntil: activeBlock(m),
+  };
+};
+
+async function listManufacturers(env) {
+  const rows = (
+    await env.DB
+      .prepare(
+        `SELECT m.*, (SELECT COUNT(*) FROM products p WHERE TRIM(p.brand) = m.brand COLLATE NOCASE) AS products
+         FROM manufacturers m ORDER BY m.brand COLLATE NOCASE`
+      )
+      .all()
+  ).results;
+  return json({ manufacturers: rows.map(mfrOut) });
+}
+
+// searchUrl must be an http(s) URL with a {q} placeholder; blank clears
+function recipePatch(recipe, b) {
+  if ('searchUrl' in b) {
+    const v = clean(b.searchUrl);
+    if (v && !(/^https?:\/\//i.test(v) && v.includes('{q}'))) throw Object.assign(new Error('searchUrl must start with http(s):// and contain {q}'), { userError: true });
+    if (v) recipe.searchUrl = v;
+    else delete recipe.searchUrl;
+  }
+  if ('linkPattern' in b) {
+    const v = clean(b.linkPattern);
+    if (v) recipe.linkPattern = v;
+    else delete recipe.linkPattern;
+  }
+  if (b.unblock === true) delete recipe.blockedUntil;
+  return recipe;
+}
+
+async function createManufacturer(env, request) {
+  const b = await request.json().catch(() => ({}));
+  const brand = clean(b.brand), domain = clean(b.domain);
+  if (!brand || !domain) return json({ error: 'brand and domain required' }, 400);
+  if (await env.DB.prepare('SELECT id FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first()) {
+    return json({ error: `${brand} already has a manufacturer website` }, 409);
+  }
+  const recipe = recipePatch({}, b);
+  const r = await env.DB
+    .prepare('INSERT INTO manufacturers (brand, domain, recipe) VALUES (?, ?, ?)')
+    .bind(brand, domain, Object.keys(recipe).length ? JSON.stringify(recipe) : null)
+    .run();
+  return json({ id: r.meta.last_row_id });
+}
+
+// a key present (null/blank clears) is changed; a key left out is kept
+async function updateManufacturer(env, id, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const m = await env.DB.prepare('SELECT * FROM manufacturers WHERE id = ?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const recipe = recipePatch(m.recipe ? JSON.parse(m.recipe) : {}, b);
+  let domain = m.domain;
+  if ('domain' in b) {
+    domain = clean(b.domain);
+    if (domain !== m.domain) delete recipe.robots; // new site: fetch its robots.txt again
+  }
+  await env.DB
+    .prepare('UPDATE manufacturers SET domain = ?, recipe = ? WHERE id = ?')
+    .bind(domain, Object.keys(recipe).length ? JSON.stringify(recipe) : null, id)
+    .run();
+  return json({ ok: true });
+}
+
+async function deleteManufacturer(env, id) {
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM manufacturer_pages WHERE manufacturer_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM manufacturers WHERE id = ?').bind(id),
+  ]);
+  return json({ ok: true });
+}
+
+const manufacturerFor = (env, brand) =>
+  brand ? env.DB.prepare('SELECT * FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand.trim()).first() : null;
+
+const hostKey = (h) => h.toLowerCase().replace(/^www\./, '');
+const sameSite = (url, base) => {
+  try {
+    const a = hostKey(new URL(url).host), b = hostKey(new URL(base).host);
+    return a === b || a.endsWith('.' + b);
+  } catch {
+    return false;
+  }
+};
+const hasTerm = (html, term) => html.toLowerCase().includes(term.toLowerCase());
+
+// finds the product on its manufacturer's site and saves the details.
+// body: { url?: a page on the manufacturer site to read directly, overwrite?: replace existing name/description/image/specs }
+async function manufacturerLookup(env, productId, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(productId).first();
+  if (!p) return json({ error: 'not found' }, 404);
+  const brand = clean(p.brand);
+  if (!brand) return json({ error: 'Set the product brand first: the manufacturer website is chosen by brand.' }, 400);
+  const m = await manufacturerFor(env, brand);
+  if (!m || !clean(m.domain)) {
+    return json({ error: `No manufacturer website saved for ${brand}.`, needsManufacturer: true, brand }, 400);
+  }
+  m._table = 'manufacturers';
+  const base = baseOf(m);
+  const paused = activeBlock(m);
+  if (paused) return json({ error: `${brand} site is paused until ${paused} (it asked us to back off).`, blocked: true, until: paused }, 409);
+
+  const fetchPage = await fetcherFor(env, m);
+  if (!fetchPage) {
+    const now = await env.DB.prepare('SELECT recipe FROM manufacturers WHERE id = ?').bind(m.id).first();
+    const until = activeBlock(now || {});
+    return json({ error: until ? `${brand} site is paused until ${until}.` : `Could not reach ${m.domain}.`, blocked: !!until, until }, 409);
+  }
+  const tried = [];
+  let fetches = 0;
+  const read = async (url) => {
+    if (fetches >= MFR_MAX_FETCHES || fetchPage.blockedUntil) return null;
+    if (!allowed(fetchPage.robots, url)) {
+      tried.push(`${url} (robots.txt disallows)`);
+      return null;
+    }
+    fetches++;
+    const html = await fetchPage(url);
+    tried.push(html ? url : `${url} (no page)`);
+    return html;
+  };
+
+  let page = null, via = null, learned = null;
+  const terms = [...new Set([p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 3))].slice(0, 2);
+
+  if (clean(b.url)) {
+    const u = clean(b.url);
+    if (!/^https?:\/\//i.test(u) || !sameSite(u, base)) return json({ error: `The link must be a page on ${m.domain}.` }, 400);
+    const html = await read(u);
+    if (html) { page = { url: u, html }; via = 'url'; }
+  } else {
+    const stored = await env.DB
+      .prepare('SELECT url FROM manufacturer_pages WHERE product_id = ? AND manufacturer_id = ?')
+      .bind(productId, m.id)
+      .first();
+    if (stored) {
+      const html = await read(stored.url);
+      if (html) { page = { url: stored.url, html }; via = 'stored'; }
+    }
+    if (!page && terms.length) {
+      const recipe = m.recipe ? JSON.parse(m.recipe) : {};
+      const searches = recipe.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
+      search: for (const term of terms) {
+        for (const tpl of searches) {
+          const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
+          const html = await read(searchUrl);
+          if (!html) continue;
+          if (hasTerm(html, term) && /"@type"\s*:\s*\[?\s*"Product"/.test(html)) {
+            page = { url: searchUrl, html }; via = 'search'; learned = tpl;
+            break search;
+          }
+          for (const link of productLinks(html, searchUrl, recipe.linkPattern)) {
+            const ph = await read(link);
+            if (ph && hasTerm(ph, term)) {
+              page = { url: link, html: ph }; via = 'search'; learned = tpl;
+              break search;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!page) {
+    const until = fetchPage.blockedUntil;
+    return json(
+      {
+        error: until
+          ? `${brand} site asked us to back off; paused until ${until}.`
+          : terms.length || b.url
+            ? `Product not found on ${m.domain}. Paste the product page link to read it directly.`
+            : 'The product has no MPN, SKU or EAN to search for.',
+        blocked: !!until, until, tried,
+      },
+      until ? 409 : 404
+    );
+  }
+
+  const d = detailsFromHtml(page.html);
+  const ow = b.overwrite === true;
+  const pick = (cur, found) => (ow ? found ?? cur : cur ?? found);
+  const old = parseSpecs(p.specs) || {};
+  const specs = ow ? { ...old, ...d.specs } : { ...d.specs, ...old };
+  const next = {
+    ean: p.ean ?? (await freeValue(env.DB, 'ean', d.gtin, p.id)),
+    mpn: p.mpn ?? (await freeValue(env.DB, 'mpn', d.mpn, p.id)),
+    name: pick(p.name, d.name),
+    description: pick(p.description, d.description),
+    image: pick(p.image, abs(d.image, page.url)),
+  };
+  const filled = Object.keys(next).filter((k) => next[k] !== p[k]);
+  if (Object.keys(specs).length !== Object.keys(old).length || JSON.stringify(specs) !== JSON.stringify(old)) filled.push('specs');
+  const now = new Date().toISOString();
+  const stmts = [
+    env.DB
+      .prepare(
+        `UPDATE products SET ean = ?, mpn = ?, name = ?, description = ?, image = ?, specs = ?,
+         source_url = ?, enriched_at = ? WHERE id = ?`
+      )
+      .bind(
+        next.ean, next.mpn, next.name, next.description, next.image,
+        Object.keys(specs).length ? JSON.stringify(specs) : null, page.url, now, p.id
+      ),
+    env.DB
+      .prepare('INSERT OR REPLACE INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at) VALUES (?, ?, ?, ?)')
+      .bind(p.id, m.id, page.url, now),
+  ];
+  if (learned && !JSON.parse(m.recipe || '{}').searchUrl) {
+    const recipe = { ...JSON.parse(m.recipe || '{}'), searchUrl: learned };
+    stmts.push(env.DB.prepare('UPDATE manufacturers SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), m.id));
+  }
+  await env.DB.batch(stmts);
+  const updated = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(p.id).first();
+  return json({ ok: true, url: page.url, via, filled, learned: !!learned, product: productRow(updated) });
 }
 
 // ---------- feed parsers ----------
@@ -1739,6 +2215,27 @@ export default {
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
       if (path === '/api/products' && method === 'POST') return await addProduct(env, request);
+      if (path === '/api/products' && method === 'GET') return await searchProducts(env, url);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents$/)) && method === 'POST') return await linkEquivalent(env, +m[1], request);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents\/(\d+)$/)) && method === 'DELETE') {
+        return await unlinkEquivalent(env, +m[1], +m[2]);
+      }
+      if ((m = path.match(/^\/api\/products\/(\d+)\/manufacturer$/)) && method === 'POST') {
+        return await manufacturerLookup(env, +m[1], request);
+      }
+      if ((m = path.match(/^\/api\/products\/(\d+)\/custom\/(\d+)$/)) && method === 'PUT') {
+        return await setCustomValue(env, +m[1], +m[2], request);
+      }
+      if (path === '/api/columns' && method === 'GET') return json({ columns: await listColumns(env) });
+      if (path === '/api/columns' && method === 'POST') return await addColumn(env, request);
+      if ((m = path.match(/^\/api\/columns\/(\d+)$/)) && method === 'PUT') return await renameColumn(env, +m[1], request);
+      if ((m = path.match(/^\/api\/columns\/(\d+)$/)) && method === 'DELETE') return await deleteColumn(env, +m[1]);
+      if ((m = path.match(/^\/api\/settings\/([a-z_]+)$/)) && method === 'GET') return await getSetting(env, m[1]);
+      if ((m = path.match(/^\/api\/settings\/([a-z_]+)$/)) && method === 'PUT') return await putSetting(env, m[1], request);
+      if (path === '/api/manufacturers' && method === 'GET') return await listManufacturers(env);
+      if (path === '/api/manufacturers' && method === 'POST') return await createManufacturer(env, request);
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'PUT') return await updateManufacturer(env, +m[1], request);
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'DELETE') return await deleteManufacturer(env, +m[1]);
       if ((m = path.match(/^\/api\/products\/(\d+)\/enrich$/)) && method === 'POST') {
         if (!(await env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(+m[1]).first())) {
           return json({ error: 'not found' }, 404);
@@ -1808,7 +2305,7 @@ export default {
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
       return json({ error: 'not found' }, 404);
     } catch (e) {
-      return json({ error: String(e.message || e) }, 500);
+      return json({ error: String(e.message || e) }, e.userError ? 400 : 500);
     }
   },
 
