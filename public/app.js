@@ -1897,6 +1897,7 @@ const REF_TABS = [
   { id: 'categories', label: 'Categories' },
   { id: 'feeds', label: 'Competitors / our feed' },
   { id: 'retail', label: 'Retail website feeds' },
+  { id: 'discover', label: 'Find new websites' },
 ];
 
 async function viewReferences(match, params) {
@@ -1919,6 +1920,8 @@ async function viewReferences(match, params) {
       mfrIndexSection(),
       domainImportSection('manufacturers'),
     ];
+  } else if (tab === 'discover') {
+    body = discoverView(await api('/api/competitors'));
   } else if (tab === 'categories') {
     body = [categoriesSection(await api('/api/categories'))];
   } else if (tab === 'feeds') {
@@ -2699,6 +2702,8 @@ function siteIndexBlock(c) {
   const allBox = el('input', { type: 'checkbox', 'aria-label': `Crawl all pages for ${c.name}` });
   const allLabel = el('label', { class: 'muted small' }, allBox, ' Looser match (brand or product type alone is enough)');
   const styleEl = el('div', { class: 'muted small' });
+  const verdictEl = el('div', { class: 'muted small', role: 'status' });
+  const pagesBtn = el('button', { type: 'button', class: 'btn small' }, 'View pages');
   const base = `/api/sites/${encodeURIComponent(c.id)}`;
   const BATCH = 15;
 
@@ -2759,6 +2764,11 @@ function siteIndexBlock(c) {
       }
       if (spot) bits.push(`Price read from ${spot.label || spot.type}`);
       styleEl.textContent = bits.join(' · ');
+      const rc = s.recipe || {};
+      if (rc.listsProductsNote) {
+        verdictEl.textContent = rc.listsProductsNote;
+        verdictEl.className = rc.listsProducts === false ? 'recipe-msg bad' : 'muted small';
+      }
       const until = toMs(s.blockedUntil);
       if (until && until > Date.now()) applyPause(until);
       else if (pause && pause.until && pause.until <= Date.now()) { pause = null; paintPause(); }
@@ -2813,8 +2823,9 @@ function siteIndexBlock(c) {
     errEl.textContent = ''; resultEl.textContent = '';
     try {
       const r = await api(`${base}/index`, { method: 'POST' });
-      resultEl.textContent = `Indexed ${fmt(r.pages)} product URLs from ${fmt(r.sitemaps)} sitemaps` +
-        (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '.';
+      resultEl.textContent = `Stored ${fmt(r.pages)} page URLs (${fmt(r.productLike)} look like products) from ${fmt(r.sitemaps)} sitemaps` +
+        (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '. Nothing else was fetched.' +
+        (r.note ? ` ${r.note}` : '');
     } catch (e) {
       showError(e);
     } finally {
@@ -2823,6 +2834,7 @@ function siteIndexBlock(c) {
     }
   });
 
+  pagesBtn.addEventListener('click', () => openRefModal(`${c.name}: indexed pages`, sitePagesView(c), { wide: true }));
   crawlBtn.addEventListener('click', () => { if (!running) runBatch('crawl'); });
   refreshBtn.addEventListener('click', () => { if (!running) runBatch('refresh'); });
 
@@ -2845,15 +2857,122 @@ function siteIndexBlock(c) {
 
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site index' }),
-    el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
+    el('p', { class: 'muted small', text: 'Index reads only the site\'s sitemap (robots.txt and the sitemap files, nothing else) and stores every page URL. Price lookups search these stored URLs first, before the live site. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
     statusEl,
+    verdictEl,
     styleEl,
     pauseEl,
-    el('div', { class: 'actions' }, indexBtn, crawlBtn, refreshBtn),
+    el('div', { class: 'actions' }, indexBtn, pagesBtn, crawlBtn, refreshBtn),
     el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
     allLabel,
     resultEl,
     errEl);
+}
+
+// table of every stored page for one website: search box, 100 per page (reads the database only)
+function sitePagesView(c) {
+  const PAGE = 100;
+  const base = `/api/sites/${encodeURIComponent(c.id)}/pages`;
+  let offset = 0;
+  let q = '';
+  const qIn = el('input', { type: 'search', placeholder: 'Search URL, name, SKU (Enter)', 'aria-label': 'Search indexed pages' });
+  const info = el('div', { class: 'muted small', role: 'status' });
+  const tbody = el('tbody', {});
+  const prev = el('button', { type: 'button', class: 'btn small' }, 'Previous');
+  const next = el('button', { type: 'button', class: 'btn small' }, 'Next');
+  const KIND = { product: 'Product', listing: 'Listing', other: 'Other' };
+  async function load() {
+    info.textContent = 'Loading…';
+    try {
+      const r = await api(`${base}?limit=${PAGE}&offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ''}`);
+      tbody.replaceChildren(...r.pages.map(pg => {
+        const link = safeUrl(pg.url);
+        let path = pg.url;
+        try { const u = new URL(pg.url); path = u.pathname + u.search; } catch {}
+        return el('tr', {},
+          el('td', { class: 'small' }, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: path }) : path),
+          el('td', { class: 'small', text: pg.name || '' }),
+          el('td', { class: 'small', text: KIND[pg.kind] || '' }),
+          el('td', { class: 'small', text: pg.product_sku || '' }),
+          el('td', { class: 'num small', text: pg.last_price != null ? `$${Number(pg.last_price).toFixed(2)}` : '' }));
+      }));
+      const to = Math.min(offset + PAGE, r.total);
+      info.textContent = r.total ? `${(offset + 1).toLocaleString()}–${to.toLocaleString()} of ${r.total.toLocaleString()} pages` : 'No pages stored. Press Index sitemap first.';
+      prev.disabled = offset === 0;
+      next.disabled = offset + PAGE >= r.total;
+    } catch (e) {
+      info.textContent = e.message || String(e);
+    }
+  }
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') { q = qIn.value.trim(); offset = 0; load(); } });
+  prev.addEventListener('click', () => { offset = Math.max(0, offset - PAGE); load(); });
+  next.addEventListener('click', () => { offset += PAGE; load(); });
+  load();
+  return el('div', {},
+    el('div', { class: 'actions' }, qIn, prev, next),
+    info,
+    el('div', { class: 'table-wrap' },
+      el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, ['Page', 'Name', 'Type', 'Our SKU', 'Price'].map(h => el('th', { text: h })))),
+        tbody)));
+}
+
+// References tab: find new websites that list technology products in Australia. Every search is one button press.
+function discoverView(existingList) {
+  const msg = el('div', { class: 'muted small', role: 'status' });
+  const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
+  const addedHosts = new Set(existingList.map(c => (c.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '')));
+  async function add(item, btn) {
+    btn.disabled = true; errEl.textContent = '';
+    try {
+      await api('/api/competitors', { method: 'POST', body: { name: item.name, kind: 'web', domain: item.domain } });
+      btn.textContent = 'Added'; addedHosts.add(item.domain);
+      msg.textContent = `${item.name} added to Retail website feeds. Open it there to index its sitemap.`;
+    } catch (e) { errEl.textContent = e.message || String(e); btn.disabled = false; }
+  }
+  const row = item => {
+    const done = addedHosts.has(item.domain);
+    const btn = el('button', { type: 'button', class: 'btn small', disabled: done }, done ? 'Added' : 'Add');
+    btn.addEventListener('click', () => add(item, btn));
+    const link = safeUrl(`https://${item.domain}`);
+    return el('tr', {},
+      el('td', {}, el('strong', { text: item.name })),
+      el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: item.domain }) : item.domain),
+      el('td', { class: 'small', text: item.snippet || '' }),
+      el('td', { class: 'num' }, btn));
+  };
+  const table = rows => el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+    el('thead', {}, el('tr', {}, ['Website', 'Domain', 'About', ''].map(h => el('th', { text: h })))),
+    el('tbody', {}, rows.map(row))));
+
+  const curatedHost = el('div', {}, el('p', { class: 'muted', text: 'Loading…' }));
+  api('/api/discover').then(r => curatedHost.replaceChildren(table(r.retailers.map(x => ({ ...x, snippet: '' }))))).catch(e => { errEl.textContent = e.message || String(e); });
+
+  const qIn = el('input', { type: 'search', value: 'buy computer components online Australia', 'aria-label': 'Search for websites', size: 40 });
+  const goBtn = el('button', { type: 'button', class: 'btn small' }, 'Search');
+  const resHost = el('div', {});
+  async function search() {
+    goBtn.disabled = true; errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching DuckDuckGo…';
+    try {
+      const r = await api('/api/discover/search', { method: 'POST', body: { q: qIn.value } });
+      const fresh = r.results.filter(x => !x.added);
+      msg.textContent = fresh.length ? `${fresh.length} site${fresh.length === 1 ? '' : 's'} you do not have yet. Check each before adding.` : 'Every result is already in your list. Try a different search.';
+      if (fresh.length) resHost.replaceChildren(table(fresh.map(x => ({ name: x.title.slice(0, 60), domain: x.domain, snippet: x.snippet }))));
+    } catch (e) { errEl.textContent = e.message || String(e); msg.textContent = ''; }
+    finally { goBtn.disabled = false; }
+  }
+  goBtn.addEventListener('click', search);
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+  return [
+    el('p', { class: 'muted small', text: 'Find websites that sell technology products in Australia. Nothing runs by itself: a search happens only when you press Search. Add puts a site in Retail website feeds (no fetching); index its sitemap there.' }),
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Search for websites' }),
+      el('div', { class: 'actions' }, qIn, goBtn),
+      msg, errEl, resHost),
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Australian tech retailers (starter list)' }),
+      curatedHost),
+  ];
 }
 
 // one condensed row per retail website; domain, recipe and index/crawl controls are in the popup
