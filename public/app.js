@@ -265,6 +265,7 @@ function parseHash() {
 async function render() {
   if (state.authed !== true) { showLogin(); return; }
   const seq = ++renderSeq;
+  closeRefModal();
   const { path, params } = parseHash();
   let route = null;
   let match = null;
@@ -1788,9 +1789,10 @@ async function viewReferences(match, params) {
     const mfrs = await api('/api/manufacturers');
     body = [
       el('p', { class: 'muted small', text: 'One website per brand. Used to find each product’s page on its manufacturer’s site and fill in its details.' }),
+      mfrFindSection(),
+      manufacturersSection(mfrs.manufacturers || []),
       mfrIndexSection(),
       domainImportSection('manufacturers'),
-      manufacturersSection(mfrs.manufacturers || []),
     ];
   } else if (tab === 'feeds') {
     const list = await api('/api/competitors');
@@ -1999,50 +2001,286 @@ async function startMfrIndex() {
   await loadMfrPending();
 }
 
-// manufacturer websites, one per brand, used by "Search manufacturer site" on a product
-function manufacturersSection(list) {
-  const card = m => {
-    const domainIn = el('input', { type: 'text', value: m.domain || '', placeholder: 'manufacturer.com', 'aria-label': `Website for ${m.brand}` });
-    const searchIn = el('input', { type: 'text', value: m.searchUrl || '', placeholder: 'https://manufacturer.com/search?q={q} (optional)', 'aria-label': `Search URL for ${m.brand}` });
-    const save = async body => {
-      try {
-        await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'PUT', body });
-        notify('ok', `Saved ${m.brand}.`);
-      } catch (e) {
-        notify('error', e.message);
-      }
-      render();
-    };
-    return el('li', { class: 'mfr-row' },
-      el('div', { class: 'mfr-head' },
-        el('strong', { text: m.brand }),
-        el('span', { class: 'muted small', text: ` ${m.products || 0} product${m.products === 1 ? '' : 's'}` })),
-      el('div', { class: 'inline-form' },
-        domainIn, searchIn,
-        el('button', { type: 'button', class: 'btn small', onclick: () => save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim() }) }, 'Save'),
-        el('button', {
-          type: 'button', class: 'btn danger small',
-          onclick: async () => {
-            if (!confirm(`Remove the ${m.brand} manufacturer website?`)) return;
-            try {
-              await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
-            } catch (e) {
-              notify('error', e.message);
-            }
-            render();
-          },
-        }, 'Delete')),
-      m.blockedUntil
-        ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
-          el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
-        : null);
+// ---------- popups and condensed tables used on the References page ----------
+const refModal = { dialog: null, onClose: null };
+
+function closeRefModal() {
+  const dialog = refModal.dialog;
+  if (!dialog) return;
+  const cb = refModal.onClose;
+  refModal.dialog = null;
+  refModal.onClose = null;
+  if (dialog.open) dialog.close();
+  dialog.remove();
+  if (cb) cb();
+}
+
+// one popup at a time; returns { setBody, setTitle }
+function openRefModal(title, body, opts = {}) {
+  closeRefModal();
+  const titleEl = el('h2', { id: 'ref-modal-title', text: title });
+  const bodyHost = el('div', { class: 'modal-body' }, body);
+  const dialog = el('dialog', { class: `modal${opts.wide ? ' wide' : ''}`, 'aria-labelledby': 'ref-modal-title' },
+    el('div', { class: 'section-head' },
+      titleEl,
+      el('button', { type: 'button', class: 'icon', 'aria-label': 'Close', onclick: () => closeRefModal() }, '×')),
+    bodyHost);
+  dialog.addEventListener('click', e => { if (e.target === dialog) closeRefModal(); });
+  dialog.addEventListener('close', () => { if (refModal.dialog === dialog) closeRefModal(); });
+  refModal.dialog = dialog;
+  refModal.onClose = opts.onClose || null;
+  document.body.append(dialog);
+  dialog.showModal();
+  return {
+    setBody: node => bodyHost.replaceChildren(node),
+    setTitle: t => { titleEl.textContent = t; },
   };
+}
+
+// a table row that opens a popup on click or Enter; buttons and links inside it keep their own action
+function openRow(onOpen, cells, label) {
+  const tr = el('tr', { class: 'clickable', tabindex: '0', 'aria-label': label || null }, cells);
+  tr.addEventListener('click', e => { if (!e.target.closest('button, a, input, select, label, textarea')) onOpen(); });
+  tr.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target === tr) { e.preventDefault(); onOpen(); } });
+  return tr;
+}
+
+const editBtn = onOpen => el('button', { type: 'button', class: 'btn ghost small', onclick: onOpen }, 'Edit');
+
+// filter box for a condensed table: hides rows whose text does not contain what is typed
+function tableFilter(tbody, placeholder) {
+  const input = el('input', { type: 'search', class: 'table-filter', placeholder, 'aria-label': placeholder });
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toLowerCase();
+    for (const tr of tbody.rows) tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q);
+  });
+  return input;
+}
+
+const parseRecipe = r => {
+  if (!r) return {};
+  if (typeof r === 'object') return r;
+  try { return JSON.parse(r) || {}; } catch { return {}; }
+};
+
+const CONF_TEXT = { high: 'High confidence', medium: 'Medium confidence', low: 'Low confidence, check it' };
+const confBadge = c => el('span', { class: `conf conf-${c}`, text: CONF_TEXT[c] || c });
+
+// ---------- find brand websites automatically (runs in this tab; nothing is saved until reviewed) ----------
+const mfrFind = {
+  running: false, stop: false, retry: false,
+  info: null, host: null,
+  total: 0, done: 0,
+  results: [],   // { brand, products, found, tried, domain, use, error }
+};
+
+function mfrFindSection() {
+  mfrFind.host = el('section', { class: 'card-block bulk', 'aria-label': 'Find brand websites' });
+  if (!mfrFind.running) loadMfrFind();
+  paintMfrFind();
+  return mfrFind.host;
+}
+
+async function loadMfrFind() {
+  try {
+    mfrFind.info = await api('/api/manufacturers/discover' + (mfrFind.retry ? '?retry=1' : ''));
+  } catch (e) {
+    mfrFind.info = null;
+    notify('error', `Find brand websites: ${e.message}`);
+  }
+  paintMfrFind();
+}
+
+function paintMfrFind() {
+  const host = mfrFind.host;
+  if (!host) return;
+  const info = mfrFind.info;
+  const todo = info ? info.brands.filter(b => !mfrFind.results.some(r => r.brand.toLowerCase() === b.brand.toLowerCase())) : [];
+  const head = el('div', { class: 'section-head' },
+    el('div', {},
+      el('h2', { text: 'Find brand websites' }),
+      el('p', { class: 'muted small', text:
+        'Looks for the official website of each brand on your products that has no website yet. ' +
+        'It tries likely addresses (brand.com, brand.com.au) and only offers a site when its address or its page title names the brand. ' +
+        'No search engine is used, so some brands will not be found and some guesses can be wrong: check them below before saving. ' +
+        'Each candidate site gets its robots.txt read first and one home-page request.' })),
+    mfrFind.running
+      ? el('button', { type: 'button', class: 'btn danger', disabled: mfrFind.stop, onclick: () => { mfrFind.stop = true; paintMfrFind(); } },
+        mfrFind.stop ? 'Stopping…' : 'Stop')
+      : el('button', { type: 'button', class: 'btn', disabled: !todo.length, onclick: () => startMfrFind(todo) },
+        info ? (todo.length ? `Find websites for ${todo.length} brand${todo.length === 1 ? '' : 's'}` : 'No brands to look up') : 'Loading…'));
+  const body = [];
+  if (info && !mfrFind.running) {
+    const parts = [`${info.withSite} brand${info.withSite === 1 ? ' has' : 's have'} a website already and ${info.withSite === 1 ? 'is' : 'are'} skipped.`];
+    if (info.generic) parts.push(`${info.generic} generic brand name${info.generic === 1 ? '' : 's'} (Generic, OEM, …) left out.`);
+    if (info.recentMisses.length && !mfrFind.retry) parts.push(`${info.recentMisses.length} not found in the last ${info.retryDays} days left out.`);
+    body.push(el('p', { class: 'small', text: parts.join(' ') }));
+    if (info.recentMisses.length || mfrFind.retry) {
+      body.push(el('label', { class: 'check small' },
+        el('input', { type: 'checkbox', checked: mfrFind.retry, onchange: e => { mfrFind.retry = e.target.checked; loadMfrFind(); } }),
+        ` Also retry brands not found in the last ${info.retryDays} days`));
+    }
+  }
+  if (mfrFind.total) {
+    body.push(
+      el('progress', { class: 'pull-progress', max: mfrFind.total, value: mfrFind.done, 'aria-label': 'Lookup progress' }),
+      el('div', { class: 'small', text: `${mfrFind.done} of ${mfrFind.total} brands looked up · ${mfrFind.results.filter(r => r.found).length} websites found` }));
+    if (mfrFind.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs. You can review what has been found so far below.' }));
+  }
+  if (mfrFind.results.length) body.push(mfrFindReview());
+  host.replaceChildren(head, ...body);
+}
+
+async function startMfrFind(todo) {
+  if (mfrFind.running || !todo.length) return;
+  Object.assign(mfrFind, { running: true, stop: false, total: todo.length, done: 0 });
+  const queue = todo.slice();
+  paintMfrFind();
+  // three brands at a time: each brand's candidates are different sites, so no site gets more than one visitor
+  const worker = async () => {
+    while (queue.length && !mfrFind.stop) {
+      const b = queue.shift();
+      const row = { brand: b.brand, products: b.products, found: null, tried: [], domain: '', use: false, error: null };
+      try {
+        const r = await api('/api/manufacturers/discover', { method: 'POST', body: { brand: b.brand } });
+        row.found = r.found;
+        row.tried = r.tried || [];
+        if (r.found) {
+          row.domain = r.found.domain;
+          row.use = r.found.confidence !== 'low';
+        }
+      } catch (e) {
+        if (e.status === 401) mfrFind.stop = true;
+        row.error = e.message;
+      }
+      mfrFind.results.push(row);
+      mfrFind.done++;
+      paintMfrFind();
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  const stopped = mfrFind.stop;
+  Object.assign(mfrFind, { running: false, stop: false });
+  const found = mfrFind.results.filter(r => r.found).length;
+  notify('ok', `${stopped ? 'Stopped' : 'Finished'}: ${found} of ${mfrFind.results.length} brand websites found. Review them and press Save.`);
+  paintMfrFind();
+}
+
+// review table: tick what is right, correct an address, or type one for a brand that was not found
+function mfrFindReview() {
+  const order = { high: 0, medium: 1, low: 2 };
+  const rows = mfrFind.results.slice().sort((a, b) =>
+    (a.found ? order[a.found.confidence] : 3) - (b.found ? order[b.found.confidence] : 3) || b.products - a.products);
+  const selected = () => mfrFind.results.filter(r => r.use && r.domain.trim());
+  const saveBtn = el('button', { type: 'button', class: 'btn' });
+  const paintSave = () => {
+    const n = selected().length;
+    saveBtn.textContent = `Save ${n} website${n === 1 ? '' : 's'}`;
+    saveBtn.disabled = !n || mfrFind.running;
+  };
+  paintSave();
+  const tbody = el('tbody', {}, rows.map(r => {
+    const box = el('input', { type: 'checkbox', checked: r.use, 'aria-label': `Save a website for ${r.brand}` });
+    const input = el('input', { type: 'text', value: r.domain, placeholder: r.found ? '' : 'Not found: type it', 'aria-label': `Website for ${r.brand}` });
+    box.addEventListener('change', () => { r.use = box.checked; paintSave(); });
+    input.addEventListener('input', () => {
+      r.domain = input.value;
+      if (input.value.trim() && !r.use) { r.use = true; box.checked = true; }
+      paintSave();
+    });
+    const link = r.found && safeUrl(r.found.url);
+    return el('tr', {},
+      el('td', {}, box),
+      el('td', {}, el('strong', { text: r.brand }), el('div', { class: 'muted small', text: `${r.products} product${r.products === 1 ? '' : 's'}` })),
+      el('td', {}, input),
+      el('td', { class: 'small' },
+        r.found ? [confBadge(r.found.confidence), el('div', { class: 'muted', text: r.found.reason })]
+          : el('span', { class: 'muted', text: r.error ? `Lookup failed: ${r.error}` : 'Not found' })),
+      el('td', { class: 'small' },
+        link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: r.found.title || hostOf(link) }) : null),
+      el('td', {}, el('button', { type: 'button', class: 'btn ghost small', onclick: () => mfrTriedModal(r) }, 'Details')));
+  }));
+  saveBtn.addEventListener('click', async () => {
+    const items = selected().map(r => ({
+      brand: r.brand,
+      domain: r.domain.trim(),
+      // a typed or corrected address is the user's own, not a guess
+      confidence: r.found && r.found.domain === r.domain.trim() ? r.found.confidence : null,
+    }));
+    saveBtn.disabled = true;
+    try {
+      const res = await api('/api/manufacturers/discovered', { method: 'POST', body: { items } });
+      const done = new Set(items.map(i => i.brand.toLowerCase()));
+      const skipped = new Set((res.skipped || []).map(s => s.split(':')[0].toLowerCase()));
+      mfrFind.results = mfrFind.results.filter(r => !done.has(r.brand.toLowerCase()) || skipped.has(r.brand.toLowerCase()));
+      notify(res.skipped && res.skipped.length ? 'warn' : 'ok', `Saved ${res.saved} manufacturer website${res.saved === 1 ? '' : 's'}.`, res.skipped);
+    } catch (e) {
+      notify('error', e.message, e.details);
+    }
+    render();
+  });
+  return el('div', { class: 'find-review' },
+    el('h3', { text: 'Review what was found' }),
+    el('p', { class: 'muted small', text: 'High and medium matches are ticked. Low-confidence guesses are not: open the link to check before ticking. Correct any address, or type one for a brand that was not found.' }),
+    el('div', { class: 'table-wrap' },
+      el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, ['Save', 'Brand', 'Website', 'Match', 'Page', ''].map(h => el('th', { text: h })))),
+        tbody)),
+    el('div', { class: 'actions' },
+      saveBtn,
+      el('button', {
+        type: 'button', class: 'btn ghost', disabled: mfrFind.running,
+        onclick: () => { mfrFind.results = []; mfrFind.total = 0; mfrFind.done = 0; paintMfrFind(); },
+      }, 'Clear results')));
+}
+
+function mfrTriedModal(r) {
+  openRefModal(`${r.brand}: addresses tried`, el('div', {},
+    r.found
+      ? el('p', {}, 'Best match: ', el('strong', { text: r.found.domain }), ' ', confBadge(r.found.confidence))
+      : el('p', { class: 'muted', text: r.error ? `Lookup failed: ${r.error}` : 'No website matched this brand.' }),
+    r.tried.length
+      ? el('div', { class: 'table-wrap' },
+        el('table', { class: 'data compact' },
+          el('thead', {}, el('tr', {}, ['Address', 'Ended up at', 'Page title', 'Result'].map(h => el('th', { text: h })))),
+          el('tbody', {}, r.tried.map(t => el('tr', {},
+            el('td', { text: t.host }),
+            el('td', { class: 'small', text: t.finalHost && t.finalHost !== t.host ? t.finalHost : '' }),
+            el('td', { class: 'small', text: t.title || '' }),
+            el('td', { class: 'small' }, t.confidence ? confBadge(t.confidence) : null, ' ', el('span', { class: 'muted', text: t.reason || '' })))))))
+      : null));
+}
+
+// manufacturer websites, one per brand: condensed table, details and edits in a popup
+function manufacturersSection(list) {
   const brandIn = el('input', { type: 'text', placeholder: 'Brand (as on your products)', 'aria-label': 'Brand' });
   const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': 'Manufacturer website' });
+  const tbody = el('tbody', {}, list.map(m => {
+    const open = () => openMfrModal(m);
+    const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
+    return openRow(open, [
+      el('td', {}, el('strong', { text: m.brand })),
+      el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: m.domain }) : el('span', { class: 'muted', text: 'No website' })),
+      el('td', { class: 'num', text: m.products || 0 }),
+      el('td', { class: 'small' },
+        m.blockedUntil ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(m.blockedUntil)}` })
+          : m.discovered ? [el('span', { class: 'muted', text: 'Found automatically · ' }), confBadge(m.discovered.confidence)]
+            : el('span', { class: 'muted', text: 'Entered' })),
+      el('td', { class: 'num' }, editBtn(open)),
+    ], `${m.brand}: open details`);
+  }));
   return el('section', { class: 'card-block' },
-    el('h2', { text: 'Manufacturer websites' }),
-    el('p', { class: 'muted small', text: 'One website per brand. A product page’s “Search manufacturer site” button looks the product up there (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
-    list.length ? el('ul', { class: 'list' }, list.map(card)) : el('p', { class: 'muted', text: 'None yet.' }),
+    el('div', { class: 'section-head' },
+      el('h2', { text: `Manufacturer websites (${list.length})` }),
+      list.length > 8 ? tableFilter(tbody, 'Filter brands') : null),
+    el('p', { class: 'muted small', text: 'One website per brand. Click a row to see its details, correct the website, or delete it.' }),
+    list.length
+      ? el('div', { class: 'table-wrap' },
+        el('table', { class: 'data compact' },
+          el('thead', {}, el('tr', {},
+            el('th', { text: 'Brand' }), el('th', { text: 'Website' }), el('th', { class: 'num', text: 'Products' }), el('th', { text: 'Source' }), el('th', {}))),
+          tbody))
+      : el('p', { class: 'muted', text: 'None yet. Use Find brand websites above, import a list, or add one below.' }),
     el('form', {
       class: 'inline-form',
       onsubmit: async e => {
@@ -2058,6 +2296,58 @@ function manufacturersSection(list) {
         render();
       },
     }, brandIn, domainIn, el('button', { type: 'submit', class: 'btn' }, 'Add manufacturer')));
+}
+
+function openMfrModal(m) {
+  const domainIn = el('input', { type: 'text', value: m.domain || '', placeholder: 'manufacturer.com', 'aria-label': `Website for ${m.brand}` });
+  const searchIn = el('input', { type: 'text', value: m.searchUrl || '', placeholder: 'https://manufacturer.com/search?q={q} (optional)', 'aria-label': `Search URL for ${m.brand}` });
+  const save = async body => {
+    try {
+      await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'PUT', body });
+      notify('ok', `Saved ${m.brand}.`);
+    } catch (e) {
+      notify('error', e.message);
+      return;
+    }
+    closeRefModal();
+    render();
+  };
+  const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
+  openRefModal(m.brand, el('form', {
+    class: 'stack-form',
+    onsubmit: e => { e.preventDefault(); save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim() }); },
+  },
+  el('p', { class: 'muted small', text: `${m.products || 0} product${m.products === 1 ? '' : 's'} with this brand.` }),
+  m.discovered
+    ? el('p', { class: 'small' }, 'This website was found automatically ', confBadge(m.discovered.confidence),
+      ` on ${fmtWhen(m.discovered.at)}. If it is wrong, type the right address and press Save.`)
+    : null,
+  el('label', { class: 'field' }, el('span', { text: 'Website' }), domainIn),
+  link ? el('p', { class: 'small' }, el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: `Open ${m.domain}` })) : null,
+  el('label', { class: 'field' }, el('span', { text: 'Search URL (optional)' }), searchIn),
+  el('p', { class: 'muted small', text: 'A product page’s “Search manufacturer site” button looks the product up on this site (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
+  m.linkPattern ? el('p', { class: 'muted small' }, 'Learned product link pattern: ', el('code', { text: m.linkPattern })) : null,
+  m.blockedUntil
+    ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
+      el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
+    : null,
+  el('div', { class: 'actions' },
+    el('button', { type: 'submit', class: 'btn' }, 'Save'),
+    el('button', {
+      type: 'button', class: 'btn danger',
+      onclick: async () => {
+        if (!confirm(`Remove the ${m.brand} manufacturer website?`)) return;
+        try {
+          await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
+          notify('ok', `Removed ${m.brand}.`);
+        } catch (e) {
+          notify('error', e.message);
+        }
+        closeRefModal();
+        render();
+      },
+    }, 'Delete'))));
+  domainIn.focus();
 }
 
 async function deleteCompetitor(c) {
@@ -2083,12 +2373,34 @@ async function addCompetitor(body) {
 
 function wholesaleSection(list) {
   const nameIn = el('input', { type: 'text', name: 'name', placeholder: 'Competitor name', required: true, 'aria-label': 'New wholesale competitor name' });
+  const feedsFor = c => feedsState.list.filter(f => String(f.competitor_id) === String(c.id));
+  const open = c => {
+    const feeds = feedsFor(c);
+    openRefModal(c.name, el('div', {},
+      el('p', { class: 'muted small', text: 'Wholesale competitor. Its prices come from its saved feeds or file uploads.' }),
+      el('h3', { text: 'Feeds' }),
+      feeds.length
+        ? el('ul', { class: 'list' }, feeds.map(f => el('li', {},
+          el('span', { text: f.name }),
+          el('button', { type: 'button', class: 'btn ghost small', onclick: () => openFeedModal(f) }, 'Open feed'))))
+        : el('p', { class: 'muted', text: 'No saved feed for this competitor.' }),
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', class: 'btn danger', onclick: () => { closeRefModal(); deleteCompetitor(c); } }, 'Delete competitor'))));
+  };
   return el('section', { class: 'card-block' },
-    el('h2', { text: 'Wholesale competitors' }),
+    el('h2', { text: `Wholesale competitors (${list.length})` }),
     list.length
-      ? el('ul', { class: 'list' }, list.map(c => el('li', {},
-        el('span', { text: c.name }),
-        el('button', { type: 'button', class: 'btn danger small', onclick: () => deleteCompetitor(c) }, 'Delete'))))
+      ? el('div', { class: 'table-wrap' },
+        el('table', { class: 'data compact' },
+          el('thead', {}, el('tr', {}, el('th', { text: 'Competitor' }), el('th', { text: 'Feeds' }), el('th', {}))),
+          el('tbody', {}, list.map(c => {
+            const feeds = feedsFor(c);
+            return openRow(() => open(c), [
+              el('td', {}, el('strong', { text: c.name })),
+              el('td', { class: 'small', text: feeds.length ? feeds.map(f => f.name).join(', ') : '—' }),
+              el('td', { class: 'num' }, editBtn(() => open(c))),
+            ], `${c.name}: open details`);
+          }))))
       : el('p', { class: 'muted', text: 'None yet.' }),
     el('form', {
       class: 'inline-form',
@@ -2101,7 +2413,7 @@ function wholesaleSection(list) {
     }, nameIn, el('button', { type: 'submit', class: 'btn' }, 'Add')));
 }
 
-function websiteCard(c) {
+function websiteCard(c, inModal = false) {
   const domainIn = el('input', { type: 'text', value: c.domain || '', placeholder: 'example.com', 'aria-label': `Domain for ${c.name}` });
   const recipeIn = el('textarea', { rows: 6, spellcheck: 'false', 'aria-label': `Recipe for ${c.name}`, text: prettyRecipe(c.recipe) });
   const msg = el('span', { class: 'recipe-msg muted', role: 'status' });
@@ -2142,10 +2454,10 @@ function websiteCard(c) {
     render();
   });
 
-  return el('article', { class: 'card-block' },
+  return el('article', { class: inModal ? '' : 'card-block' },
     el('div', { class: 'section-head' },
-      el('h3', { text: c.name }),
-      el('button', { type: 'button', class: 'btn danger small', onclick: () => deleteCompetitor(c) }, 'Delete')),
+      inModal ? null : el('h3', { text: c.name }),
+      el('button', { type: 'button', class: 'btn danger small', onclick: () => { closeRefModal(); deleteCompetitor(c); } }, 'Delete')),
     el('label', { class: 'field' }, el('span', { text: 'Domain' }), domainIn),
     el('label', { class: 'field' }, el('span', { text: 'Recipe (JSON)' }), recipeIn),
     el('div', { class: 'actions' }, saveBtn, msg),
@@ -2332,11 +2644,36 @@ function siteIndexBlock(c) {
     errEl);
 }
 
+// one condensed row per retail website; domain, recipe and index/crawl controls are in the popup
+function websiteTable(list) {
+  const open = c => openRefModal(c.name, websiteCard(c, true), { wide: true });
+  const tbody = el('tbody', {}, list.map(c => {
+    const recipe = parseRecipe(c.recipe);
+    const paused = recipe.blockedUntil && Date.parse(recipe.blockedUntil) > Date.now();
+    const learned = recipe.searchUrl || recipe.priceSpot || recipe.linkPattern || recipe.method;
+    const link = c.domain ? safeUrl(/^https?:\/\//i.test(c.domain) ? c.domain : `https://${c.domain}`) : null;
+    return openRow(() => open(c), [
+      el('td', {}, el('strong', { text: c.name })),
+      el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: c.domain }) : el('span', { class: 'muted', text: 'No domain' })),
+      el('td', { class: 'small', text: learned ? 'Learned' : 'Not yet' }),
+      el('td', { class: 'small' }, paused ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(recipe.blockedUntil)}` }) : el('span', { class: 'muted', text: 'OK' })),
+      el('td', { class: 'num' }, editBtn(() => open(c))),
+    ], `${c.name}: open details`);
+  }));
+  return el('div', {},
+    list.length > 8 ? el('div', { class: 'actions' }, tableFilter(tbody, 'Filter websites')) : null,
+    el('div', { class: 'table-wrap' },
+      el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, el('th', { text: 'Website' }), el('th', { text: 'Domain' }), el('th', { text: 'Recipe' }), el('th', { text: 'Status' }), el('th', {}))),
+        tbody)));
+}
+
 function websiteSection(list) {
   const nameIn = el('input', { type: 'text', name: 'name', placeholder: 'Shop name', required: true, 'aria-label': 'New website name' });
   const domainIn = el('input', { type: 'text', name: 'domain', placeholder: 'example.com', 'aria-label': 'New website domain' });
   return el('section', { class: 'card-block' },
-    el('h2', { text: 'Websites' }),
+    el('h2', { text: `Websites (${list.length})` }),
+    el('p', { class: 'muted small', text: 'Click a row to edit the domain and recipe, index its sitemap, crawl pages or refresh prices.' }),
     el('div', { class: 'help' },
       el('p', { text: 'Recipe fields (all optional):' }),
       el('ul', {},
@@ -2346,7 +2683,7 @@ function websiteSection(list) {
         el('li', {}, el('code', { text: 'priceRegex' }), ' — regular expression with one capture group for the price; used when method is regex.')),
       el('p', { text: 'The recipe is learned automatically after a successful check, so it can usually be left empty.' })),
     list.length
-      ? list.map(websiteCard)
+      ? websiteTable(list)
       : el('p', { class: 'muted', text: 'No websites yet.' }),
     el('form', {
       class: 'inline-form',
@@ -2967,6 +3304,8 @@ const feedsState = {
   editing: new Map(),   // feed id -> draft URL while the "Change URL" form is open
   saving: new Set(),    // feed ids whose URL is being saved
   pullingAll: false,
+  open: null,           // feed id shown in the details popup
+  modal: null,          // that popup's { setBody, setTitle }
   mapping: null,        // Test & map panel: { id, feed, loading, error, headers, sample, rowCount, format, values, saved, saving }
 };
 
@@ -3116,10 +3455,50 @@ function paintFeedList() {
     host.replaceChildren(el('p', { class: 'muted', text: 'No feeds yet. Add your own feed or a wholesale competitor feed.' }));
     return;
   }
-  host.replaceChildren(el('div', { class: 'feed-grid' }, feedsState.list.map(feedCard)));
+  host.replaceChildren(el('div', { class: 'table-wrap' },
+    el('table', { class: 'data compact' },
+      el('thead', {}, el('tr', {},
+        el('th', { text: 'Feed' }), el('th', { text: 'Type' }), el('th', { text: 'Last pulled' }),
+        el('th', { text: 'Last status' }), el('th', { class: 'num', text: 'Rows' }), el('th', { text: 'Pull all' }), el('th', {}))),
+      el('tbody', {}, feedsState.list.map(feedRow)))));
+  // keep an open popup in step with the list
+  if (feedsState.open) {
+    const f = feedsState.list.find(x => String(x.id) === feedsState.open);
+    if (f && feedsState.modal) { feedsState.modal.setTitle(f.name || `Feed #${f.id}`); feedsState.modal.setBody(feedCard(f, true)); }
+    else closeRefModal();
+  }
 }
 
-function feedCard(f) {
+// one condensed row per feed; the popup has the URL, switches and all actions
+function feedRow(f) {
+  const key = String(f.id);
+  const isOwn = f.kind === 'own';
+  const pulling = feedsState.pulling.has(key);
+  const result = feedsState.results.get(key);
+  const status = f.last_status ? String(f.last_status) : '';
+  const bad = status !== '' && !feedOk(status);
+  const open = () => openFeedModal(f);
+  const pullBtn = el('button', { type: 'button', class: 'btn small', disabled: pulling, onclick: () => pullFeed(f) }, pulling ? [spinner(), ' Pulling…'] : 'Pull now');
+  return openRow(open, [
+    el('td', {}, el('strong', { text: f.name || `Feed #${f.id}` }),
+      result ? el('div', { class: `feed-result small ${result.ok ? 'ok' : 'bad'}`, role: 'status', text: result.text }) : null),
+    el('td', {}, el('span', { class: `feed-type ${isOwn ? 'own' : 'wholesale'}`, text: isOwn ? 'Our feed' : `Wholesale · ${f.competitor_name || '—'}` })),
+    el('td', { class: 'small', text: f.last_pulled_at ? fmtWhen(f.last_pulled_at) : 'Never' }),
+    el('td', { class: 'small' }, el('span', { class: `feed-status ${bad ? 'bad' : ''}`, text: status || 'Not pulled yet' })),
+    el('td', { class: 'num', text: f.last_count ?? '—' }),
+    el('td', { class: 'small', text: f.enabled ? 'Included' : 'Left out' }),
+    el('td', { class: 'num nowrap' }, pullBtn, ' ', editBtn(open)),
+  ], `${f.name}: open details`);
+}
+
+function openFeedModal(f) {
+  feedsState.open = String(f.id);
+  feedsState.modal = openRefModal(f.name || `Feed #${f.id}`, feedCard(f, true), {
+    onClose: () => { feedsState.open = null; feedsState.modal = null; },
+  });
+}
+
+function feedCard(f, inModal = false) {
   const key = String(f.id);
   const isOwn = f.kind === 'own';
   const pulling = feedsState.pulling.has(key);
@@ -3140,16 +3519,16 @@ function feedCard(f) {
   editBtn.addEventListener('click', () => {
     if (editing) feedsState.editing.delete(key); else feedsState.editing.set(key, '');
     paintFeedList();
-    if (!editing) feedsUI.listHost.querySelector(`[data-feed-url-input="${key}"]`)?.focus();
+    if (!editing) document.querySelector(`[data-feed-url-input="${key}"]`)?.focus();
   });
   const mapBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Test & map');
-  mapBtn.addEventListener('click', () => openMapping(f));
+  mapBtn.addEventListener('click', () => { closeRefModal(); openMapping(f); });
   const delBtn = el('button', { type: 'button', class: 'btn danger small' }, 'Delete');
   delBtn.addEventListener('click', () => deleteFeed(f));
 
-  return el('article', { class: 'card-block feed-card' },
+  return el('article', { class: inModal ? 'feed-card' : 'card-block feed-card' },
     el('div', { class: 'section-head' },
-      el('h3', { text: f.name || `Feed #${f.id}` }),
+      inModal ? null : el('h3', { text: f.name || `Feed #${f.id}` }),
       el('span', { class: `feed-type ${isOwn ? 'own' : 'wholesale'}`, text: isOwn ? 'Our feed' : 'Wholesale' })),
     el('p', { class: 'muted small', text: isOwn ? 'Our own catalogue' : `Competitor: ${f.competitor_name || '—'}` }),
     el('div', { class: 'feed-url-row' },
