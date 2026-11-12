@@ -174,6 +174,9 @@ const state = {
     includeNoPrice: false,
     sort: { key: 'name', dir: 1 },
     products: [],
+    columns: [],       // custom columns: [{ id, label }]
+    visible: null,     // visible column keys (saved on the server); null = defaults
+    visibleLoaded: false,
     req: 0,
   },
   upload: {
@@ -293,16 +296,33 @@ const DASH_COLS = [
     },
   },
   {
-    key: 'name', label: 'Product', num: false,
-    get: p => (p.name || '').toLowerCase(),
+    key: 'name', label: 'SKU / Description', num: false,
+    get: p => `${p.sku || '\uffff'} ${p.name || ''}`.toLowerCase(),
     cell: p => el('td', {},
-      el('a', { href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`, text: p.name || `#${p.id}` }),
+      el('a', { class: 'sku-line', href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}` },
+        el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
+        el('span', { class: 'sku-desc', text: p.name || '' })),
       p.brand ? el('button', {
         type: 'button',
         class: 'linkish muted small',
         title: `Show only ${p.brand}`,
         onclick: e => { e.stopPropagation(); setBrand(p.brand.trim()); },
       }, p.brand) : null),
+  },
+  {
+    key: 'brand', label: 'Brand', num: false, def: false,
+    get: p => (p.brand || '').toLowerCase(),
+    cell: p => el('td', { text: p.brand || '—' }),
+  },
+  {
+    key: 'ean', label: 'EAN', num: false, def: false,
+    get: p => p.ean || '',
+    cell: p => el('td', { class: 'mono', text: p.ean || '—' }),
+  },
+  {
+    key: 'mpn', label: 'MPN', num: false, def: false,
+    get: p => (p.mpn || '').toLowerCase(),
+    cell: p => el('td', { class: 'mono', text: p.mpn || '—' }),
   },
   {
     key: 'own', label: 'Our price', num: true,
@@ -329,7 +349,180 @@ const DASH_COLS = [
     get: p => p.wholesale?.medianRest,
     cell: p => medianCell(p.wholesale),
   },
+  {
+    key: 'equiv', label: 'Equivalents', num: true,
+    get: p => p.equiv?.count || null,
+    cell: p => {
+      const e = p.equiv;
+      if (!e) return el('td', { class: 'num muted', text: '—' });
+      const best = [e.ownLow, e.webLow, e.wholesaleLow].filter(v => v !== null && v !== undefined);
+      const low = best.length ? Math.min(...best) : null;
+      const cheaper = low !== null && p.own !== null && p.own !== undefined && low < p.own;
+      return el('td', { class: 'num', title: 'Lowest price on any linked equivalent today (ours, web or wholesale)' },
+        el('span', { class: 'small', text: `${e.count} linked` }),
+        low !== null ? el('div', { class: `price ${cheaper ? 'bad' : ''}`, text: `from ${money(low)}` }) : null);
+    },
+  },
+  {
+    key: 'eqOwn', label: 'Equiv. our price', num: true, def: false,
+    get: p => p.equiv?.ownLow,
+    cell: p => el('td', { class: 'num', text: money(p.equiv?.ownLow) }),
+  },
+  {
+    key: 'eqWeb', label: 'Equiv. web lowest', num: true, def: false,
+    get: p => p.equiv?.webLow,
+    cell: p => el('td', { class: 'num', text: money(p.equiv?.webLow) }),
+  },
+  {
+    key: 'eqWl', label: 'Equiv. wholesale lowest', num: true, def: false,
+    get: p => p.equiv?.wholesaleLow,
+    cell: p => el('td', { class: 'num', text: money(p.equiv?.wholesaleLow) }),
+  },
 ];
+
+// built-in columns plus the user's custom columns (key c:<id>)
+function allCols() {
+  return DASH_COLS.concat(state.dash.columns.map(c => ({
+    key: `c:${c.id}`, label: c.label, num: false, custom: c,
+    get: p => (p.custom?.[c.id] || '').toLowerCase(),
+    cell: p => customCell(p, c),
+  })));
+}
+
+function visibleCols() {
+  const s = state.dash;
+  const cols = allCols();
+  const shown = s.visible
+    ? cols.filter(c => s.visible.includes(c.key))
+    : cols.filter(c => c.def !== false);
+  return shown.length ? shown : cols.filter(c => c.key === 'name');
+}
+
+async function loadColumnSetting() {
+  const s = state.dash;
+  if (s.visibleLoaded) return;
+  try {
+    const r = await api('/api/settings/dash_columns');
+    if (Array.isArray(r.value)) s.visible = r.value;
+    s.visibleLoaded = true;
+    if (dashUI) renderDashTable();
+  } catch (e) {
+    notify('error', `Column settings: ${e.message}`);
+  }
+}
+
+async function saveVisible(keys) {
+  state.dash.visible = keys;
+  renderDashTable();
+  try {
+    await api('/api/settings/dash_columns', { method: 'PUT', body: { value: keys } });
+  } catch (e) {
+    notify('error', `Could not save columns: ${e.message}`);
+  }
+}
+
+const currentVisibleKeys = () => visibleCols().map(c => c.key);
+
+// a custom column cell: click to type a value, Enter or leaving the box saves
+function customCell(p, col) {
+  const td = el('td', { class: 'custom-cell' });
+  const show = () => {
+    const v = p.custom?.[col.id] || '';
+    td.replaceChildren(el('button', {
+      type: 'button',
+      class: `cell-edit ${v ? '' : 'muted'}`,
+      title: `Edit ${col.label}`,
+      onclick: e => { e.stopPropagation(); edit(); },
+    }, v || '+'));
+  };
+  const edit = () => {
+    const input = el('input', { type: 'text', value: p.custom?.[col.id] || '', 'aria-label': `${col.label} for ${p.sku || p.name || p.id}` });
+    let done = false;
+    const save = async () => {
+      if (done) return;
+      done = true;
+      const value = input.value.trim();
+      if (value === (p.custom?.[col.id] || '')) { show(); return; }
+      input.disabled = true;
+      try {
+        const r = await api(`/api/products/${encodeURIComponent(p.id)}/custom/${encodeURIComponent(col.id)}`, {
+          method: 'PUT', body: { value },
+        });
+        p.custom = { ...(p.custom || {}) };
+        if (r.value === null || r.value === undefined) delete p.custom[col.id];
+        else p.custom[col.id] = r.value;
+      } catch (ex) {
+        notify('error', ex.message);
+      }
+      show();
+    };
+    input.addEventListener('click', e => e.stopPropagation());
+    input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (e.key === 'Escape') { done = true; show(); }
+    });
+    input.addEventListener('blur', save);
+    td.replaceChildren(input);
+    input.focus();
+    input.select();
+  };
+  show();
+  return td;
+}
+
+// "Columns" menu: show/hide any column, add or remove custom columns
+function columnPicker() {
+  const s = state.dash;
+  const shown = new Set(currentVisibleKeys());
+  const toggle = (key, on) => {
+    const next = new Set(currentVisibleKeys());
+    if (on) next.add(key); else next.delete(key);
+    saveVisible(allCols().map(c => c.key).filter(k => next.has(k)));
+  };
+  const nameIn = el('input', { type: 'text', placeholder: 'New column name', maxlength: 60, 'aria-label': 'New column name' });
+  const addForm = el('form', {
+    class: 'inline-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      const label = nameIn.value.trim();
+      if (!label) return;
+      try {
+        const r = await api('/api/columns', { method: 'POST', body: { label } });
+        s.columns = s.columns.concat([{ id: r.id, label: r.label }]);
+        await saveVisible(currentVisibleKeys().concat([`c:${r.id}`]));
+        notify('ok', `Added column “${r.label}”. Click a cell in it to fill it in.`);
+      } catch (ex) {
+        notify('error', ex.message);
+      }
+    },
+  }, nameIn, el('button', { type: 'submit', class: 'btn small' }, 'Add column'));
+
+  const removeCustom = async col => {
+    if (!confirm(`Delete the column “${col.label}” and everything typed in it?`)) return;
+    try {
+      await api(`/api/columns/${encodeURIComponent(col.id)}`, { method: 'DELETE' });
+      s.columns = s.columns.filter(c => c.id !== col.id);
+      await saveVisible(currentVisibleKeys().filter(k => k !== `c:${col.id}`));
+    } catch (ex) {
+      notify('error', ex.message);
+    }
+  };
+
+  return el('details', { class: 'col-picker', open: !!dashUI?.pickerOpen, ontoggle: e => { if (dashUI) dashUI.pickerOpen = e.currentTarget.open; } },
+    el('summary', { class: 'btn ghost small', text: 'Columns' }),
+    el('div', { class: 'col-panel' },
+      el('ul', { class: 'col-list' }, allCols().map(c => el('li', {},
+        el('label', { class: 'check' },
+          el('input', { type: 'checkbox', checked: shown.has(c.key), onchange: e => toggle(c.key, e.target.checked) }),
+          ' ', c.label),
+        c.custom ? el('button', {
+          type: 'button', class: 'icon', 'aria-label': `Delete column ${c.label}`, title: 'Delete column',
+          onclick: () => removeCustom(c.custom),
+        }, '×') : null))),
+      addForm,
+      el('button', { type: 'button', class: 'linkish muted small', onclick: () => saveVisible(allCols().filter(c => c.def !== false).map(c => c.key)) }, 'Reset to default')));
+}
 
 function priceCell(group, own, undercut) {
   const low = group?.low;
@@ -393,9 +586,11 @@ function viewDashboard() {
   const cards = el('section', { class: 'cards', 'aria-label': 'Summary' });
   const table = el('div', { class: 'table-wrap' });
   const bulk = el('section', { class: 'card-block bulk', 'aria-label': 'Bulk website price pull' });
-  dashUI = { cards, table, brandSelect, bulk };
+  const picker = el('div', { class: 'col-picker-wrap' });
+  dashUI = { cards, table, brandSelect, bulk, picker, pickerOpen: false };
   paintBrandSelect();
   loadBrands();
+  loadColumnSetting();
 
   const root = el('div', {},
     el('h1', { text: 'Dashboard' }),
@@ -416,6 +611,7 @@ function viewDashboard() {
         ' Include products without our price')),
     cards,
     bulk,
+    picker,
     table);
 
   loadDashboard();
@@ -431,6 +627,7 @@ async function loadDashboard() {
     }));
     if (seq !== s.req || !dashUI) return;
     s.products = data.products || [];
+    s.columns = data.columns || [];
     renderDashSummary();
     renderDashTable();
   } catch (e) {
@@ -597,7 +794,7 @@ function renderDashSummary() {
 
 function sortRows(rows) {
   const { key, dir } = state.dash.sort;
-  const col = DASH_COLS.find(c => c.key === key);
+  const col = allCols().find(c => c.key === key) || DASH_COLS.find(c => c.key === 'name');
   return rows.slice().sort((a, b) => {
     const va = col.get(a);
     const vb = col.get(b);
@@ -620,8 +817,9 @@ function renderDashTable() {
   let rows = s.products;
   if (s.onlyUndercut) rows = rows.filter(p => p.webUndercut || p.wholesaleUndercut);
   rows = sortRows(rows);
+  const cols = visibleCols();
 
-  const head = el('tr', {}, DASH_COLS.map(c => {
+  const head = el('tr', {}, cols.map(c => {
     const active = s.sort.key === c.key;
     return el('th', {
       class: c.num ? 'num' : '',
@@ -642,10 +840,12 @@ function renderDashTable() {
     ? rows.map(p => el('tr', {
       class: 'clickable',
       tabindex: '0',
-      onclick: e => { if (!e.target.closest('a')) goProduct(p); },
-      onkeydown: e => { if (e.key === 'Enter') goProduct(p); },
-    }, DASH_COLS.map(c => c.cell(p))))
-    : [el('tr', {}, el('td', { colspan: DASH_COLS.length, class: 'empty', text: 'No products match.' }))];
+      onclick: e => { if (!e.target.closest('a, button, input')) goProduct(p); },
+      onkeydown: e => { if (e.key === 'Enter' && e.target === e.currentTarget) goProduct(p); },
+    }, cols.map(c => c.cell(p))))
+    : [el('tr', {}, el('td', { colspan: cols.length, class: 'empty', text: 'No products match.' }))];
+
+  dashUI.picker.replaceChildren(columnPicker());
 
   dashUI.table.replaceChildren(
     el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)));
@@ -781,7 +981,15 @@ async function viewProduct(match, params) {
         el('div', { class: 'muted small', text: `Our price on ${day}` }),
         el('div', { class: 'big', text: hasOwn ? money(ownPrice) : 'No price' }))),
 
-    productDetails(id, product),
+    productDetails(id, product, data),
+
+    equivalentsSection(id, product, data, {
+      own: hasOwn ? ownPrice : null,
+      webLow: lowestOf(webRows.map(r => r.entry?.price)),
+      wholesaleLow: lowestOf(wlRows.map(r => r.entry?.price)),
+    }),
+
+    customFieldsSection(id, data),
 
     el('section', { class: 'card-block' },
       el('div', { class: 'section-head' },
@@ -1357,13 +1565,75 @@ function prettyRecipe(recipe) {
 }
 
 async function viewCompetitors() {
-  const list = await api('/api/competitors');
+  const [list, mfrs] = await Promise.all([api('/api/competitors'), api('/api/manufacturers')]);
   const wholesale = list.filter(c => c.kind === 'wholesale');
   const web = list.filter(c => c.kind === 'web');
   return el('div', {},
     el('h1', { text: 'Competitors' }),
     wholesaleSection(wholesale),
-    websiteSection(web));
+    websiteSection(web),
+    manufacturersSection(mfrs.manufacturers || []));
+}
+
+// manufacturer websites, one per brand, used by "Search manufacturer site" on a product
+function manufacturersSection(list) {
+  const card = m => {
+    const domainIn = el('input', { type: 'text', value: m.domain || '', placeholder: 'manufacturer.com', 'aria-label': `Website for ${m.brand}` });
+    const searchIn = el('input', { type: 'text', value: m.searchUrl || '', placeholder: 'https://manufacturer.com/search?q={q} (optional)', 'aria-label': `Search URL for ${m.brand}` });
+    const save = async body => {
+      try {
+        await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'PUT', body });
+        notify('ok', `Saved ${m.brand}.`);
+      } catch (e) {
+        notify('error', e.message);
+      }
+      render();
+    };
+    return el('li', { class: 'mfr-row' },
+      el('div', { class: 'mfr-head' },
+        el('strong', { text: m.brand }),
+        el('span', { class: 'muted small', text: ` ${m.products || 0} product${m.products === 1 ? '' : 's'}` })),
+      el('div', { class: 'inline-form' },
+        domainIn, searchIn,
+        el('button', { type: 'button', class: 'btn small', onclick: () => save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim() }) }, 'Save'),
+        el('button', {
+          type: 'button', class: 'btn danger small',
+          onclick: async () => {
+            if (!confirm(`Remove the ${m.brand} manufacturer website?`)) return;
+            try {
+              await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'DELETE' });
+            } catch (e) {
+              notify('error', e.message);
+            }
+            render();
+          },
+        }, 'Delete')),
+      m.blockedUntil
+        ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
+          el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
+        : null);
+  };
+  const brandIn = el('input', { type: 'text', placeholder: 'Brand (as on your products)', 'aria-label': 'Brand' });
+  const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': 'Manufacturer website' });
+  return el('section', { class: 'card-block' },
+    el('h2', { text: 'Manufacturer websites' }),
+    el('p', { class: 'muted small', text: 'One website per brand. A product page’s “Search manufacturer site” button looks the product up there (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
+    list.length ? el('ul', { class: 'list' }, list.map(card)) : el('p', { class: 'muted', text: 'None yet.' }),
+    el('form', {
+      class: 'inline-form',
+      onsubmit: async e => {
+        e.preventDefault();
+        const brand = brandIn.value.trim(), domain = domainIn.value.trim();
+        if (!brand || !domain) { notify('error', 'Enter a brand and a website.'); return; }
+        try {
+          await api('/api/manufacturers', { method: 'POST', body: { brand, domain } });
+          notify('ok', `Added ${brand}.`);
+        } catch (ex) {
+          notify('error', ex.message);
+        }
+        render();
+      },
+    }, brandIn, domainIn, el('button', { type: 'submit', class: 'btn' }, 'Add manufacturer')));
 }
 
 async function deleteCompetitor(c) {
@@ -1907,6 +2177,212 @@ function viewAdd() {
     panels.bulk);
 }
 
+const lowestOf = arr => {
+  const v = arr.filter(x => x !== null && x !== undefined);
+  return v.length ? Math.min(...v) : null;
+};
+
+// "SKU  description" line used in product lists
+const skuLine = p => el('span', { class: 'sku-line' },
+  el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
+  el('span', { class: 'sku-desc', text: p.name || '' }));
+
+/* ==========================================================================
+   Equivalent products (linked as interchangeable; prices shown together)
+   ========================================================================== */
+
+function equivalentsSection(id, product, data, mine) {
+  const day = data.day || todayStr();
+  const list = data.equivalents || [];
+  const linked = new Set(list.map(e => String(e.id)));
+  const priceTd = (v, ref) => {
+    if (v === null || v === undefined) return el('td', { class: 'num muted', text: '—' });
+    const tone = ref !== null && ref !== undefined && v < ref ? 'bad' : '';
+    return el('td', { class: 'num' }, el('span', { class: `price ${tone}`, text: money(v) }));
+  };
+  // our own row first so the equivalents can be compared against it
+  const rows = [
+    el('tr', { class: 'this-row' },
+      el('td', {}, skuLine({ ...product, id }), el('div', { class: 'muted small', text: 'This product' })),
+      el('td', { text: product.brand || '—' }),
+      priceTd(mine.own), priceTd(mine.webLow), priceTd(mine.wholesaleLow),
+      el('td', {})),
+    ...list.map(e => el('tr', {},
+      el('td', {}, el('a', { href: `#/product/${encodeURIComponent(e.id)}?day=${day}` }, skuLine(e))),
+      el('td', { text: e.brand || '—' }),
+      priceTd(e.own, mine.own), priceTd(e.webLow, mine.own), priceTd(e.wholesaleLow, mine.own),
+      el('td', { class: 'num' }, el('button', {
+        type: 'button', class: 'btn danger small',
+        onclick: async ev => {
+          ev.currentTarget.disabled = true;
+          try {
+            await api(`/api/products/${encodeURIComponent(id)}/equivalents/${encodeURIComponent(e.id)}`, { method: 'DELETE' });
+            notify('ok', `Unlinked ${e.sku || e.name || e.id}.`);
+          } catch (ex) {
+            notify('error', ex.message);
+          }
+          render();
+        },
+      }, 'Unlink')))),
+  ];
+
+  const results = el('ul', { class: 'pick-list', 'aria-label': 'Matching products' });
+  let seq = 0;
+  const search = debounce(async q => {
+    const mySeq = ++seq;
+    if (!q) { results.replaceChildren(); return; }
+    try {
+      const r = await api('/api/products?' + qs({ q }));
+      if (mySeq !== seq) return;
+      const hits = (r.products || []).filter(p => String(p.id) !== String(id) && !linked.has(String(p.id)));
+      results.replaceChildren(...(hits.length
+        ? hits.map(p => el('li', {}, el('button', {
+          type: 'button', class: 'pick',
+          onclick: async ev => {
+            ev.currentTarget.disabled = true;
+            try {
+              await api(`/api/products/${encodeURIComponent(id)}/equivalents`, { method: 'POST', body: { product_id: p.id } });
+              notify('ok', `Linked ${p.sku || p.name || p.id} as an equivalent.`);
+            } catch (ex) {
+              notify('error', ex.message);
+            }
+            render();
+          },
+        }, skuLine(p), p.brand ? el('span', { class: 'muted small', text: ` · ${p.brand}` }) : null)))
+        : [el('li', { class: 'muted small', text: 'No other products match.' })]));
+    } catch (ex) {
+      notify('error', ex.message);
+    }
+  }, 250);
+  const findIn = el('input', {
+    type: 'search', placeholder: 'Search SKU, description, MPN, EAN…', 'aria-label': 'Find an equivalent product',
+    oninput: e => search(e.target.value.trim()),
+  });
+
+  return el('section', { class: 'card-block' },
+    el('h2', { text: 'Equivalent products' }),
+    el('p', { class: 'muted small', text: 'Products linked here are interchangeable. Linking two products that are already in different groups joins the groups. Prices are for ' + day + '; red means cheaper than our price for this product.' }),
+    list.length
+      ? dataTable(['Product', 'Brand', 'Our price', 'Web lowest', 'Wholesale lowest', ''], rows)
+      : el('p', { class: 'muted', text: 'No equivalents linked yet.' }),
+    el('label', { class: 'field' }, el('span', { text: 'Link an equivalent' }), findIn),
+    results);
+}
+
+/* ==========================================================================
+   Custom columns on the product page
+   ========================================================================== */
+
+function customFieldsSection(id, data) {
+  const cols = data.columns || [];
+  const values = data.custom || {};
+  return el('section', { class: 'card-block' },
+    el('h2', { text: 'Custom columns' }),
+    cols.length
+      ? el('div', { class: 'custom-grid' }, cols.map(c => {
+        const input = el('input', { type: 'text', value: values[c.id] || '', 'aria-label': c.label, maxlength: 1000 });
+        let last = values[c.id] || '';
+        input.addEventListener('change', async () => {
+          const value = input.value.trim();
+          if (value === last) return;
+          try {
+            await api(`/api/products/${encodeURIComponent(id)}/custom/${encodeURIComponent(c.id)}`, { method: 'PUT', body: { value } });
+            last = value;
+            notify('ok', `Saved ${c.label}.`);
+          } catch (ex) {
+            notify('error', ex.message);
+          }
+        });
+        return el('label', { class: 'field' }, el('span', { text: c.label }), input);
+      }))
+      : el('p', { class: 'muted', text: 'No custom columns yet. Add one from the Columns menu on the dashboard.' }));
+}
+
+/* ==========================================================================
+   Manufacturer website lookup (on the product page)
+   ========================================================================== */
+
+function manufacturerBlock(id, product, data) {
+  const brand = (product.brand || '').trim();
+  const mfr = data.manufacturer;
+  const box = el('div', { class: 'mfr-box' });
+  if (!brand) {
+    box.append(el('p', { class: 'muted small', text: 'Set a brand (Edit details below) to look this product up on its manufacturer’s website.' }));
+    return box;
+  }
+  if (!mfr || !mfr.domain) {
+    const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': `Manufacturer website for ${brand}` });
+    box.append(
+      el('p', { class: 'small', text: `No manufacturer website saved for ${brand}. Add it once and every ${brand} product can use it.` }),
+      el('form', {
+        class: 'inline-form',
+        onsubmit: async e => {
+          e.preventDefault();
+          const domain = domainIn.value.trim();
+          if (!domain) return;
+          try {
+            if (mfr) await api(`/api/manufacturers/${encodeURIComponent(mfr.id)}`, { method: 'PUT', body: { domain } });
+            else await api('/api/manufacturers', { method: 'POST', body: { brand, domain } });
+            notify('ok', `Saved ${domain} as the ${brand} website.`);
+          } catch (ex) {
+            notify('error', ex.message);
+          }
+          render();
+        },
+      }, domainIn, el('button', { type: 'submit', class: 'btn small' }, 'Save website')));
+    return box;
+  }
+
+  const overwrite = el('input', { type: 'checkbox' });
+  const urlIn = el('input', { type: 'url', placeholder: `https://${mfr.domain.replace(/^https?:\/\//, '')}/…`, 'aria-label': 'Product page link on the manufacturer website' });
+  const run = async (btn, url) => {
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.replaceChildren(spinner(), ' Searching…');
+    try {
+      const r = await api(`/api/products/${encodeURIComponent(id)}/manufacturer`, {
+        method: 'POST', body: { overwrite: overwrite.checked, url: url || undefined },
+      });
+      notify('ok', r.filled && r.filled.length
+        ? `Saved details from ${hostOf(r.url)}: ${r.filled.join(', ')}.`
+        : `Found the page on ${hostOf(r.url)}; nothing new to add${overwrite.checked ? '' : ' (tick “Replace existing details” to overwrite)'}.`);
+      render();
+    } catch (ex) {
+      notify('error', ex.message, ex.details);
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  };
+  const searchBtn = el('button', { type: 'button', class: 'btn' }, 'Search manufacturer site');
+  searchBtn.addEventListener('click', () => run(searchBtn));
+  const readBtn = el('button', { type: 'button', class: 'btn small' }, 'Read this page');
+  readBtn.addEventListener('click', () => {
+    const u = urlIn.value.trim();
+    if (!u) { notify('error', 'Paste the product page link first.'); return; }
+    run(readBtn, u);
+  });
+  const page = data.manufacturerPage;
+  const pageUrl = safeUrl(page?.url);
+  box.append(...[
+    el('h2', { text: 'Manufacturer details' }),
+    el('p', { class: 'muted small' },
+      `${brand}: ${mfr.domain}`,
+      pageUrl ? el('span', {}, ' · page found: ', el('a', { href: pageUrl, target: '_blank', rel: 'noopener noreferrer', text: hostOf(pageUrl) }),
+        page.checked_at ? ` (${fmtWhen(page.checked_at)})` : '') : null),
+    mfr.blockedUntil
+      ? el('p', { class: 'recipe-msg bad', text: `The site asked us to back off; paused until ${fmtWhen(mfr.blockedUntil)}. Clear the pause on the Competitors page.` })
+      : null,
+    el('div', { class: 'actions' },
+      searchBtn,
+      el('label', { class: 'check' }, overwrite, ' Replace existing details')),
+    el('details', { class: 'edit' },
+      el('summary', { text: 'Have the product page link?' }),
+      el('div', { class: 'inline-form' }, urlIn, readBtn)),
+    el('p', { class: 'muted small', text: 'Searches by MPN, then SKU. Follows the site’s robots.txt, waits between requests and stops if the site says to back off. Blank fields are filled; existing details are kept unless you tick Replace.' }),
+  ].filter(Boolean));
+  return box;
+}
+
 /* ==========================================================================
    Product details (image, description, specs, edit, re-lookup)
    ========================================================================== */
@@ -1917,7 +2393,7 @@ function specValue(v) {
   return String(v);
 }
 
-function productDetails(id, product) {
+function productDetails(id, product, data = {}) {
   const img = safeUrl(product.image);
   const src = safeUrl(product.source_url);
   const specs = product.specs && typeof product.specs === 'object' && !Array.isArray(product.specs)
@@ -1979,6 +2455,7 @@ function productDetails(id, product) {
           src ? el('span', {}, 'Source: ', el('a', { href: src, target: '_blank', rel: 'noopener noreferrer', text: hostOf(src) }), ' · ') : null,
           product.enriched_at ? `Details enriched ${fmtWhen(product.enriched_at)}` : 'Not enriched yet'),
         el('div', { class: 'actions' }, relookBtn))),
+    manufacturerBlock(id, product, data),
     el('h2', { text: 'Specs' }),
     specs.length
       ? el('div', { class: 'table-wrap' },
