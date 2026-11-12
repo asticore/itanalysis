@@ -11,6 +11,7 @@ Price comparison dashboard. Cloudflare Worker + static assets + D1.
 - Where the price sits on a site's pages (JSON-LD, `<meta product:price:amount>`, `itemprop="price"`, a `data-price` attribute or a CSS class) is saved on the competitor recipe as `priceSpot` and read first next time.
 
 - Nothing is fetched on a schedule: there is no cron trigger. Feeds, website prices and manufacturer pages are only fetched when someone presses a button.
+- Nothing crawls on its own after a click either: every bulk button (website prices, manufacturer index, find brand websites, site crawl / refresh) runs one small, paced batch and then stops. Press it again for the next batch.
 - A page is only saved as a product's page when it is a single product page: search results, categories, brand pages and "featured" / "specials" listings are refused (by URL and by page content), and the page must carry product signals (Product structured data, `og:type` product, or our identifier in the URL) plus our SKU / MPN / EAN.
 - References page: tabs for manufacturers' websites (bulk import + bulk index), competitors / our feed (saved feeds, uploads, wholesale competitors) and retail website feeds (bulk import, sitemap index and crawl).
 
