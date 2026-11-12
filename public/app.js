@@ -2199,6 +2199,7 @@ function tableFilter(tbody, placeholder) {
   input.addEventListener('input', () => {
     const q = input.value.trim().toLowerCase();
     for (const tr of tbody.rows) tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q);
+    tbody.dispatchEvent(new Event('filterchange'));
   });
   return input;
 }
@@ -2404,30 +2405,38 @@ function mfrTriedModal(r) {
 function manufacturersSection(list) {
   const brandIn = el('input', { type: 'text', placeholder: 'Brand (as on your products)', 'aria-label': 'Brand' });
   const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': 'Manufacturer website' });
-  const tbody = el('tbody', {}, list.map(m => {
+  const tbody = el('tbody', {});
+  const bulk = bulkSiteTools('manufacturer', tbody);
+  tbody.replaceChildren(...list.map(m => {
     const open = () => openMfrModal(m);
     const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
-    return openRow(open, [
+    const ex = bulk.add(m, null);
+    const tr = openRow(open, [
+      ex.checkTd,
       el('td', {}, el('strong', { text: m.brand })),
       el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: m.domain }) : el('span', { class: 'muted', text: 'No website' })),
       el('td', { class: 'num', text: m.products || 0 }),
+      ex.statusTd,
       el('td', { class: 'small' },
         m.blockedUntil ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(m.blockedUntil)}` })
           : m.discovered ? [el('span', { class: 'muted', text: 'Found automatically · ' }), confBadge(m.discovered.confidence)]
             : el('span', { class: 'muted', text: 'Entered' })),
       el('td', { class: 'num' }, editBtn(open)),
     ], `${m.brand}: open details`);
+    bulk.rows.get(m.id).tr = tr;
+    return tr;
   }));
   return el('section', { class: 'card-block' },
     el('div', { class: 'section-head' },
       el('h2', { text: `Manufacturer websites (${list.length})` }),
       list.length > 8 ? tableFilter(tbody, 'Filter brands') : null),
-    el('p', { class: 'muted small', text: 'One website per brand. Click a row to see its details, correct the website, or delete it.' }),
+    el('p', { class: 'muted small', text: 'One website per brand. Click a row to see its details, work out its recipe, index its sitemap, correct the website, or delete it.' }),
+    list.length ? bulk.bar() : null,
     list.length
       ? el('div', { class: 'table-wrap' },
         el('table', { class: 'data compact' },
           el('thead', {}, el('tr', {},
-            el('th', { text: 'Brand' }), el('th', { text: 'Website' }), el('th', { class: 'num', text: 'Products' }), el('th', { text: 'Source' }), el('th', {}))),
+            el('th', {}, bulk.headCheck), el('th', { text: 'Brand' }), el('th', { text: 'Website' }), el('th', { class: 'num', text: 'Products' }), el('th', { text: 'Structure / sitemap' }), el('th', { text: 'Source' }), el('th', {}))),
           tbody))
       : el('p', { class: 'muted', text: 'None yet. Use Find brand websites above, import a list, or add one below.' }),
     el('form', {
@@ -2477,6 +2486,7 @@ function openMfrModal(m) {
   el('p', { class: 'muted small', text: 'A product page’s “Search manufacturer site” button looks the product up on this site (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
   m.linkPattern ? el('p', { class: 'muted small' }, 'Learned product link pattern: ', el('code', { text: m.linkPattern })) : null,
   m.domain ? structureBlock('manufacturer', m.id, m.brand, { structure: m.structure }) : null,
+  m.domain ? siteIndexBlock({ ...m, name: m.brand }, 'manufacturer') : null,
   m.blockedUntil
     ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
       el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
@@ -2689,7 +2699,8 @@ function commonPatternSection() {
 }
 
 // Sitemap index and page crawl controls for one website.
-function siteIndexBlock(c) {
+function siteIndexBlock(c, kind = 'retail') {
+  const mfr = kind === 'manufacturer';
   const statusEl = el('div', { class: 'muted small', role: 'status', text: 'Loading index status…' });
   const resultEl = el('div', { class: 'muted small', role: 'status' });
   const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
@@ -2704,8 +2715,9 @@ function siteIndexBlock(c) {
   const styleEl = el('div', { class: 'muted small' });
   const verdictEl = el('div', { class: 'muted small', role: 'status' });
   const pagesBtn = el('button', { type: 'button', class: 'btn small' }, 'View pages');
-  const base = `/api/sites/${encodeURIComponent(c.id)}`;
+  const base = `${mfr ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(c.id)}`;
   const BATCH = 15;
+  const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts };   // manufacturers have no status endpoint
 
   let running = null;   // 'index' | 'crawl' | 'refresh' | null
   let remaining = { crawl: null, refresh: null };   // what the last batch said is left, shown on the buttons
@@ -2750,6 +2762,14 @@ function siteIndexBlock(c) {
   }
 
   async function refresh() {
+    if (mfr) {
+      statusEl.textContent = mfrState.pages == null ? 'Sitemap not indexed yet.' : `${fmt(mfrState.pages)} pages stored`;
+      if (mfrState.note) {
+        verdictEl.textContent = mfrState.note;
+        verdictEl.className = mfrState.lists === false ? 'recipe-msg bad' : 'muted small';
+      }
+      return;
+    }
     try {
       const s = await api(base);
       let text = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
@@ -2826,6 +2846,8 @@ function siteIndexBlock(c) {
       resultEl.textContent = `Stored ${fmt(r.pages)} page URLs (${fmt(r.productLike)} look like products) from ${fmt(r.sitemaps)} sitemaps` +
         (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '. Nothing else was fetched.' +
         (r.note ? ` ${r.note}` : '');
+      if (r.blocked) { applyPause(r.until); resultEl.textContent = 'The site asked us to back off, so nothing more was fetched.'; }
+      else if (mfr) { mfrState.pages = r.pages; mfrState.note = r.note; mfrState.lists = r.listsProducts; }
     } catch (e) {
       showError(e);
     } finally {
@@ -2834,7 +2856,7 @@ function siteIndexBlock(c) {
     }
   });
 
-  pagesBtn.addEventListener('click', () => openRefModal(`${c.name}: indexed pages`, sitePagesView(c), { wide: true }));
+  pagesBtn.addEventListener('click', () => openRefModal(`${c.name}: indexed pages`, sitePagesView(c, kind), { wide: true }));
   crawlBtn.addEventListener('click', () => { if (!running) runBatch('crawl'); });
   refreshBtn.addEventListener('click', () => { if (!running) runBatch('refresh'); });
 
@@ -2842,7 +2864,7 @@ function siteIndexBlock(c) {
     clearBtn.disabled = true;
     errEl.textContent = '';
     try {
-      await api(`${base}/unblock`, { method: 'POST' });
+      await (mfr ? api(base, { method: 'PUT', body: { unblock: true } }) : api(`${base}/unblock`, { method: 'POST' }));
       pause = null; paintPause();
       await refresh();
     } catch (e) {
@@ -2860,19 +2882,19 @@ function siteIndexBlock(c) {
     el('p', { class: 'muted small', text: 'Index reads only the site\'s sitemap (robots.txt and the sitemap files, nothing else) and stores every page URL. Price lookups search these stored URLs first, before the live site. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
     statusEl,
     verdictEl,
-    styleEl,
+    mfr ? null : styleEl,
     pauseEl,
-    el('div', { class: 'actions' }, indexBtn, pagesBtn, crawlBtn, refreshBtn),
-    el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
-    allLabel,
+    el('div', { class: 'actions' }, indexBtn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn),
+    mfr ? null : el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
+    mfr ? null : allLabel,
     resultEl,
     errEl);
 }
 
 // table of every stored page for one website: search box, 100 per page (reads the database only)
-function sitePagesView(c) {
+function sitePagesView(c, kind = 'retail') {
   const PAGE = 100;
-  const base = `/api/sites/${encodeURIComponent(c.id)}/pages`;
+  const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(c.id)}/pages`;
   let offset = 0;
   let q = '';
   const qIn = el('input', { type: 'search', placeholder: 'Search URL, name, SKU (Enter)', 'aria-label': 'Search indexed pages' });
@@ -2975,27 +2997,171 @@ function discoverView(existingList) {
   ];
 }
 
+
+// ---------- bulk "Work out recipe" and "Index sitemap" for many websites (retail and manufacturers) ----------
+// One press = one small batch of sites, one site at a time with a pause between them, then it stops and says how
+// many are left. Sites already done are skipped unless "Do again" is ticked. Nothing here ever runs by itself.
+const BULK_BATCH = { recipe: 5, index: 3 };
+const BULK_GAP_MS = 1500;
+
+function siteState(kind, x) {
+  const r = kind === 'manufacturer'
+    ? { structure: x.structure, indexedAt: x.indexedAt, pageCount: x.pageCount, blockedUntil: x.blockedUntil }
+    : parseRecipe(x.recipe);
+  return {
+    hasRecipe: !!r.structure,
+    indexedAt: r.indexedAt || null,
+    pages: r.pageCount ?? null,
+    paused: !!(r.blockedUntil && Date.parse(r.blockedUntil) > Date.now()),
+  };
+}
+
+// registry for one table: add(x, tr) once per row, then tools() returns the bar to show above the table
+function bulkSiteTools(kind, tbody) {
+  const rows = new Map();   // id -> { x, st, tr, check, statusTd }
+  const label = kind === 'manufacturer' ? 'manufacturers' : 'websites';
+  const nameOf = x => (kind === 'manufacturer' ? x.brand : x.name);
+  const statusText = st => `${st.hasRecipe ? 'Recipe ✓' : 'No recipe'} · ${st.indexedAt ? `${Number(st.pages || 0).toLocaleString()} pages` : 'Not indexed'}${st.paused ? ' · Paused' : ''}`;
+  const paintRow = r => { r.statusTd.textContent = statusText(r.st); r.statusTd.className = r.st.paused ? 'small bad' : 'small'; };
+
+  function add(x, tr) {
+    const st = siteState(kind, x);
+    const check = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(x)}` });
+    const statusTd = el('td', { class: 'small' });
+    const r = { x, st, tr, check, statusTd };
+    rows.set(x.id, r);
+    paintRow(r);
+    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); paintCount(); });
+    return { checkTd: el('td', {}, check), statusTd };
+  }
+
+  const handled = { recipe: new Set(), index: new Set() };   // sites touched since the selection last changed
+  const failed = new Set();
+  const countEl = el('span', { class: 'muted small', role: 'status' });
+  const outEl = el('div', { class: 'small', role: 'status' });
+  const forceBox = el('input', { type: 'checkbox', 'aria-label': 'Do again for sites already done' });
+  const recipeBtn = el('button', { type: 'button', class: 'btn small' }, 'Work out recipe');
+  const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
+  const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
+  let busy = false;
+
+  const shown = () => [...rows.values()].filter(r => !r.tr.hidden);
+  // ticked rows win; with nothing ticked, whatever the filter currently shows
+  const targets = () => {
+    const ticked = [...rows.values()].filter(r => r.check.checked);
+    return (ticked.length ? ticked : shown()).filter(r => r.x.domain && String(r.x.domain).trim());
+  };
+  const needs = (act, r, force) => !r.st.paused && !failed.has(`${act}:${r.x.id}`) && !handled[act].has(r.x.id)
+    && (force || (act === 'recipe' ? !r.st.hasRecipe : !r.st.indexedAt));
+
+  function paintCount() {
+    const ticked = [...rows.values()].filter(r => r.check.checked).length;
+    const t = targets();
+    const f = forceBox.checked;
+    const left = a => t.filter(r => needs(a, r, f)).length;
+    countEl.textContent = (ticked ? `${ticked} selected` : `${t.length} shown (nothing ticked, so the current filter applies)`) +
+      ` · ${left('recipe')} need a recipe · ${left('index')} need a sitemap index`;
+    const idle = !busy;
+    recipeBtn.disabled = !idle || !left('recipe');
+    indexBtn.disabled = !idle || !left('index');
+    forceBox.disabled = !idle;
+  }
+
+  async function run(act) {
+    if (busy) return;
+    const force = forceBox.checked;
+    const todo = targets().filter(r => needs(act, r, force));
+    const batch = todo.slice(0, BULK_BATCH[act]);
+    if (!batch.length) { paintCount(); return; }
+    busy = true; paintCount();
+    const btn = act === 'recipe' ? recipeBtn : indexBtn;
+    const idle = btn.textContent;
+    let ok = 0, paused = 0;
+    const errs = [];
+    try {
+      for (let i = 0; i < batch.length; i++) {
+        const r = batch[i];
+        btn.replaceChildren(spinner(), ` ${nameOf(r.x)} (${i + 1}/${batch.length})…`);
+        try {
+          const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(r.x.id)}`;
+          const res = await api(`${base}/${act === 'recipe' ? 'analyze' : 'index'}`, { method: 'POST' });
+          handled[act].add(r.x.id);
+          if (res.blocked) { r.st.paused = true; paused++; }
+          else if (res.error) { failed.add(`${act}:${r.x.id}`); errs.push(`${nameOf(r.x)}: ${res.error}`); }
+          else if (act === 'recipe') { r.st.hasRecipe = true; ok++; }
+          else { r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; }
+        } catch (e) {
+          failed.add(`${act}:${r.x.id}`);
+          errs.push(`${nameOf(r.x)}: ${e.message}`);
+        }
+        paintRow(r);
+        if (i < batch.length - 1) await new Promise(res => setTimeout(res, BULK_GAP_MS));
+      }
+    } finally {
+      busy = false;
+      btn.textContent = idle;
+      paintCount();
+    }
+    const left = targets().filter(r => needs(act, r, force)).length;
+    outEl.replaceChildren(
+      el('p', { class: errs.length || paused ? 'bad' : 'ok', text:
+        `${act === 'recipe' ? 'Recipe' : 'Sitemap index'} batch done: ${ok} of ${batch.length} ${label} done` +
+        `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed` : ''}. ` +
+        (left ? `${left} left: press again for the next ${Math.min(left, BULK_BATCH[act])}.` : 'None left.') }),
+      ...errs.map(m => el('p', { class: 'muted small', text: m })));
+  }
+
+  recipeBtn.addEventListener('click', () => run('recipe'));
+  indexBtn.addEventListener('click', () => run('index'));
+  forceBox.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); paintCount(); });
+  headCheck.addEventListener('change', () => {
+    for (const r of shown()) r.check.checked = headCheck.checked;
+    handled.recipe.clear(); handled.index.clear();
+    paintCount();
+  });
+  // filter box edits hide rows: keep the counts in step
+  tbody.addEventListener('filterchange', paintCount);
+
+  const bar = () => {
+    paintCount();
+    return el('div', { class: 'bulk-bar' },
+      el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. Each press handles one small batch (${BULK_BATCH.recipe} recipes or ${BULK_BATCH.index} sitemap indexes), one site at a time, then stops. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
+      el('div', { class: 'actions' }, recipeBtn, indexBtn,
+        el('label', { class: 'muted small' }, forceBox, ' Do again for sites already done')),
+      countEl, outEl);
+  };
+  return { add, bar, headCheck, rows };
+}
+
 // one condensed row per retail website; domain, recipe and index/crawl controls are in the popup
 function websiteTable(list) {
   const open = c => openRefModal(c.name, websiteCard(c, true), { wide: true });
-  const tbody = el('tbody', {}, list.map(c => {
+  const tbody = el('tbody', {});
+  const bulk = bulkSiteTools('retail', tbody);
+  tbody.replaceChildren(...list.map(c => {
     const recipe = parseRecipe(c.recipe);
     const paused = recipe.blockedUntil && Date.parse(recipe.blockedUntil) > Date.now();
     const learned = recipe.searchUrl || recipe.priceSpot || recipe.linkPattern || recipe.method;
     const link = c.domain ? safeUrl(/^https?:\/\//i.test(c.domain) ? c.domain : `https://${c.domain}`) : null;
-    return openRow(() => open(c), [
+    const ex = bulk.add(c, null);
+    const tr = openRow(() => open(c), [
+      ex.checkTd,
       el('td', {}, el('strong', { text: c.name })),
       el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: c.domain }) : el('span', { class: 'muted', text: 'No domain' })),
       el('td', { class: 'small', text: learned ? 'Learned' : 'Not yet' }),
+      ex.statusTd,
       el('td', { class: 'small' }, paused ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(recipe.blockedUntil)}` }) : el('span', { class: 'muted', text: 'OK' })),
       el('td', { class: 'num' }, editBtn(() => open(c))),
     ], `${c.name}: open details`);
+    bulk.rows.get(c.id).tr = tr;
+    return tr;
   }));
   return el('div', {},
     list.length > 8 ? el('div', { class: 'actions' }, tableFilter(tbody, 'Filter websites')) : null,
+    bulk.bar(),
     el('div', { class: 'table-wrap' },
       el('table', { class: 'data compact' },
-        el('thead', {}, el('tr', {}, el('th', { text: 'Website' }), el('th', { text: 'Domain' }), el('th', { text: 'Recipe' }), el('th', { text: 'Status' }), el('th', {}))),
+        el('thead', {}, el('tr', {}, el('th', {}, bulk.headCheck), el('th', { text: 'Website' }), el('th', { text: 'Domain' }), el('th', { text: 'Recipe' }), el('th', { text: 'Structure / sitemap' }), el('th', { text: 'Status' }), el('th', {}))),
         tbody)));
 }
 

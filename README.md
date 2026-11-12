@@ -13,6 +13,7 @@ Price comparison dashboard. Cloudflare Worker + static assets + D1.
 - Nothing is fetched on a schedule: there is no cron trigger. Feeds, website prices and manufacturer pages are only fetched when someone presses a button.
 - Nothing crawls on its own after a click either: every bulk button (website prices, manufacturer index, find brand websites, site crawl / refresh) runs one small, paced batch and then stops. Press it again for the next batch.
 - A page is only saved as a product's page when it is a single product page: search results, categories, brand pages and "featured" / "specials" listings are refused (by URL and by page content), and the page must carry product signals (Product structured data, `og:type` product, or our identifier in the URL) plus our SKU / MPN / EAN.
+- Bulk recipe / sitemap index: on the References > manufacturers and retail tabs, tick sites (or filter the list) and press **Work out recipe** (5 sites per press) or **Index sitemap** (3 per press). One site at a time, paced, then it stops and shows how many are left. Sites already done are skipped unless "Do again" is ticked; hand-set recipe values are kept. Manufacturer popups also have Index sitemap and View pages (pages stored in `manufacturer_site_pages`).
 - References page: tabs for manufacturers' websites (bulk import + bulk index), competitors / our feed (saved feeds, uploads, wholesale competitors) and retail website feeds (bulk import, sitemap index and crawl).
 
 ## Setup
