@@ -13,9 +13,10 @@ const median = (arr) => {
 
 // lowest + median of the rest (everything except the lowest)
 const stats = (prices) => {
-  if (!prices.length) return { low: null, medianRest: null, count: 0 };
+  if (!prices.length) return { low: null, median: null, medianRest: null, count: 0 };
   const s = [...prices].sort((a, b) => a - b);
-  return { low: s[0], medianRest: median(s.slice(1)), count: s.length };
+  // median of all prices; only meaningful with two or more, so a single price has none
+  return { low: s[0], median: s.length > 1 ? median(s) : null, medianRest: median(s.slice(1)), count: s.length };
 };
 
 const clean = (v) => (v == null ? null : String(v).trim() || null);
@@ -141,8 +142,9 @@ async function dashboard(env, url) {
       web: ws, wholesale: hs,
       equiv: equivOf(p.id),
       custom: custom.get(p.id) || {},
-      // undercutting: someone on the web is cheaper than us
-      webUndercut: p.own != null && ws.low != null && ws.low < p.own,
+      // web: the lowest website price is below the median of all website prices (needs 2+ prices)
+      webUndercut: ws.median != null && ws.low < ws.median,
+      // wholesale: someone is cheaper than us
       wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
@@ -203,7 +205,7 @@ async function productDetail(env, id, url) {
     env.DB.prepare('SELECT id, name, kind, domain, recipe FROM competitors ORDER BY name').all(),
   ]);
   const pages = await env.DB
-    .prepare('SELECT competitor_id, url, found_via, found_at, last_ok_at FROM product_pages WHERE product_id = ?')
+    .prepare('SELECT competitor_id, url, found_via, found_at, last_ok_at, manual FROM product_pages WHERE product_id = ?')
     .bind(id)
     .all();
   const [equivalents, columns, custom, mfr, mfrPage] = await Promise.all([
@@ -884,10 +886,16 @@ async function ensureProductPages(env) {
          found_via TEXT,
          found_at TEXT DEFAULT CURRENT_TIMESTAMP,
          last_ok_at TEXT,
+         manual INTEGER NOT NULL DEFAULT 0,
          PRIMARY KEY (product_id, competitor_id),
          UNIQUE (competitor_id, url))`
     )
     .run();
+  // tables made before manual pages existed get the column added
+  const cols = (await env.DB.prepare('PRAGMA table_info(product_pages)').all()).results;
+  if (!cols.some((c) => c.name === 'manual')) {
+    await env.DB.prepare('ALTER TABLE product_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0').run();
+  }
   await ensureExtraTables(env);
   productPagesReady = true;
 }
@@ -904,9 +912,59 @@ const pageKey = (u) => {
 
 const mappedPage = (env, productId, competitorId) =>
   env.DB
-    .prepare('SELECT url FROM product_pages WHERE product_id = ? AND competitor_id = ?')
+    .prepare('SELECT url, manual FROM product_pages WHERE product_id = ? AND competitor_id = ?')
     .bind(productId, competitorId)
     .first();
+
+// the user sets (or clears, with a blank url) the page for a product on one website.
+// A manual page is used as is: discovery never replaces it, and a redirect or 404 is reported instead of forgetting it.
+async function setManualPage(env, productId, competitorId, b) {
+  const [p, c] = await Promise.all([
+    env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(productId).first(),
+    env.DB.prepare("SELECT id, domain FROM competitors WHERE id = ? AND kind = 'web'").bind(competitorId).first(),
+  ]);
+  if (!p || !c) return json({ error: 'product or web competitor not found' }, 404);
+  const raw = clean(b.url);
+  if (!raw) {
+    await unclaimPage(env, productId, competitorId);
+    return json({ ok: true, cleared: true });
+  }
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return json({ error: 'not a valid URL' }, 400);
+  }
+  if (!/^https?:$/.test(u.protocol)) return json({ error: 'URL must start with http:// or https://' }, 400);
+  if (!clean(c.domain) || !sameSite(u.href, baseOf(c))) {
+    return json({ error: `URL must be on ${clean(c.domain) || "this competitor's domain"}` }, 400);
+  }
+  const key = pageKey(u.href);
+  const owner = await env.DB
+    .prepare(
+      `SELECT pr.id, pr.sku FROM product_pages pp JOIN products pr ON pr.id = pp.product_id
+       WHERE pp.competitor_id = ? AND pp.url = ? AND pp.product_id != ?`
+    )
+    .bind(competitorId, key, productId)
+    .first();
+  if (owner) return json({ error: `That page is already set for product ${owner.sku || '#' + owner.id}. Clear it there first.` }, 409);
+  const prev = await mappedPage(env, productId, competitorId);
+  await env.DB.batch([
+    env.DB
+      .prepare(
+        `INSERT INTO product_pages (product_id, competitor_id, url, found_via, found_at, last_ok_at, manual)
+         VALUES (?, ?, ?, 'manual', CURRENT_TIMESTAMP, NULL, 1)
+         ON CONFLICT (product_id, competitor_id) DO UPDATE SET
+           url = excluded.url, found_via = 'manual', found_at = CURRENT_TIMESTAMP, last_ok_at = NULL, manual = 1`
+      )
+      .bind(productId, competitorId, key),
+    // a price saved today from another page would stop the next pull from reading the new one
+    env.DB
+      .prepare('DELETE FROM web_prices WHERE product_id = ? AND competitor_id = ? AND day = ? AND (url IS NULL OR url != ?)')
+      .bind(productId, competitorId, feedDay(env), key),
+  ]);
+  return json({ ok: true, url: key, replaced: prev && prev.url !== key ? prev.url : null });
+}
 
 // which of these urls another product already owns on this competitor
 async function claimedByOthers(env, competitorId, productId, urls) {
@@ -979,7 +1037,8 @@ async function followRedirect(env, competitorId, from, to) {
   if (a === b) return;
   await env.DB.batch([
     env.DB.prepare('UPDATE OR IGNORE site_pages SET url = ? WHERE competitor_id = ? AND url = ?').bind(b, competitorId, a),
-    env.DB.prepare('UPDATE OR IGNORE product_pages SET url = ? WHERE competitor_id = ? AND url = ?').bind(b, competitorId, a),
+    // manually set pages keep the url the user gave
+    env.DB.prepare('UPDATE OR IGNORE product_pages SET url = ? WHERE competitor_id = ? AND url = ? AND manual = 0').bind(b, competitorId, a),
     env.DB.prepare('UPDATE web_prices SET url = ? WHERE competitor_id = ? AND url = ? AND day = ?').bind(b, competitorId, a, feedDay(env)),
   ]);
 }
@@ -1243,18 +1302,31 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       try {
         const page = await polite(mapped.url);
         const land = await settle(mapped.url, page);
-        if (land.gone) {
+        if (land.gone && mapped.manual) {
+          return { error: `manually set page now redirects to ${page.url}. Edit or clear it on the product page.`, url: mapped.url, manual: true };
+        } else if (land.gone) {
           // redirected to the home page or off site: the product is gone there
           await unclaimPage(env, p.id, c.id);
           tried.push(`${mapped.url}: now redirects to ${page.url}, searching again`);
         } else {
           const fallback = productFromHtml(page.html).price;
           const hit = priceFromHtml(page.html, recipe, true) || (fallback != null ? { price: fallback, method: 'jsonld' } : null);
-          if (hit) return { ...(await found(hit.price, land.url, 'indexed', 'indexed', hit.spot)), ...(land.moved ? { redirectedFrom: mapped.url } : {}) };
+          if (hit) {
+            const res = await found(hit.price, land.url, mapped.manual ? 'manual' : 'indexed', 'indexed', hit.spot);
+            if (mapped.manual) {
+              await env.DB
+                .prepare('UPDATE product_pages SET last_ok_at = ? WHERE product_id = ? AND competitor_id = ?')
+                .bind(new Date().toISOString(), p.id, c.id)
+                .run();
+            }
+            return { ...res, ...(land.moved ? { redirectedFrom: mapped.url } : {}) };
+          }
           return { error: 'indexed page found but it shows no price', url: land.url, tried: [land.url] };
         }
       } catch (e) {
         if (e.blocked) throw e;
+        // manual page: never forgotten silently, the user decides
+        if (mapped.manual) return { error: `manually set page could not be loaded: ${e.message}. Edit or clear it on the product page.`, url: mapped.url, manual: true };
         // page gone: forget it and look again
         if (e.status === 404 || e.status === 410) await unclaimPage(env, p.id, c.id);
         else return { error: `indexed page could not be loaded: ${e.message}`, url: mapped.url };
@@ -2604,6 +2676,10 @@ export default {
       if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents$/)) && method === 'POST') return await linkEquivalent(env, +m[1], request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents\/(\d+)$/)) && method === 'DELETE') {
         return await unlinkEquivalent(env, +m[1], +m[2]);
+      }
+      if ((m = path.match(/^\/api\/products\/(\d+)\/pages\/(\d+)$/)) && (method === 'PUT' || method === 'DELETE')) {
+        const body = method === 'DELETE' ? {} : (await request.json().catch(() => null)) || {};
+        return await setManualPage(env, +m[1], +m[2], body);
       }
       if ((m = path.match(/^\/api\/products\/(\d+)\/manufacturer$/)) && method === 'POST') {
         return await manufacturerLookup(env, +m[1], request);

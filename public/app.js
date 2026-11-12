@@ -332,7 +332,7 @@ const DASH_COLS = [
   {
     key: 'webLow', label: 'Web lowest', num: true,
     get: p => p.web?.low,
-    cell: p => priceCell(p.web, p.own, p.webUndercut),
+    cell: p => priceCell(p.web, p.web?.median, p.webUndercut, 'Lowest website price vs median of all website prices', true),
   },
   {
     key: 'webMed', label: 'Web median (rest)', num: true,
@@ -342,7 +342,7 @@ const DASH_COLS = [
   {
     key: 'wlLow', label: 'Wholesale lowest', num: true,
     get: p => p.wholesale?.low,
-    cell: p => priceCell(p.wholesale, p.own, p.wholesaleUndercut),
+    cell: p => priceCell(p.wholesale, p.own, p.wholesaleUndercut, 'Our price vs lowest'),
   },
   {
     key: 'wlMed', label: 'Wholesale median (rest)', num: true,
@@ -524,18 +524,17 @@ function columnPicker() {
       el('button', { type: 'button', class: 'linkish muted small', onclick: () => saveVisible(allCols().filter(c => c.def !== false).map(c => c.key)) }, 'Reset to default')));
 }
 
-function priceCell(group, own, undercut) {
+// ref: the price the lowest is compared with (our price for wholesale, the web median for websites).
+// lowVsRef: badge shows the lowest vs ref (websites); otherwise ref vs the lowest (our price vs lowest).
+function priceCell(group, ref, undercut, title, lowVsRef = false) {
   const low = group?.low;
   if (low === null || low === undefined) return el('td', { class: 'num muted', text: '—' });
-  const d = diffPct(own, low);
-  const tone = undercut ? 'bad' : (own !== null && own !== undefined && own <= low ? 'good' : '');
+  const hasRef = ref !== null && ref !== undefined;
+  const d = lowVsRef ? diffPct(low, ref) : diffPct(ref, low);
+  const tone = undercut ? 'bad' : (hasRef && ref <= low ? 'good' : '');
   return el('td', { class: 'num' },
     el('span', { class: `price ${tone}`, text: money(low) }),
-    d === null ? null : el('span', {
-      class: `badge ${tone}`,
-      title: 'Our price vs lowest',
-      text: pctText(d),
-    }));
+    d === null ? null : el('span', { class: `badge ${tone}`, title, text: pctText(d) }));
 }
 
 function medianCell(group) {
@@ -788,7 +787,7 @@ function renderDashSummary() {
   const wlU = list.filter(p => p.wholesaleUndercut).length;
   dashUI.cards.replaceChildren(
     summaryCard('Products', list.length),
-    summaryCard('Undercut on web', webU, webU ? 'bad' : ''),
+    summaryCard('Web lowest below median', webU, webU ? 'bad' : ''),
     summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''));
 }
 
@@ -878,6 +877,70 @@ function competitorRows(comps, kind, todayMap) {
   return [...out.values()];
 }
 
+const medianOf = arr => {
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+// The page for this product on one website: shown with how it was found, and settable by hand.
+// A manually set page is used directly by every pull and is never replaced automatically.
+function pageCell(productId, comp, url, indexed) {
+  const td = el('td', {});
+  const show = () => {
+    const edit = el('button', { type: 'button', class: 'linkish small' }, indexed ? 'Edit page' : 'Set page');
+    edit.addEventListener('click', editor);
+    td.replaceChildren(...[
+      url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', title: url, text: hostOf(url) }) : null,
+      indexed
+        ? el('div', { class: 'muted small', title: indexed.url, text: indexed.manual ? 'set manually' : 'page indexed' })
+        : null,
+      el('div', {}, edit)].filter(Boolean));
+  };
+  const save = async (value, btn) => {
+    btn.disabled = true;
+    try {
+      const path = `/api/products/${encodeURIComponent(productId)}/pages/${encodeURIComponent(comp.id)}`;
+      const r = value
+        ? await api(path, { method: 'PUT', body: { url: value } })
+        : await api(path, { method: 'DELETE' });
+      notify('ok', value
+        ? `${comp.name}: page set. Pulls now read ${r.url}`
+        : `${comp.name}: page cleared. The next pull searches the site again.`);
+      render();
+    } catch (err) {
+      notify('error', `${comp.name}: ${err.message}`);
+      btn.disabled = false;
+    }
+  };
+  const editor = () => {
+    const input = el('input', {
+      type: 'url',
+      value: indexed?.url || '',
+      placeholder: `https://${(comp.domain || '').replace(/^https?:\/\//, '').replace(/\/+$/, '')}/…`,
+      'aria-label': `Page URL on ${comp.name}`,
+    });
+    const saveBtn = el('button', { type: 'button', class: 'btn small' }, 'Save');
+    const clearBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Clear');
+    const cancelBtn = el('button', { type: 'button', class: 'linkish small' }, 'Cancel');
+    saveBtn.addEventListener('click', () => {
+      const v = input.value.trim();
+      if (v) save(v, saveBtn);
+      else input.focus();
+    });
+    clearBtn.addEventListener('click', () => save('', clearBtn));
+    cancelBtn.addEventListener('click', show);
+    input.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter') saveBtn.click();
+      if (ev.key === 'Escape') show();
+    });
+    td.replaceChildren(input, el('div', { class: 'page-edit-actions' }, ...[saveBtn, indexed ? clearBtn : null, cancelBtn].filter(Boolean)));
+    input.focus();
+  };
+  show();
+  return td;
+}
+
 async function viewProduct(match, params) {
   const id = decodeURIComponent(match[1]);
   const day = params.get('day') || todayStr();
@@ -903,13 +966,18 @@ async function viewProduct(match, params) {
     .filter(r => r.entry || r.domain);
   const wlRows = competitorRows(comps, 'wholesale', latestBy(data.wholesale));
 
-  const diffCell = price => {
-    const d = diffPct(price, ownPrice);
+  // ref: our price for wholesale, the median of today's website prices for websites
+  const diffCell = (price, ref, title) => {
+    const d = diffPct(price, ref);
     if (d === null) return el('td', { class: 'num muted', text: '—' });
-    const tone = price < ownPrice ? 'bad' : 'good';
+    const tone = price < ref ? 'bad' : 'good';
     return el('td', { class: 'num' },
-      el('span', { class: `badge ${tone}`, title: 'Competitor price vs ours', text: pctText(d) }));
+      el('span', { class: `badge ${tone}`, title, text: pctText(d) }));
   };
+
+  // websites are compared with the median of all website prices today (needs two or more)
+  const webPrices = webRows.map(r => r.entry?.price).filter(v => v !== null && v !== undefined).map(Number);
+  const webMedian = webPrices.length > 1 ? medianOf(webPrices) : null;
 
   const webTr = r => {
     const e = r.entry;
@@ -921,10 +989,10 @@ async function viewProduct(match, params) {
     return el('tr', {},
       el('td', {}, el('div', { text: r.name }), r.domain ? el('div', { class: 'muted small', text: r.domain }) : null),
       el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
-      e && price !== null && price !== undefined ? diffCell(price) : el('td', { class: 'num muted', text: '—' }),
-      el('td', {},
-        url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: hostOf(url) }) : null,
-        indexed ? el('div', { class: 'muted small', title: indexed.url, text: 'page indexed' }) : null),
+      e && price !== null && price !== undefined
+        ? diffCell(price, webMedian, 'Website price vs median of website prices')
+        : el('td', { class: 'num muted', text: '—' }),
+      pageCell(id, r, url, indexed),
       el('td', {}, el('span', { class: 'muted small', text: e?.checked_at ? fmtWhen(e.checked_at) : 'never' })),
       el('td', { class: 'num' }, btn));
   };
@@ -934,7 +1002,7 @@ async function viewProduct(match, params) {
     return el('tr', {},
       el('td', {}, r.name),
       el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
-      price !== null && price !== undefined ? diffCell(price) : el('td', { class: 'num muted', text: '—' }));
+      price !== null && price !== undefined ? diffCell(price, ownPrice, 'Competitor price vs ours') : el('td', { class: 'num muted', text: '—' }));
   };
 
   const checkAllBtn = el('button', { type: 'button', class: 'btn' }, 'Check all websites');
@@ -996,7 +1064,11 @@ async function viewProduct(match, params) {
         el('h2', { text: 'Websites' }),
         checkAllBtn),
       webRows.length
-        ? dataTable(['Competitor', 'Price', 'vs ours', 'Link', 'Checked', ''], webRows.map(webTr))
+        ? el('div', {},
+          el('p', { class: 'muted small', text: webMedian !== null
+            ? `Median of ${webPrices.length} website prices: ${money(webMedian)}. Each website is compared with this median.`
+            : 'Website prices are compared with their median once two or more websites have a price for this day.' }),
+          dataTable(['Competitor', 'Price', 'vs median', 'Page', 'Checked', ''], webRows.map(webTr)))
         : el('p', { class: 'muted', text: 'No web competitors with a domain yet. Add them on the Competitors page.' })),
 
     el('section', { class: 'card-block' },
@@ -1025,7 +1097,7 @@ async function checkOne(productId, comp, btn) {
     });
     if (r && r.error) throw new ApiError(String(r.error), r.tried);
     notify('ok', `${comp.name}: ${money(r.price)}` +
-      (r.method === 'sitemap' ? ' (via sitemap)' : r.method === 'indexed' ? ' (indexed page)' : r.method ? ` (via ${r.method})` : '') +
+      (r.method === 'sitemap' ? ' (via sitemap)' : r.method === 'indexed' ? ' (indexed page)' : r.method === 'manual' ? ' (manually set page)' : r.method ? ` (via ${r.method})` : '') +
       (r.indexed ? ' · page indexed' : '') +
       (r.learned ? ' · recipe learned' : ''));
   } catch (e) {

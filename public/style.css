@@ -545,3 +545,7 @@ tr.this-row td { background: var(--bg); }
 ul.list li.mfr-row { display: block; }
 .mfr-row .inline-form { margin-top: 6px; }
 .sku-line + .linkish { margin-left: 10px; }
+
+/* manual page URL editor in the product page Websites table */
+td input[type="url"] { width: 100%; min-width: 220px; }
+.page-edit-actions { display: flex; gap: 6px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
