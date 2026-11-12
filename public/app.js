@@ -167,6 +167,9 @@ const state = {
   dash: {
     day: todayStr(),
     q: '',
+    brand: '',
+    brands: null,
+    noBrandValue: '(none)',
     onlyUndercut: false,
     includeNoPrice: false,
     sort: { key: 'name', dir: 1 },
@@ -190,6 +193,20 @@ const state = {
 };
 
 let dashUI = null;
+
+// bulk website price pull; lives outside the dashboard view so it keeps running while you browse
+const pull = {
+  running: false,
+  stop: false,
+  total: 0,
+  done: 0,
+  priced: 0,
+  indexed: 0,
+  failed: 0,
+  label: '',
+  lanes: [],      // per competitor: { name, done, total, priced, indexed, failed, blocked }
+  errors: [],
+};
 
 /* ==========================================================================
    Routing
@@ -280,7 +297,12 @@ const DASH_COLS = [
     get: p => (p.name || '').toLowerCase(),
     cell: p => el('td', {},
       el('a', { href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`, text: p.name || `#${p.id}` }),
-      p.brand ? el('div', { class: 'muted small', text: p.brand }) : null),
+      p.brand ? el('button', {
+        type: 'button',
+        class: 'linkish muted small',
+        title: `Show only ${p.brand}`,
+        onclick: e => { e.stopPropagation(); setBrand(p.brand.trim()); },
+      }, p.brand) : null),
   },
   {
     key: 'own', label: 'Our price', num: true,
@@ -363,14 +385,23 @@ function viewDashboard() {
     },
   }, 'Only undercut');
 
+  const brandSelect = el('select', {
+    'aria-label': 'Brand',
+    onchange: e => setBrand(e.target.value),
+  });
+
   const cards = el('section', { class: 'cards', 'aria-label': 'Summary' });
   const table = el('div', { class: 'table-wrap' });
-  dashUI = { cards, table };
+  const bulk = el('section', { class: 'card-block bulk', 'aria-label': 'Bulk website price pull' });
+  dashUI = { cards, table, brandSelect, bulk };
+  paintBrandSelect();
+  loadBrands();
 
   const root = el('div', {},
     el('h1', { text: 'Dashboard' }),
     el('div', { class: 'toolbar' },
       el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
+      el('label', { class: 'field' }, el('span', { text: 'Brand' }), brandSelect),
       el('label', { class: 'field grow' }, el('span', { text: 'Search' }), searchInput),
       toggle,
       el('label', { class: 'check' },
@@ -384,6 +415,7 @@ function viewDashboard() {
         }),
         ' Include products without our price')),
     cards,
+    bulk,
     table);
 
   loadDashboard();
@@ -394,7 +426,9 @@ async function loadDashboard() {
   const s = state.dash;
   const seq = ++s.req;
   try {
-    const data = await api('/api/dashboard?' + qs({ day: s.day, q: s.q, all: s.includeNoPrice ? '1' : '' }));
+    const data = await api('/api/dashboard?' + qs({
+      day: s.day, q: s.q, brand: s.brand, all: s.includeNoPrice ? '1' : '',
+    }));
     if (seq !== s.req || !dashUI) return;
     s.products = data.products || [];
     renderDashSummary();
@@ -402,6 +436,147 @@ async function loadDashboard() {
   } catch (e) {
     if (seq === s.req) notify('error', e.message, e.details);
   }
+}
+
+async function loadBrands() {
+  try {
+    const r = await api('/api/brands');
+    state.dash.brands = r;
+    if (r.noBrandValue) state.dash.noBrandValue = r.noBrandValue;
+    paintBrandSelect();
+  } catch (e) {
+    notify('error', `Brands: ${e.message}`);
+  }
+}
+
+function paintBrandSelect() {
+  if (!dashUI) return;
+  const s = state.dash;
+  const r = s.brands;
+  const opts = [el('option', { value: '', text: r ? 'All brands' : 'All brands (loading…)' })];
+  for (const b of r?.brands || []) opts.push(el('option', { value: b.brand, text: `${b.brand} (${b.n})` }));
+  if (r?.noBrand) opts.push(el('option', { value: s.noBrandValue, text: `No brand (${r.noBrand})` }));
+  // keep a chosen brand selectable even before the list arrives
+  if (s.brand && !opts.some(o => o.value.toLowerCase() === s.brand.toLowerCase())) {
+    opts.push(el('option', { value: s.brand, text: s.brand }));
+  }
+  dashUI.brandSelect.replaceChildren(...opts);
+  const match = opts.find(o => o.value.toLowerCase() === s.brand.toLowerCase());
+  dashUI.brandSelect.value = match ? match.value : '';
+}
+
+function setBrand(brand) {
+  state.dash.brand = brand || '';
+  paintBrandSelect();
+  loadDashboard();
+}
+
+// products the bulk pull will cover: exactly the rows the table shows
+function visibleProducts() {
+  const s = state.dash;
+  return s.onlyUndercut ? s.products.filter(p => p.webUndercut || p.wholesaleUndercut) : s.products;
+}
+
+function filterLabel() {
+  const s = state.dash;
+  const parts = [];
+  if (s.brand) parts.push(s.brand === s.noBrandValue ? 'no brand' : s.brand);
+  if (s.q) parts.push(`“${s.q}”`);
+  if (s.onlyUndercut) parts.push('undercut only');
+  return parts.length ? parts.join(', ') : 'all shown products';
+}
+
+function paintBulk() {
+  if (!dashUI) return;
+  const n = visibleProducts().length;
+  const head = el('div', { class: 'section-head' },
+    el('div', {},
+      el('h2', { text: 'Website prices' }),
+      el('p', { class: 'muted small', text:
+        'Pulls each competitor website for the products in the table. The first pull of a product finds and saves ' +
+        'its page on each site; later pulls go straight to that page. Pages already saved to another product are skipped.' })),
+    pull.running
+      ? el('button', { type: 'button', class: 'btn danger', disabled: pull.stop, onclick: () => { pull.stop = true; paintBulk(); } },
+        pull.stop ? 'Stopping…' : 'Stop')
+      : el('button', { type: 'button', class: 'btn', disabled: !n, onclick: startBulkPull },
+        `Pull website prices for ${n} product${n === 1 ? '' : 's'}`));
+
+  const body = [];
+  if (pull.total) {
+    const pct = Math.round((pull.done / pull.total) * 100);
+    body.push(
+      el('div', { class: 'muted small', text: `${pull.running ? 'Pulling' : 'Last pull'}: ${pull.label}` }),
+      el('progress', { class: 'pull-progress', max: pull.total, value: pull.done, 'aria-label': 'Pull progress' }),
+      el('div', { class: 'small', text:
+        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced · ${pull.indexed} new pages indexed · ${pull.failed} not found` }),
+      el('ul', { class: 'lanes small' }, pull.lanes.map(l => el('li', {},
+        el('strong', { text: l.name }), ' ',
+        l.blocked
+          ? el('span', { class: 'bad', text: `paused by the site until ${fmtWhen(l.blocked)}; skipped the rest` })
+          : el('span', { class: 'muted', text: `${l.done}/${l.total} · ${l.priced} priced · ${l.indexed} new pages` })))));
+    if (pull.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs. Sites are paced politely, so this takes a few seconds per product per site.' }));
+  }
+  dashUI.bulk.replaceChildren(head, ...body);
+}
+
+async function startBulkPull() {
+  if (pull.running) return;
+  const products = visibleProducts().slice();
+  if (!products.length) return;
+  let comps;
+  try {
+    comps = (await api('/api/competitors')).filter(c => c.kind === 'web' && String(c.domain || '').trim());
+  } catch (e) {
+    notify('error', e.message);
+    return;
+  }
+  if (!comps.length) {
+    notify('warn', 'No website competitors with a domain yet. Add them on the Competitors page.');
+    return;
+  }
+  Object.assign(pull, {
+    running: true, stop: false, done: 0, priced: 0, indexed: 0, failed: 0, errors: [],
+    total: products.length * comps.length,
+    label: `${products.length} products (${filterLabel()}) × ${comps.length} sites`,
+    lanes: comps.map(c => ({ id: c.id, name: c.name, done: 0, total: products.length, priced: 0, indexed: 0, failed: 0, blocked: null })),
+  });
+  paintBulk();
+
+  // one lane per site, run side by side; each lane checks one product at a time so a site sees one request at a time
+  await Promise.all(pull.lanes.map(async lane => {
+    for (const p of products) {
+      if (pull.stop || lane.blocked) break;
+      let r;
+      try {
+        r = await api('/api/check', { method: 'POST', body: { product_id: p.id, competitor_id: lane.id, bulk: true } });
+      } catch (e) {
+        r = { error: e.message };
+        if (e.status === 401) pull.stop = true;
+      }
+      lane.done++;
+      pull.done++;
+      if (r && r.blocked) {
+        lane.blocked = r.until || true;
+        pull.done += lane.total - lane.done; // the rest of this site is skipped
+      } else if (r && r.price !== null && r.price !== undefined) {
+        lane.priced++; pull.priced++;
+        if (r.indexed) { lane.indexed++; pull.indexed++; }
+      } else {
+        lane.failed++; pull.failed++;
+        pull.errors.push(`${lane.name} · ${p.name || p.sku || p.id}: ${r?.error || 'no price found'}`);
+      }
+      paintBulk();
+    }
+  }));
+
+  const stopped = pull.stop;
+  pull.running = false;
+  pull.stop = false;
+  paintBulk();
+  notify(pull.failed ? 'warn' : 'ok',
+    `${stopped ? 'Stopped' : 'Finished'}: ${pull.priced} prices pulled, ${pull.indexed} new product pages indexed, ${pull.failed} not found.`,
+    pull.errors.slice(0, 50));
+  if (dashUI) loadDashboard();
 }
 
 function summaryCard(label, value, tone) {
@@ -474,6 +649,7 @@ function renderDashTable() {
 
   dashUI.table.replaceChildren(
     el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)));
+  paintBulk();
 }
 
 /* ==========================================================================
@@ -522,6 +698,7 @@ async function viewProduct(match, params) {
   const ownPrice = ownToday.length ? ownToday[ownToday.length - 1].price : null;
   const hasOwn = ownPrice !== null && ownPrice !== undefined;
 
+  const indexedBy = new Map((data.pages || []).map(pg => [String(pg.competitor_id), pg]));
   const webRows = competitorRows(comps, 'web', latestBy(data.web))
     .filter(r => r.entry || r.domain);
   const wlRows = competitorRows(comps, 'wholesale', latestBy(data.wholesale));
@@ -537,14 +714,17 @@ async function viewProduct(match, params) {
   const webTr = r => {
     const e = r.entry;
     const price = e?.price;
-    const url = safeUrl(e?.url);
+    const indexed = indexedBy.get(String(r.id));
+    const url = safeUrl(e?.url) || safeUrl(indexed?.url);
     const btn = el('button', { type: 'button', class: 'btn ghost small' }, 'Check');
     btn.addEventListener('click', () => checkOne(id, r, btn));
     return el('tr', {},
       el('td', {}, el('div', { text: r.name }), r.domain ? el('div', { class: 'muted small', text: r.domain }) : null),
       el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
       e && price !== null && price !== undefined ? diffCell(price) : el('td', { class: 'num muted', text: '—' }),
-      el('td', {}, url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: hostOf(url) }) : null),
+      el('td', {},
+        url ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer', text: hostOf(url) }) : null,
+        indexed ? el('div', { class: 'muted small', title: indexed.url, text: 'page indexed' }) : null),
       el('td', {}, el('span', { class: 'muted small', text: e?.checked_at ? fmtWhen(e.checked_at) : 'never' })),
       el('td', { class: 'num' }, btn));
   };
@@ -637,7 +817,8 @@ async function checkOne(productId, comp, btn) {
     });
     if (r && r.error) throw new ApiError(String(r.error), r.tried);
     notify('ok', `${comp.name}: ${money(r.price)}` +
-      (r.method === 'sitemap' ? ' (via sitemap)' : r.method ? ` (via ${r.method})` : '') +
+      (r.method === 'sitemap' ? ' (via sitemap)' : r.method === 'indexed' ? ' (indexed page)' : r.method ? ` (via ${r.method})` : '') +
+      (r.indexed ? ' · page indexed' : '') +
       (r.learned ? ' · recipe learned' : ''));
   } catch (e) {
     notify('error', `${comp.name}: ${e.message}`, e.details);

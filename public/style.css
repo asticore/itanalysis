@@ -465,3 +465,18 @@ details.edit summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
   .toolbar > .field { flex: 1 1 100%; }
   .card-block { padding: 12px; }
 }
+
+/* Dashboard brand filter and bulk website price pull */
+.linkish {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: underline dotted;
+}
+.linkish:hover { color: var(--accent); }
+.bulk p.small { margin: 4px 0 0; max-width: 60ch; }
+.pull-progress { width: 100%; height: 10px; margin: 8px 0 4px; accent-color: var(--accent); }
+.lanes { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 4px; }
+.lanes .bad { color: var(--bad); }
