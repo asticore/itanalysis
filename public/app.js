@@ -4182,7 +4182,7 @@ function openPageSearch(productId, comp, indexed, onSaved) {
       links.replaceChildren('Open in your browser: ',
         ...[['Google', r.links.google], ['Bing', r.links.bing], ['DuckDuckGo', r.links.duckduckgo]].flatMap(([n, u]) =>
           [el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: n }), ' · ']), 'then paste the link below.');
-      status.textContent = r.provider ? `Press Search to look up ${r.providerLabel} (one request).` : `Press Search to read ${comp.name}'s own search page (no search key set; one paced request, robots.txt respected).`;
+      status.textContent = `Press Search to look up ${r.providerLabel} (one request; the site's own search is the last fallback).`;
     }).catch(err => { status.textContent = err.message; });
 }
 

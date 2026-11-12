@@ -3115,8 +3115,8 @@ async function manufacturerLookup(env, productId, request) {
 
 // ---------- search-engine page lookup (only when a button is pressed) ----------
 // One search-engine API call per press. Results are shown for review; nothing is saved until the user picks one.
-// Provider: Brave Search API (BRAVE_SEARCH_KEY) or Google Programmable Search (GOOGLE_CSE_KEY + GOOGLE_CSE_CX).
-// Without a key the app offers search links that open in the user's own browser plus a paste-and-check box.
+// Default source: DuckDuckGo's keyless HTML endpoint. Brave (BRAVE_SEARCH_KEY) or Google Programmable Search
+// (GOOGLE_CSE_KEY + GOOGLE_CSE_CX) are optional fallbacks when DuckDuckGo blocks or fails; the site's own search is the last.
 const SEARCH_RESULTS = 10;
 const SEARCH_TIMEOUT_MS = 10000;
 const SEARCH_MIN_GAP_MS = 1200;
@@ -3124,12 +3124,14 @@ let lastSearchAt = 0;
 
 const userError = (msg) => Object.assign(new Error(msg), { userError: true });
 
-function searchProvider(env) {
-  if (clean(env.BRAVE_SEARCH_KEY)) return 'brave';
-  if (clean(env.GOOGLE_CSE_KEY) && clean(env.GOOGLE_CSE_CX)) return 'google';
-  return null;
+// engines to try in order for one button press
+function searchProviders(env) {
+  const out = ['duckduckgo'];
+  if (clean(env.BRAVE_SEARCH_KEY)) out.push('brave');
+  if (clean(env.GOOGLE_CSE_KEY) && clean(env.GOOGLE_CSE_CX)) out.push('google');
+  return out;
 }
-const PROVIDER_LABEL = { brave: 'Brave Search', google: 'Google Programmable Search' };
+const PROVIDER_LABEL = { duckduckgo: 'DuckDuckGo', brave: 'Brave Search', google: 'Google Programmable Search' };
 
 const bareHost = (d) =>
   clean(d)?.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '').replace(/^www\./i, '').toLowerCase() || null;
@@ -3158,34 +3160,87 @@ const searchLinks = (q) => ({
   duckduckgo: `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
 });
 
-async function webSearch(env, q) {
-  const provider = searchProvider(env);
-  if (!provider) throw userError('No search engine key is set.');
+// DuckDuckGo result links are redirects: //duckduckgo.com/l/?uddg=<encoded target>&rut=...
+function ddgTarget(href) {
+  let h = String(href || '').replace(/&amp;/g, '&');
+  if (h.startsWith('//')) h = 'https:' + h;
+  try {
+    const u = new URL(h, 'https://duckduckgo.com');
+    if (/(^|\.)duckduckgo\.com$/i.test(u.hostname)) {
+      const t = u.searchParams.get('uddg');
+      return t && /^https?:\/\//i.test(t) ? t : null;   // ads (y.js) and internal links have no uddg
+    }
+    return /^https?:\/\//i.test(u.href) ? u.href : null;
+  } catch { return null; }
+}
+
+// parses html.duckduckgo.com/html/ result markup into { url, title, snippet }
+function parseDdg(html) {
+  const out = [];
+  const blocks = html.split(/<div[^>]+class="[^"]*\bresult\b[^"]*"/i).slice(1);
+  for (const blk of blocks) {
+    if (/result--ad/.test(blk.slice(0, 80))) continue;
+    const a = blk.match(/<a[^>]+class="[^"]*result__a[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!a) continue;
+    const href = a[0].match(/href="([^"]*)"/i)?.[1];
+    const url = ddgTarget(href);
+    if (!url) continue;
+    const sn = blk.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)>/i);
+    out.push({ url, title: a[1], snippet: sn ? sn[1] : '' });
+  }
+  return out;
+}
+
+async function ddgSearch(env, q) {
+  let r;
+  try {
+    r = await fetch('https://html.duckduckgo.com/html/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'accept-language': 'en-AU,en;q=0.8', ...uaHeaders(env), accept: 'text/html' },
+      body: new URLSearchParams({ q, kl: 'au-en' }).toString(),
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+    });
+  } catch {
+    throw Object.assign(userError('DuckDuckGo did not answer.'), { blocked: true });
+  }
+  const html = await r.text().catch(() => '');
+  const challenged = r.status === 202 || r.status === 403 || r.status === 429 || /anomaly|unusual traffic|captcha|challenge-form/i.test(html);
+  if (challenged) throw Object.assign(userError('DuckDuckGo is rate-limiting or asking for a captcha. It was not retried; try again in a few minutes.'), { blocked: true });
+  if (!r.ok) throw Object.assign(userError(`DuckDuckGo error: HTTP ${r.status}.`), { blocked: true });
+  return parseDdg(html).slice(0, SEARCH_RESULTS);
+}
+
+async function webSearch(env, q, provider) {
   const wait = lastSearchAt + SEARCH_MIN_GAP_MS - Date.now();
   if (wait > 0) await sleep(wait);
   lastSearchAt = Date.now();
-  let url;
-  const headers = { accept: 'application/json' };
-  if (provider === 'brave') {
-    url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${SEARCH_RESULTS}`;
-    headers['x-subscription-token'] = env.BRAVE_SEARCH_KEY;
+  let raw;
+  if (provider === 'duckduckgo') {
+    raw = await ddgSearch(env, q);
   } else {
-    url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(env.GOOGLE_CSE_KEY)}` +
-      `&cx=${encodeURIComponent(env.GOOGLE_CSE_CX)}&num=${SEARCH_RESULTS}&q=${encodeURIComponent(q)}`;
+    let url;
+    const headers = { accept: 'application/json' };
+    if (provider === 'brave') {
+      url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${SEARCH_RESULTS}`;
+      headers['x-subscription-token'] = env.BRAVE_SEARCH_KEY;
+    } else {
+      url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(env.GOOGLE_CSE_KEY)}` +
+        `&cx=${encodeURIComponent(env.GOOGLE_CSE_CX)}&num=${SEARCH_RESULTS}&q=${encodeURIComponent(q)}`;
+    }
+    let r;
+    try {
+      r = await fetch(url, { headers, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
+    } catch {
+      throw userError(`${PROVIDER_LABEL[provider]} did not answer. Try again in a minute.`);
+    }
+    if (r.status === 429) throw userError(`${PROVIDER_LABEL[provider]} says too many searches right now (or the monthly allowance is used up). Try again later.`);
+    if (r.status === 401 || r.status === 403) throw userError(`${PROVIDER_LABEL[provider]} refused the API key (HTTP ${r.status}). Check the secret.`);
+    if (!r.ok) throw userError(`${PROVIDER_LABEL[provider]} error: HTTP ${r.status}.`);
+    const data = await r.json().catch(() => ({}));
+    raw = provider === 'brave'
+      ? (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description }))
+      : (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet }));
   }
-  let r;
-  try {
-    r = await fetch(url, { headers, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
-  } catch {
-    throw userError(`${PROVIDER_LABEL[provider]} did not answer. Try again in a minute.`);
-  }
-  if (r.status === 429) throw userError(`${PROVIDER_LABEL[provider]} says too many searches right now (or the monthly allowance is used up). Try again later.`);
-  if (r.status === 401 || r.status === 403) throw userError(`${PROVIDER_LABEL[provider]} refused the API key (HTTP ${r.status}). Check the secret.`);
-  if (!r.ok) throw userError(`${PROVIDER_LABEL[provider]} error: HTTP ${r.status}.`);
-  const data = await r.json().catch(() => ({}));
-  const raw = provider === 'brave'
-    ? (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description }))
-    : (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet }));
   return {
     provider,
     results: raw
@@ -3273,20 +3328,33 @@ async function lookupSearch(env, request) {
   const queries = lookupQueries(p, t.host, t.name);
   const q = clean(b.q)?.slice(0, 300) || queries[0]?.q;
   if (!q) return json({ error: 'The product has no SKU, MPN, EAN or description to search for.' }, 400);
-  const provider = searchProvider(env);
-  const base = { provider, providerLabel: PROVIDER_LABEL[provider] || null, query: q, queries, links: searchLinks(q), host: t.host };
+  const providers = searchProviders(env);
+  const base = { provider: providers[0], providerLabel: PROVIDER_LABEL[providers[0]], query: q, queries, links: searchLinks(q), host: t.host };
   // suggest: only the ready-made queries and links, no search is made
   if (b.suggest === true) return json({ ...base, results: [] });
 
-  let results, source = 'engine', note = null;
-  if (provider) {
-    ({ results } = await webSearch(env, q));
+  // DuckDuckGo first; a keyed engine only if it blocks or fails; the site's own search page last. One engine answers per press.
+  let results = null, source = 'engine', note = null, used = null;
+  const failures = [];
+  for (const pv of providers) {
+    try {
+      ({ results } = await webSearch(env, q, pv));
+      used = pv;
+      break;
+    } catch (e) {
+      if (!e.userError) throw e;
+      failures.push(e.message);
+    }
+  }
+  if (used) {
+    base.provider = used;
+    base.providerLabel = PROVIDER_LABEL[used];
+    if (failures.length) note = `${failures[0]} Used ${PROVIDER_LABEL[used]} instead.`;
   } else {
-    // no API key: read the site's own search page (robots.txt + pacing) and list its product links
     source = 'site';
     const r = await siteSearchResults(env, t, p);
     results = r.results;
-    note = r.note;
+    note = `${failures.join(' ')} ${r.note}`.trim();
   }
   results = await enrichResults(env, t, p, results);
   const current = t.kind === 'web'
