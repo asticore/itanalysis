@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS login_fails (
   locked_until TEXT
 );
 
--- feed URLs pulled daily (url contains an access token: never commit real values)
+-- saved feed URLs, pulled only when the user presses Pull now / Pull all now (url contains an access token: never commit real values)
+-- enabled = included in Pull all now
 CREATE TABLE IF NOT EXISTS feed_sources (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -152,3 +153,10 @@ CREATE TABLE IF NOT EXISTS product_custom_values (
 
 -- small app settings, e.g. dash_columns: JSON list of visible dashboard column keys
 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT);
+
+-- products a manufacturer lookup did not find; the bulk manufacturer index skips them for 7 days
+CREATE TABLE IF NOT EXISTS manufacturer_misses (
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  manufacturer_id INTEGER NOT NULL,
+  tried_at TEXT NOT NULL
+);

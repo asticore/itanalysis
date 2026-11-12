@@ -10,6 +10,10 @@ Price comparison dashboard. Cloudflare Worker + static assets + D1.
 - Redirects: when a page moves, the final URL is stored for the SKU (a redirect to the home page or another site counts as gone).
 - Where the price sits on a site's pages (JSON-LD, `<meta product:price:amount>`, `itemprop="price"`, a `data-price` attribute or a CSS class) is saved on the competitor recipe as `priceSpot` and read first next time.
 
+- Nothing is fetched on a schedule: there is no cron trigger. Feeds, website prices and manufacturer pages are only fetched when someone presses a button.
+- A page is only saved as a product's page when it is a single product page: search results, categories, brand pages and "featured" / "specials" listings are refused (by URL and by page content), and the page must carry product signals (Product structured data, `og:type` product, or our identifier in the URL) plus our SKU / MPN / EAN.
+- References page: tabs for manufacturers' websites (bulk import + bulk index), competitors / our feed (saved feeds, uploads, wholesale competitors) and retail website feeds (bulk import, sitemap index and crawl).
+
 ## Setup
 
 ```bash

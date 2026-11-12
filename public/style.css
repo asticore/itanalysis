@@ -549,3 +549,45 @@ ul.list li.mfr-row { display: block; }
 /* manual page URL editor in the product page Websites table */
 td input[type="url"] { width: 100%; min-width: 220px; }
 .page-edit-actions { display: flex; gap: 6px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
+
+/* Dashboard filters */
+.filters .filter-bar {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  gap: 10px 14px;
+}
+.filters .field select { min-width: 0; max-width: 220px; }
+.filters .range { display: flex; align-items: center; gap: 4px; }
+input[type="number"] {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  max-width: 100%;
+}
+.filters .range input { width: 90px; }
+.clear-filters { align-self: flex-end; }
+
+/* Add product popup */
+dialog.modal {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 16px 20px 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+}
+dialog.modal::backdrop { background: rgba(15, 17, 21, 0.5); }
+dialog.modal .section-head { display: flex; justify-content: space-between; align-items: center; }
+
+/* References tabs */
+a.tab { text-decoration: none; color: var(--muted); display: inline-block; }
+.ref-block { margin-top: 16px; }
+td .ok, span.ok { color: var(--good); }
+.tabs { flex-wrap: wrap; }
