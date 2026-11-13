@@ -1,3 +1,5 @@
+import { analyse } from './clean.js';
+
 const today = () => new Date().toISOString().slice(0, 10);
 // the business day that price rows are stamped with (site timezone, not UTC)
 const feedDay = (env) => new Date().toLocaleDateString('en-CA', { timeZone: env.TZ || 'Australia/Sydney' });
@@ -114,7 +116,7 @@ async function dashboard(env, url) {
   };
   const w = group(web.results), h = group(whole.results);
   // equivalents: prices of the other products in each product's group, same day
-  const [eqRows, ownDay, columns, custom, pageRows, mfrPages, mfrBrands, webCount] = await Promise.all([
+  const [eqRows, ownDay, columns, custom, pageRows, mfrPages, mfrBrands, webCount, cleanRows] = await Promise.all([
     env.DB.prepare('SELECT product_id, group_id FROM product_equivalents').all(),
     env.DB.prepare('SELECT product_id, price FROM own_prices WHERE day = ?').bind(day).all(),
     listColumns(env),
@@ -129,7 +131,10 @@ async function dashboard(env, url) {
     env.DB.prepare('SELECT product_id FROM manufacturer_pages').all(),
     env.DB.prepare("SELECT LOWER(TRIM(brand)) AS b FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != ''").all(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM competitors WHERE ${WEB_WITH_DOMAIN}`).first(),
+    env.DB.prepare('SELECT product_id, key, text, num, unit, raw FROM product_spec_clean').all(),
   ]);
+  const cleanBy = new Map();
+  for (const r of cleanRows.results) (cleanBy.get(r.product_id) || cleanBy.set(r.product_id, []).get(r.product_id)).push(r);
   const pagesBy = new Map(pageRows.results.map((r) => [r.product_id, r.n]));
   const mfrPageSet = new Set(mfrPages.results.map((r) => r.product_id));
   const mfrBrandSet = new Set(mfrBrands.results.map((r) => r.b));
@@ -150,10 +155,17 @@ async function dashboard(env, url) {
   };
   const out = prods.results.map(({ description, specs, ...p }) => {
     const ws = stats(w.get(p.id) || []), hs = stats(h.get(p.id) || []);
+    const sp = parseSpecs(specs) || {};
+    // cleaned values count only while the original value is unchanged
+    const clean = {};
+    for (const r of cleanBy.get(p.id) || []) {
+      if (sp[r.key] !== undefined && String(sp[r.key]) === r.raw) clean[r.key] = { t: r.text, n: r.num, u: r.unit };
+    }
     return {
       ...p,
+      clean,
       type: productType(description || p.name),
-      specs: parseSpecs(specs) || {},
+      specs: sp,
       pages: pagesBy.get(p.id) || 0,
       mfrPage: mfrPageSet.has(p.id),
       mfrSite: !!p.brand && mfrBrandSet.has(p.brand.trim().toLowerCase()),
@@ -2290,6 +2302,15 @@ async function ensureExtraTables(env) {
          brand TEXT PRIMARY KEY COLLATE NOCASE,
          tried_at TEXT NOT NULL,
          found TEXT)`,
+      // cleaned spec values (number in a base unit + unit + tidy text); products.specs is never changed, so deleting these undoes a cleanup
+      `CREATE TABLE IF NOT EXISTS product_spec_clean (
+         product_id INTEGER NOT NULL REFERENCES products(id),
+         key TEXT NOT NULL,
+         text TEXT,
+         num REAL,
+         unit TEXT,
+         raw TEXT NOT NULL,
+         PRIMARY KEY (product_id, key))`,
       `CREATE TABLE IF NOT EXISTS manufacturer_misses (
          product_id INTEGER PRIMARY KEY REFERENCES products(id),
          manufacturer_id INTEGER NOT NULL,
@@ -2323,6 +2344,46 @@ const lowest = (arr) => {
   const v = arr.filter((x) => x != null);
   return v.length ? Math.min(...v) : null;
 };
+
+// --- spec cleanup: button-triggered, reads saved specs only (no fetching), keeps the original values ---
+async function cleanScan(env) {
+  const rows = (await env.DB.prepare('SELECT id, specs FROM products WHERE specs IS NOT NULL').all()).results;
+  const products = rows.map((r) => ({ id: r.id, specs: parseSpecs(r.specs) })).filter((p) => p.specs);
+  return { products: products.length, ...analyse(products) };
+}
+
+// GET /api/clean/preview -> what Clean up would change, without saving anything
+async function cleanPreview(env) {
+  const r = await cleanScan(env);
+  const have = await env.DB.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT product_id) AS p FROM product_spec_clean').first();
+  return json({
+    products: r.products, values: r.values, textCleaned: r.textCleaned, numeric: r.numeric, skipped: r.skipped,
+    rows: r.rows.length,
+    saved: have?.n || 0,
+    attributes: r.attributes.slice(0, 80),
+    attributeCount: r.attributes.length,
+  });
+}
+
+// POST /api/clean/apply -> replaces the saved cleaned values with a fresh pass
+async function cleanApply(env) {
+  const r = await cleanScan(env);
+  const stmts = [env.DB.prepare('DELETE FROM product_spec_clean')];
+  for (const x of r.rows) {
+    stmts.push(
+      env.DB.prepare('INSERT OR REPLACE INTO product_spec_clean (product_id, key, text, num, unit, raw) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(x.pid, x.key, x.text, x.n, x.u, x.raw)
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json({ ok: true, saved: r.rows.length, numeric: r.numeric, textCleaned: r.textCleaned, skipped: r.skipped });
+}
+
+// POST /api/clean/revert -> forgets every cleaned value; the original specs were never changed
+async function cleanRevert(env) {
+  const r = await env.DB.prepare('DELETE FROM product_spec_clean').run();
+  return json({ ok: true, removed: r.meta?.changes ?? 0 });
+}
 
 // --- equivalents: products in the same group are interchangeable ---
 const groupOf = async (env, id) =>
@@ -4390,6 +4451,9 @@ export default {
       if ((m = path.match(/^\/api\/attributes\/(\d+)$/)) && method === 'DELETE') return await deleteAttribute(env, +m[1]);
       if ((m = path.match(/^\/api\/products\/(\d+)\/category$/)) && method === 'PUT') return await setProductCategory(env, +m[1], request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/attributes$/)) && method === 'PUT') return await setProductAttributes(env, +m[1], request);
+      if (path === '/api/clean/preview' && method === 'GET') return await cleanPreview(env);
+      if (path === '/api/clean/apply' && method === 'POST') return await cleanApply(env);
+      if (path === '/api/clean/revert' && method === 'POST') return await cleanRevert(env);
       if (path === '/api/columns' && method === 'GET') return json({ columns: await listColumns(env) });
       if (path === '/api/columns' && method === 'POST') return await addColumn(env, request);
       if ((m = path.match(/^\/api\/columns\/(\d+)$/)) && method === 'PUT') return await renameColumn(env, +m[1], request);

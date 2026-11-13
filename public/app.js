@@ -412,13 +412,54 @@ const DASH_COLS = [
   },
 ];
 
-// built-in columns plus the user's custom columns (key c:<id>)
+// ---- product attributes (spec values): shown as columns, sorted numerically when cleaned numbers exist ----
+// Cleaned values come from the "Clean up data" button: { t: tidy text, n: number in the base unit, u: unit }.
+const fmtNum = n => (n === null || n === undefined ? '' : Number(n).toLocaleString(undefined, { maximumSignificantDigits: 7 }));
+let attrCache = { src: null, list: [], byKey: new Map(), cols: [] };
+
+// every spec attribute in the loaded products: counts, and for numeric ones the unit and range
+function attrInfo() {
+  const src = state.dash.products;
+  if (attrCache.src === src) return attrCache;
+  const byKey = new Map();
+  for (const p of src) {
+    for (const k of Object.keys(p.specs || {})) {
+      if (!factText(p.specs[k])) continue;
+      const a = byKey.get(k) || byKey.set(k, { key: `s:${k}`, name: k, n: 0, nums: 0, unit: '', min: Infinity, max: -Infinity, ints: true, distinct: new Set() }).get(k);
+      a.n++;
+      const c = p.clean?.[k];
+      if (c && c.n !== null && c.n !== undefined) {
+        a.nums++;
+        a.unit = c.u || a.unit;
+        a.min = Math.min(a.min, c.n);
+        a.max = Math.max(a.max, c.n);
+        if (!Number.isInteger(c.n)) a.ints = false;
+        a.distinct.add(c.n);
+      }
+    }
+  }
+  const list = [...byKey.values()].map(a => ({ ...a, numeric: a.nums >= 2 && a.nums >= a.n * 0.6 }))
+    .sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
+  const cols = list.map(a => ({
+    key: a.key, label: a.unit && a.numeric ? `${a.name} (${a.unit})` : a.name, num: a.numeric, attr: a,
+    get: a.numeric
+      ? p => p.clean?.[a.name]?.n ?? null
+      : p => (p.clean?.[a.name]?.t ?? factText(p.specs?.[a.name])).toLowerCase(),
+    cell: a.numeric
+      ? p => { const c = p.clean?.[a.name]; return el('td', { class: 'num', text: c && c.n !== null ? fmtNum(c.n) : (factText(p.specs?.[a.name]) || '—'), title: factText(p.specs?.[a.name]) }); }
+      : p => el('td', { text: p.clean?.[a.name]?.t || factText(p.specs?.[a.name]) || '—' }),
+  }));
+  attrCache = { src, list, byKey: new Map(list.map(a => [a.key, a])), cols };
+  return attrCache;
+}
+
+// built-in columns, the user's custom columns (key c:<id>) and product attributes (key s:<name>)
 function allCols() {
   return DASH_COLS.concat(state.dash.columns.map(c => ({
     key: `c:${c.id}`, label: c.label, num: false, custom: c,
     get: p => (p.custom?.[c.id] || '').toLowerCase(),
     cell: p => customCell(p, c),
-  })));
+  })), attrInfo().cols);
 }
 
 function visibleCols() {
@@ -544,7 +585,7 @@ function columnPicker() {
   return el('details', { class: 'col-picker', open: !!dashUI?.pickerOpen, ontoggle: e => { if (dashUI) dashUI.pickerOpen = e.currentTarget.open; } },
     el('summary', { class: 'btn ghost small', text: 'Columns' }),
     el('div', { class: 'col-panel' },
-      el('ul', { class: 'col-list' }, allCols().map(c => el('li', {},
+      el('ul', { class: 'col-list' }, allCols().filter(c => !c.attr).map(c => el('li', {},
         el('label', { class: 'check' },
           el('input', { type: 'checkbox', checked: shown.has(c.key), onchange: e => toggle(c.key, e.target.checked) }),
           ' ', c.label),
@@ -553,7 +594,82 @@ function columnPicker() {
           onclick: () => removeCustom(c.custom),
         }, '×') : null))),
       addForm,
+      attrPicker(shown, toggle),
       el('button', { type: 'button', class: 'linkish muted small', onclick: () => saveVisible(allCols().filter(c => c.def !== false).map(c => c.key)) }, 'Reset to default')));
+}
+
+// ---- Clean up data: preview first, then apply; the original spec values are never changed ----
+async function openCleanup() {
+  const modal = openRefModal('Clean up data', el('p', { class: 'muted', text: 'Checking saved product specs…' }), { wide: true });
+  const show = async () => {
+    let r;
+    try {
+      r = await api('/api/clean/preview');
+    } catch (e) {
+      modal.setBody(el('p', { class: 'recipe-msg bad', text: e.message }));
+      return;
+    }
+    const unitTxt = a => (a.numeric ? (a.unit ? `number in ${a.unit}` : 'plain number') : '—');
+    const ex = a => a.samples.slice(0, 2).map(x => `${x.raw} → ${x.n !== null ? `${fmtNum(x.n)}${x.u ? ` ${x.u}` : ''}` : x.text}`).join('; ');
+    const busy = async (btn, fn) => {
+      btn.disabled = true;
+      try { await fn(); } catch (e) { notify('error', e.message); btn.disabled = false; }
+    };
+    const apply = el('button', { type: 'button', class: 'btn', disabled: !r.rows }, r.saved ? 'Apply again' : 'Apply cleanup');
+    apply.addEventListener('click', () => busy(apply, async () => {
+      const x = await api('/api/clean/apply', { method: 'POST', body: {} });
+      notify('ok', `Cleaned ${x.saved} values: ${x.numeric} read as numbers, ${x.textCleaned} tidied.`);
+      closeRefModal();
+      loadDashboard();
+    }));
+    const undo = r.saved ? el('button', { type: 'button', class: 'btn danger' }, 'Undo cleanup') : null;
+    if (undo) undo.addEventListener('click', () => busy(undo, async () => {
+      if (!confirm('Remove all cleaned values? The original values are untouched.')) { undo.disabled = false; return; }
+      const x = await api('/api/clean/revert', { method: 'POST', body: {} });
+      notify('ok', `Removed ${x.removed} cleaned values. Original specs are unchanged.`);
+      closeRefModal();
+      loadDashboard();
+    }));
+    modal.setBody(el('div', { class: 'stack-form' },
+      el('p', { text: `Scanned ${r.values} values on ${r.products} products.` }),
+      el('ul', { class: 'small' },
+        el('li', { text: `${r.numeric} values will be read as a number and unit (MHz → GHz, MB → GB, inches → mm…), so they sort and filter by value.` }),
+        el('li', { text: `${r.textCleaned} values will be tidied (HTML entities such as &nbsp;, stray spaces).` }),
+        r.skipped ? el('li', { text: `${r.skipped} values stay as text because their unit does not match the rest of that attribute.` }) : null),
+      el('p', { class: 'muted small', text: 'Nothing is overwritten: the original value is kept, and Undo removes the cleaned values. Pulling new specs later needs another Apply for those values. Nothing is fetched.' }),
+      r.saved ? el('p', { class: 'small', text: `Currently saved: ${r.saved} cleaned values.` }) : null,
+      r.attributes.length
+        ? el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+          el('thead', {}, el('tr', {}, ['Attribute', 'Becomes', 'Numbers', 'Tidied', 'Skipped', 'Example'].map((h, i) => el('th', { class: i > 0 && i < 5 && i > 1 ? 'num' : '', text: h })))),
+          el('tbody', {}, r.attributes.map(a => el('tr', {},
+            el('td', {}, el('strong', { text: a.key })), el('td', { text: unitTxt(a) }),
+            el('td', { class: 'num', text: a.numeric }), el('td', { class: 'num', text: a.textCleaned }), el('td', { class: 'num', text: a.skipped }),
+            el('td', { class: 'small muted', text: ex(a) }))))))
+        : el('p', { class: 'muted', text: 'No spec values to clean yet.' }),
+      r.attributeCount > r.attributes.length ? el('p', { class: 'muted small', text: `Showing ${r.attributes.length} of ${r.attributeCount} attributes.` }) : null,
+      el('div', { class: 'actions' }, apply, undo, el('button', { type: 'button', class: 'btn ghost', onclick: () => closeRefModal() }, 'Close'))));
+  };
+  show();
+}
+
+// product attributes as optional columns: type to find one, tick to show it, click its header to sort
+function attrPicker(shown, toggle) {
+  const cols = attrInfo().cols;
+  if (!cols.length) return el('p', { class: 'muted small', text: 'No product attributes yet. Pull manufacturer data first, then they can be added as columns here.' });
+  const search = el('input', { type: 'search', class: 'table-filter', placeholder: `Find an attribute (${cols.length})`, 'aria-label': 'Find an attribute' });
+  const list = el('ul', { class: 'col-list attr-list' }, cols.map(c => el('li', {},
+    el('label', { class: 'check', title: c.attr.numeric ? 'Numeric: sorts and filters by number' : 'Text' },
+      el('input', { type: 'checkbox', checked: shown.has(c.key), onchange: e => toggle(c.key, e.target.checked) }),
+      ' ', c.attr.name, ' ',
+      el('span', { class: 'muted small', text: `${c.attr.n}${c.attr.numeric ? ` · number${c.attr.unit ? `, ${c.attr.unit}` : ''}` : ''}` })))));
+  search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    for (const li of list.children) li.hidden = !!q && !li.textContent.toLowerCase().includes(q);
+  });
+  return el('div', { class: 'attr-picker' },
+    el('h3', { class: 'small', text: 'Product attributes' }),
+    el('p', { class: 'muted small', text: 'Spec values pulled from manufacturer pages. Run “Clean up data” so numbers (GHz, GB, mm…) sort and filter by value.' }),
+    search, list);
 }
 
 // ref: the price the lowest is compared with (our price for wholesale, the web median for websites).
@@ -660,7 +776,9 @@ const FILTER_LABELS = {
 const NO_TYPE = '(none)';
 
 const activeFilterCount = () => Object.entries(state.dash.filters).filter(([, v]) => v !== '' && v !== null).length +
-  state.dash.attrFilters.filter(a => a.value !== '').length;
+  state.dash.attrFilters.filter(attrActive).length;
+// a select filter is active once a value is picked; a range filter once either end moves off the data's limit
+const attrActive = a => (a.range ? (a.lo !== null && a.lo !== undefined) || (a.hi !== null && a.hi !== undefined) : a.value !== '');
 
 // ---- dynamic filters: built from what the loaded products actually carry (spec attributes and custom columns) ----
 const FACET_MAX_VALUES = 60;
@@ -689,9 +807,14 @@ function buildFacets(products) {
     for (const k of Object.keys(p.specs || {})) add(`s:${k}`, k, p);
     for (const k of Object.keys(p.custom || {})) add(`c:${k}`, colLabel.get(`c:${k}`) || `Column ${k}`, p);
   }
-  return [...facets.values()]
-    .filter(f => f.n >= 2 && f.values.size >= 2 && f.values.size <= FACET_MAX_VALUES)
-    .sort((a, b) => b.n - a.n || a.label.localeCompare(b.label));
+  const info = attrInfo().byKey;
+  const selects = [...facets.values()]
+    .filter(f => !info.get(f.key)?.numeric)
+    .filter(f => f.n >= 2 && f.values.size >= 2 && f.values.size <= FACET_MAX_VALUES);
+  // numeric attributes (cleaned numbers) get a min/max slider instead of a list of values
+  const ranges = attrInfo().list.filter(a => a.numeric && a.max > a.min)
+    .map(a => ({ key: a.key, label: a.name, n: a.nums, values: a.distinct, range: { min: a.min, max: a.max, unit: a.unit, ints: a.ints } }));
+  return [...selects, ...ranges].sort((a, b) => b.n - a.n || a.label.localeCompare(b.label));
 }
 const facetOptions = f => [...f.values].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], undefined, { numeric: true }));
 
@@ -719,7 +842,13 @@ function passesFilters(p) {
   if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
   if (f.mfr === 'nosite' && p.mfrSite) return false;
   for (const a of state.dash.attrFilters) {
-    if (a.value !== '' && facetValue(p, a.key).toLowerCase() !== a.value.toLowerCase()) return false;
+    if (!attrActive(a)) continue;
+    if (a.range) {
+      const v = p.clean?.[a.key.slice(2)]?.n;
+      if (v === null || v === undefined) return false;
+      if (a.lo !== null && a.lo !== undefined && v < a.lo - 1e-9) return false;
+      if (a.hi !== null && a.hi !== undefined && v > a.hi + 1e-9) return false;
+    } else if (facetValue(p, a.key).toLowerCase() !== a.value.toLowerCase()) return false;
   }
   const min = f.min === '' ? null : Number(f.min);
   const max = f.max === '' ? null : Number(f.max);
@@ -794,6 +923,7 @@ function attrFilterBar(facets) {
   const rows = s.attrFilters.map((a, i) => {
     const f = byKey.get(a.key);
     const label = f ? f.label : a.key.slice(2);
+    if (a.range) return f && f.range ? rangeFilter(a, f, i) : null;
     const opts = f ? facetOptions(f) : [];
     if (a.value && !opts.some(o => o[0] === a.value)) opts.push([a.value, 0]);
     return el('div', { class: 'field attr-filter' },
@@ -817,14 +947,66 @@ function attrFilterBar(facets) {
         'aria-label': 'Add an attribute filter',
         onchange: e => {
           if (!e.target.value) return;
-          s.attrFilters.push({ key: e.target.value, value: '' });
+          const f = byKey.get(e.target.value);
+          s.attrFilters.push(f && f.range ? { key: f.key, range: true, lo: null, hi: null } : { key: e.target.value, value: '' });
           paintFilters();
         },
       }, [el('option', { value: '', text: '+ Add attribute filter…' }),
-        ...free.map(f => el('option', { value: f.key, text: `${f.label} (${f.n} products, ${f.values.size} values)` }))]))
+        ...free.map(f => el('option', { value: f.key, text: f.range
+          ? `${f.label}${f.range.unit ? ` (${f.range.unit})` : ''}: slider, ${f.n} products`
+          : `${f.label} (${f.n} products, ${f.values.size} values)` }))]))
     : null;
   if (!rows.length && !add) return el('p', { class: 'muted small', text: 'No product attributes to filter on yet: specs and custom columns appear here once products have them.' });
-  return el('div', { class: 'toolbar filter-bar attr-filters' }, ...rows, add);
+  return el('div', { class: 'toolbar filter-bar attr-filters' }, ...rows.filter(Boolean), add);
+}
+
+// nice slider step for a numeric attribute: 1 for whole numbers, otherwise about 1/200 of the range
+function sliderStep(r) {
+  if (r.ints) return 1;
+  const span = r.max - r.min;
+  return Math.max(Number('1e' + Math.floor(Math.log10(span / 200))), 1e-6);
+}
+
+// min/max slider (plus exact boxes) for a numeric attribute; the unit comes from the cleaned data
+function rangeFilter(a, f, i) {
+  const s = state.dash;
+  const { min, max, unit } = f.range;
+  const step = sliderStep(f.range);
+  const dec = Math.max(0, Math.ceil(-Math.log10(step)));
+  const snap = v => Math.min(max, Math.max(min, Number(Number(v).toFixed(dec))));
+  const u = unit ? ` ${unit}` : '';
+  const out = el('div', { class: 'muted small range-out' });
+  const refresh = () => {
+    const lo = a.lo ?? min, hi = a.hi ?? max;
+    out.textContent = `${fmtNum(lo)}${u} – ${fmtNum(hi)}${u}`;
+  };
+  const apply = debounce(() => { renderDashSummary(); renderDashTable(); }, 150);
+  const mk = (type, key) => {
+    const input = el('input', { type, min, max, step, 'aria-label': `${f.label} ${key === 'lo' ? 'minimum' : 'maximum'}${u}`, value: a[key] ?? (key === 'lo' ? min : max) });
+    input.addEventListener('input', () => {
+      if (input.value === '' && type === 'number') { a[key] = null; refresh(); apply(); return; }
+      let v = snap(input.value);
+      if (key === 'lo') v = Math.min(v, a.hi ?? max); else v = Math.max(v, a.lo ?? min);
+      a[key] = (key === 'lo' ? v <= min : v >= max) ? null : v;
+      if (type === 'range') { /* the number boxes follow the sliders */ for (const o of box.querySelectorAll('input[type=number]')) if (o.dataset.k === key) o.value = a[key] ?? (key === 'lo' ? min : max); }
+      else for (const o of box.querySelectorAll('input[type=range]')) if (o.dataset.k === key) o.value = a[key] ?? (key === 'lo' ? min : max);
+      refresh(); apply();
+    });
+    input.dataset.k = key;
+    return input;
+  };
+  const box = el('div', { class: 'field attr-filter range-filter' },
+    el('span', { text: `${f.label}${unit ? ` (${unit})` : ''}` }),
+    el('div', { class: 'range' },
+      mk('number', 'lo'), el('span', { class: 'muted', text: '–' }), mk('number', 'hi'),
+      el('button', {
+        type: 'button', class: 'btn ghost small', 'aria-label': `Remove ${f.label} filter`,
+        onclick: () => { s.attrFilters.splice(i, 1); paintFilters(); renderDashSummary(); renderDashTable(); },
+      }, '×')),
+    el('div', { class: 'dual-range' }, mk('range', 'lo'), mk('range', 'hi')),
+    out);
+  refresh();
+  return box;
 }
 
 async function loadDashboard() {
@@ -894,7 +1076,10 @@ function filterLabel() {
     if (v === '' || k === 'min' || k === 'max') continue;
     parts.push(k === 'type' ? (v === NO_TYPE ? 'no type' : v) : (FILTER_LABELS[k]?.[v] || v));
   }
-  for (const a of s.attrFilters) if (a.value !== '') parts.push(`${a.key.slice(2)}: ${a.value}`);
+  for (const a of s.attrFilters) {
+    if (!attrActive(a)) continue;
+    parts.push(a.range ? `${a.key.slice(2)}: ${a.lo ?? 'min'}–${a.hi ?? 'max'}` : `${a.key.slice(2)}: ${a.value}`);
+  }
   if (f.min !== '' || f.max !== '') parts.push(`our price ${f.min || '0'}–${f.max || '∞'}`);
   return parts.length ? parts.join(', ') : 'all shown products';
 }
@@ -1079,7 +1264,7 @@ function renderDashTable() {
         class: 'sort',
         onclick: () => {
           if (s.sort.key === c.key) s.sort.dir *= -1;
-          else s.sort = { key: c.key, dir: 1 };
+          else s.sort = { key: c.key, dir: c.attr && c.num ? -1 : 1 };
           renderDashTable();
         },
       }, c.label, active ? el('span', { 'aria-hidden': 'true', text: s.sort.dir > 0 ? ' ▲' : ' ▼' }) : null));
@@ -1094,7 +1279,8 @@ function renderDashTable() {
     }, cols.map(c => c.cell(p))))
     : [el('tr', {}, el('td', { colspan: cols.length, class: 'empty', text: 'No products match.' }))];
 
-  dashUI.picker.replaceChildren(columnPicker());
+  dashUI.picker.replaceChildren(el('div', { class: 'picker-row' }, columnPicker(),
+    el('button', { type: 'button', class: 'btn ghost small', title: 'Tidy spec values and read numbers with units', onclick: openCleanup }, 'Clean up data')));
 
   dashUI.table.replaceChildren(
     el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)));
@@ -2412,7 +2598,7 @@ function manufacturersSection(list) {
         m.blockedUntil ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(m.blockedUntil)}` })
           : m.discovered ? [el('span', { class: 'muted', text: 'Found automatically · ' }), confBadge(m.discovered.confidence)]
             : el('span', { class: 'muted', text: 'Entered' })),
-      el('td', { class: 'num' }, editBtn(open)),
+      el('td', { class: 'num nowrap' }, brandActions(m), ' ', editBtn(open)),
     ], `${m.brand}: open details`);
   }));
   return el('section', { class: 'card-block' },
@@ -2442,6 +2628,54 @@ function manufacturersSection(list) {
         render();
       },
     }, brandIn, domainIn, el('button', { type: 'submit', class: 'btn' }, 'Add manufacturer')));
+}
+
+// per-brand buttons: open this brand's products on the dashboard, or find their pages on its website and pull the data
+const BRAND_BATCH = 25;
+const brandPull = { id: null, stop: false };
+function brandActions(m) {
+  const view = el('button', {
+    type: 'button', class: 'btn ghost small', title: `Show ${m.brand} products on the dashboard`,
+    onclick: () => { state.dash.brand = m.brand; location.hash = '#/'; },
+  }, 'View products');
+  const pull = el('button', { type: 'button', class: 'btn small', title: `Find each ${m.brand} product's page on its website and fill in blank details` }, 'Find pages & pull data');
+  if (!m.domain || m.blockedUntil) {
+    pull.disabled = true;
+    pull.title = m.blockedUntil ? `Paused until ${fmtWhen(m.blockedUntil)}` : 'Save a website for this brand first';
+  }
+  pull.addEventListener('click', async () => {
+    if (brandPull.id === m.id) { brandPull.stop = true; pull.textContent = 'Stopping…'; pull.disabled = true; return; }
+    if (brandPull.id !== null || mfrIndex.running) { notify('warn', 'Another manufacturer pull is running. Wait for it or stop it first.'); return; }
+    let ids;
+    try {
+      const info = await api('/api/manufacturers/pending');
+      ids = (info.manufacturers.find(x => x.id === m.id)?.pending || []).slice(0, BRAND_BATCH);
+    } catch (e) { notify('error', e.message); return; }
+    if (!ids.length) { notify('ok', `${m.brand}: every product with an SKU, MPN or EAN already has its page, or was not found recently.`); return; }
+    brandPull.id = m.id; brandPull.stop = false;
+    pull.textContent = `Stop (0/${ids.length})`;
+    let found = 0, missed = 0, paused = false;
+    const errors = [];
+    for (const [i, id] of ids.entries()) {
+      if (brandPull.stop) break;
+      try {
+        await api(`/api/products/${encodeURIComponent(id)}/manufacturer`, { method: 'POST', body: { bulk: true } });
+        found++;
+      } catch (e) {
+        if (e.status === 401) break;
+        if (e.status === 409) { paused = true; errors.push(e.message); break; }
+        missed++; errors.push(`product ${id}: ${e.message}`);
+      }
+      pull.textContent = `Stop (${i + 1}/${ids.length})`;
+    }
+    const stopped = brandPull.stop;
+    brandPull.id = null; brandPull.stop = false;
+    notify(missed || paused ? 'warn' : 'ok',
+      `${m.brand}: ${stopped ? 'stopped' : 'done'}, ${found} pages found, ${missed} not found${paused ? ', site asked us to back off and is paused' : ''}. Press again for the next ${BRAND_BATCH}.`,
+      errors.slice(0, 50));
+    render();
+  });
+  return el('span', { class: 'brand-actions' }, view, ' ', pull);
 }
 
 function openMfrModal(m) {
