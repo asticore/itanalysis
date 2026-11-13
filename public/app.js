@@ -2083,6 +2083,7 @@ const REF_TABS = [
   { id: 'categories', label: 'Categories' },
   { id: 'feeds', label: 'Competitors / our feed' },
   { id: 'retail', label: 'Retail website feeds' },
+  { id: 'discover', label: 'Find new websites' },
 ];
 
 async function viewReferences(match, params) {
@@ -2105,6 +2106,8 @@ async function viewReferences(match, params) {
       mfrIndexSection(),
       domainImportSection('manufacturers'),
     ];
+  } else if (tab === 'discover') {
+    body = discoverView(await api('/api/competitors'));
   } else if (tab === 'categories') {
     body = [categoriesSection(await api('/api/categories'))];
   } else if (tab === 'feeds') {
@@ -2138,6 +2141,11 @@ function domainImportSection(target) {
   });
   const file = el('input', { type: 'file', accept: '.txt,.csv,.tsv,text/plain,text/csv', 'aria-label': 'Upload a list' });
   const replace = el('input', { type: 'checkbox' });
+  const checkBox = el('input', { type: 'checkbox' });
+  const stopCheck = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop checking');
+  let stopChecking = false;
+  stopCheck.addEventListener('click', () => { stopChecking = true; });
+  let current = null;   // rows from the last preview, with sitemap check results
   const previewBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Preview');
   const importBtn = el('button', { type: 'button', class: 'btn', hidden: true }, 'Import');
   const out = el('div', { role: 'status' });
@@ -2149,43 +2157,92 @@ function domainImportSection(target) {
       const text = await f.text();
       ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + text.trim();
       importBtn.hidden = true;
+      current = null;
       out.replaceChildren();
     } catch (e) {
       notify('error', `Could not read ${f.name}: ${e.message}`);
     }
     file.value = '';
   });
-  ta.addEventListener('input', () => { importBtn.hidden = true; });
+  ta.addEventListener('input', () => { importBtn.hidden = true; current = null; });
+
+  const acts = { add: 'Add', update: 'Update', skip: 'Skip' };
+  const willImport = x => (x.action === 'add' || x.action === 'update') && (!x.check || x.check.lists || x.override);
+  const paintRows = () => {
+    const r = current;
+    const rows = r.rows;
+    const n = rows.filter(willImport).length;
+    const held = rows.filter(x => (x.action === 'add' || x.action === 'update') && x.check && !x.check.lists && !x.override).length;
+    out.replaceChildren(
+      el('p', { class: 'small', text: `${n} to add or update, ${rows.filter(x => x.action === 'skip').length} already saved or unusable${held ? `, ${held} held back because their sitemap shows no products (tick “Add anyway” to override)` : ''}. Addresses are saved as the site’s host name (paths are dropped).` }),
+      el('div', { class: 'table-wrap' },
+        el('table', { class: 'data' },
+          el('thead', {}, el('tr', {}, ['Line', isMfr ? 'Brand' : 'Name', 'Website', 'Action', 'Sitemap check', 'Note', ''].map(h => el('th', { text: h })))),
+          el('tbody', {}, rows.map(x => {
+            const hold = (x.action === 'add' || x.action === 'update') && x.check && !x.check.lists;
+            const over = hold ? el('input', { type: 'checkbox', checked: !!x.override, 'aria-label': `Add ${x.domain} anyway` }) : null;
+            if (over) over.addEventListener('change', () => { x.override = over.checked; paintRows(); });
+            return el('tr', {},
+              el('td', { class: 'small', text: x.line }),
+              el('td', { text: x.name || '—' }),
+              el('td', { text: x.domain || '—' }),
+              el('td', {}, el('span', { class: willImport(x) ? 'ok' : 'muted', text: hold && !x.override ? 'Skip (no products)' : acts[x.action] || x.action })),
+              el('td', { class: x.check ? (x.check.lists ? 'small ok' : 'small bad') : 'small muted', text: x.check ? (x.check.lists ? 'Lists products' : 'No products') + ` — ${x.check.note}` : (x.checking ? 'Checking…' : '') }),
+              el('td', { class: 'small muted', text: x.note || (isMfr && x.products ? `${x.products} product${x.products === 1 ? '' : 's'}` : '') }),
+              el('td', {}, over, over ? ' Add anyway' : null));
+          })))));
+    importBtn.hidden = !n;
+    importBtn.textContent = `Import ${n}`;
+  };
+
+  // one request per domain, one at a time with a pause, from this tab; Stop ends it after the current site
+  const checkSites = async () => {
+    const todo = current.rows.filter(x => (x.action === 'add' || x.action === 'update') && x.domain);
+    stopChecking = false;
+    stopCheck.hidden = false;
+    let i = 0;
+    for (const x of todo) {
+      if (stopChecking) break;
+      i++;
+      x.checking = true;
+      previewBtn.replaceChildren(spinner(), ` Checking ${i} of ${todo.length}…`);
+      paintRows();
+      try {
+        x.check = await api('/api/import/check', { method: 'POST', body: { domain: x.domain } });
+      } catch (e) {
+        x.check = { lists: false, note: `could not check: ${e.message}` };
+      }
+      x.checking = false;
+      paintRows();
+      if (i < todo.length && !stopChecking) await new Promise(res => setTimeout(res, 1500));
+    }
+    stopCheck.hidden = true;
+    const left = todo.filter(x => !x.check).length;
+    if (left) notify('error', `Stopped: ${left} site${left === 1 ? '' : 's'} not checked yet. Unchecked sites are still imported; press Preview again to start over.`);
+  };
 
   const run = async dryRun => {
     if (!ta.value.trim()) { notify('error', 'Paste or upload at least one website address.'); return; }
     previewBtn.disabled = true;
     importBtn.disabled = true;
     try {
-      const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun, replace: replace.checked } });
       if (!dryRun) {
-        notify('ok', `Imported: ${r.added} added, ${r.updated} updated, ${r.skipped} skipped.`);
+        // only the lines that passed (or were overridden) are sent
+        const lines = current ? current.rows.filter(willImport).map(x => x.line) : ta.value.split(/\r?\n/);
+        const r = await api('/api/import/domains', { method: 'POST', body: { target, text: lines.join('\n'), dryRun: false, replace: replace.checked } });
+        notify('ok', `Imported: ${r.added} added, ${r.updated} updated, ${r.skipped} skipped${current && current.rows.some(x => x.check && !x.check.lists && !x.override) ? `; ${current.rows.filter(x => x.check && !x.check.lists && !x.override).length} held back (no products in sitemap)` : ''}.`);
         render();
         return;
       }
-      const acts = { add: 'Add', update: 'Update', skip: 'Skip' };
-      out.replaceChildren(
-        el('p', { class: 'small', text: `${r.added} to add, ${r.updated} to update, ${r.skipped} skipped. Addresses are saved as the site’s host name (paths are dropped).` }),
-        el('div', { class: 'table-wrap' },
-          el('table', { class: 'data' },
-            el('thead', {}, el('tr', {}, ['Line', isMfr ? 'Brand' : 'Name', 'Website', 'Action', 'Note'].map(h => el('th', { text: h })))),
-            el('tbody', {}, r.rows.map(x => el('tr', {},
-              el('td', { class: 'small', text: x.line }),
-              el('td', { text: x.name || '—' }),
-              el('td', { text: x.domain || '—' }),
-              el('td', {}, el('span', { class: x.action === 'skip' ? 'muted' : 'ok', text: acts[x.action] || x.action })),
-              el('td', { class: 'small muted', text: x.note || (isMfr && x.products ? `${x.products} product${x.products === 1 ? '' : 's'}` : '') })))))));
-      importBtn.hidden = !(r.added || r.updated);
-      importBtn.textContent = `Import ${r.added + r.updated}`;
+      const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun: true, replace: replace.checked } });
+      current = r;
+      paintRows();
+      if (checkBox.checked) await checkSites();
     } catch (e) {
       notify('error', e.message, e.details);
     } finally {
       previewBtn.disabled = false;
+      previewBtn.textContent = 'Preview';
       importBtn.disabled = false;
     }
   };
@@ -2201,7 +2258,8 @@ function domainImportSection(target) {
     el('div', { class: 'actions' },
       el('label', { class: 'field' }, el('span', { text: 'Or upload a list' }), file),
       isMfr ? el('label', { class: 'check' }, replace, ' Replace the website of a brand that already has one') : null),
-    el('div', { class: 'actions' }, previewBtn, importBtn),
+    el('label', { class: 'check' }, checkBox, ' Check for products first: read each site’s sitemap when you press Preview (one site at a time, paced) and only add sites whose sitemap lists products. Skipped sites show why, and you can override.'),
+    el('div', { class: 'actions' }, previewBtn, stopCheck, importBtn),
     out);
 }
 
@@ -2382,6 +2440,7 @@ function tableFilter(tbody, placeholder) {
   input.addEventListener('input', () => {
     const q = input.value.trim().toLowerCase();
     for (const tr of tbody.rows) tr.hidden = !!q && !tr.textContent.toLowerCase().includes(q);
+    tbody.dispatchEvent(new Event('filterchange'));
   });
   return input;
 }
@@ -2587,30 +2646,38 @@ function mfrTriedModal(r) {
 function manufacturersSection(list) {
   const brandIn = el('input', { type: 'text', placeholder: 'Brand (as on your products)', 'aria-label': 'Brand' });
   const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': 'Manufacturer website' });
-  const tbody = el('tbody', {}, list.map(m => {
+  const tbody = el('tbody', {});
+  const bulk = bulkSiteTools('manufacturer', tbody);
+  tbody.replaceChildren(...list.map(m => {
     const open = () => openMfrModal(m);
     const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
-    return openRow(open, [
+    const ex = bulk.add(m, null);
+    const tr = openRow(open, [
+      ex.checkTd,
       el('td', {}, el('strong', { text: m.brand })),
       el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: m.domain }) : el('span', { class: 'muted', text: 'No website' })),
       el('td', { class: 'num', text: m.products || 0 }),
+      ex.statusTd,
       el('td', { class: 'small' },
         m.blockedUntil ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(m.blockedUntil)}` })
           : m.discovered ? [el('span', { class: 'muted', text: 'Found automatically · ' }), confBadge(m.discovered.confidence)]
             : el('span', { class: 'muted', text: 'Entered' })),
       el('td', { class: 'num nowrap' }, brandActions(m), ' ', editBtn(open)),
     ], `${m.brand}: open details`);
+    bulk.rows.get(m.id).tr = tr;
+    return tr;
   }));
   return el('section', { class: 'card-block' },
     el('div', { class: 'section-head' },
       el('h2', { text: `Manufacturer websites (${list.length})` }),
       list.length > 8 ? tableFilter(tbody, 'Filter brands') : null),
-    el('p', { class: 'muted small', text: 'One website per brand. Click a row to see its details, correct the website, or delete it.' }),
+    el('p', { class: 'muted small', text: 'One website per brand. Click a row to see its details, work out its recipe, index its sitemap, correct the website, or delete it.' }),
+    list.length ? bulk.bar() : null,
     list.length
       ? el('div', { class: 'table-wrap' },
         el('table', { class: 'data compact' },
           el('thead', {}, el('tr', {},
-            el('th', { text: 'Brand' }), el('th', { text: 'Website' }), el('th', { class: 'num', text: 'Products' }), el('th', { text: 'Source' }), el('th', {}))),
+            el('th', {}, bulk.headCheck), el('th', { text: 'Brand' }), el('th', { text: 'Website' }), el('th', { class: 'num', text: 'Products' }), el('th', { text: 'Structure / sitemap' }), el('th', { text: 'Source' }), el('th', {}))),
           tbody))
       : el('p', { class: 'muted', text: 'None yet. Use Find brand websites above, import a list, or add one below.' }),
     el('form', {
@@ -2681,6 +2748,7 @@ function brandActions(m) {
 function openMfrModal(m) {
   const domainIn = el('input', { type: 'text', value: m.domain || '', placeholder: 'manufacturer.com', 'aria-label': `Website for ${m.brand}` });
   const searchIn = el('input', { type: 'text', value: m.searchUrl || '', placeholder: 'https://manufacturer.com/search?q={q} (optional)', 'aria-label': `Search URL for ${m.brand}` });
+  const regionIn = el('input', { type: 'text', value: m.regionPath || '', placeholder: m.regionAuto ? `auto: ${m.regionAuto}` : 'auto (en-au preferred)', 'aria-label': `Region path for ${m.brand}`, maxlength: 8 });
   const save = async body => {
     try {
       await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'PUT', body });
@@ -2695,7 +2763,7 @@ function openMfrModal(m) {
   const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
   openRefModal(m.brand, el('form', {
     class: 'stack-form',
-    onsubmit: e => { e.preventDefault(); save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim() }); },
+    onsubmit: e => { e.preventDefault(); save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim(), regionPath: regionIn.value.trim() }); },
   },
   el('p', { class: 'muted small', text: `${m.products || 0} product${m.products === 1 ? '' : 's'} with this brand.` }),
   m.discovered
@@ -2704,10 +2772,15 @@ function openMfrModal(m) {
     : null,
   el('label', { class: 'field' }, el('span', { text: 'Website' }), domainIn),
   link ? el('p', { class: 'small' }, el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: `Open ${m.domain}` })) : null,
+  el('label', { class: 'field' }, el('span', { text: 'Region path (optional)' }), regionIn),
+  el('p', { class: 'muted small', text: m.regions && m.regions.length
+    ? `Some sites keep each country under a path, e.g. benq.com/en-au/ (not au.benq.com). Leave blank to auto-detect (en-au preferred); type another such as en-us, or "all" to keep every region. ${m.regionUsed ? `Indexing only /${m.regionUsed}/ pages and global ones. ` : ''}Seen in the sitemap: ${m.regions.slice(0, 12).join(', ')}.`
+    : 'Some sites keep each country under a path, e.g. benq.com/en-au/ (not au.benq.com). Leave blank to auto-detect from the sitemap (en-au preferred); type another such as en-us, or "all" to keep every region. Applies the next time you press Index sitemap.' }),
   el('label', { class: 'field' }, el('span', { text: 'Search URL (optional)' }), searchIn),
   el('p', { class: 'muted small', text: 'A product page’s “Search manufacturer site” button looks the product up on this site (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
   m.linkPattern ? el('p', { class: 'muted small' }, 'Learned product link pattern: ', el('code', { text: m.linkPattern })) : null,
   m.domain ? structureBlock('manufacturer', m.id, m.brand, { structure: m.structure }) : null,
+  m.domain ? siteIndexBlock({ ...m, name: m.brand }, 'manufacturer') : null,
   m.blockedUntil
     ? el('div', { class: 'recipe-msg bad' }, `Paused until ${fmtWhen(m.blockedUntil)} (the site asked us to back off). `,
       el('button', { type: 'button', class: 'btn small', onclick: () => save({ unblock: true }) }, 'Clear pause'))
@@ -2871,6 +2944,9 @@ function structureBlock(kind, id, name, recipeObj, onDone) {
       el('p', { text: `Analysed ${fmtWhen(st.analyzedAt)} with ${st.requests} request${st.requests === 1 ? '' : 's'}.${st.summary ? ' Recipe: ' + st.summary + '.' : ''}` }),
       el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' }, el('tbody', {}, rows))),
       filled && filled.length ? el('p', { class: 'ok', text: `Saved to the recipe: ${filled.join(', ')} (values you set by hand are kept).` }) : null,
+      st.strategies && st.strategies.length ? el('div', {},
+        el('h5', { text: 'What was tried' }),
+        el('ul', { class: 'small' }, st.strategies.map(x => el('li', {}, el('strong', { class: x.ok ? 'ok' : 'bad', text: `${x.ok ? '✓' : '✗'} ${x.label}: ` }), x.detail)))) : null,
       ...(st.notes || []).map(n => el('p', { class: 'muted', text: n })));
   };
   if (recipeObj && recipeObj.structure) paint(recipeObj.structure, null);
@@ -2893,10 +2969,41 @@ function structureBlock(kind, id, name, recipeObj, onDone) {
       btn.textContent = 'Work out recipe';
     }
   });
+  // Re-map: forget what was learned automatically (never values typed by hand) and try other ways
+  const sitemapIn = el('input', { type: 'text', placeholder: 'https://example.com/sitemap.xml (optional)', 'aria-label': 'Sitemap address' });
+  const priceIn = el('input', { type: 'text', placeholder: 'span.price, .price, [data-price], meta:product:price:amount (optional)', 'aria-label': 'Price selector' });
+  const remapBtn = el('button', { type: 'button', class: 'btn small ghost' }, 'Re-map / try another way');
+  remapBtn.addEventListener('click', async () => {
+    remapBtn.disabled = true;
+    remapBtn.replaceChildren(spinner(), ' Trying other ways (can take a minute)…');
+    try {
+      const r = await api(`${base}/remap`, { method: 'POST', body: { sitemapUrl: sitemapIn.value.trim() || undefined, priceSelector: priceIn.value.trim() || undefined } });
+      if (r.blocked) {
+        out.replaceChildren(el('p', { class: 'bad', text: `The site asked us to back off. Paused until ${fmtWhen(r.until)}.` }));
+      } else {
+        paint(r.structure, r.filled);
+        if (r.discarded && r.discarded.length) out.append(el('p', { class: 'muted small', text: `Forgot the auto-learned: ${r.discarded.join(', ')}.` }));
+        const w = r.worked || {};
+        notify(w.price && w.find ? 'ok' : 'error', `${name}: ${w.find ? `products found via ${w.find}` : 'no way found to list products'}, price ${w.price ? 'found' : 'not found'}.`);
+        if (onDone) onDone();
+      }
+    } catch (e) {
+      notify('error', e.message, e.details);
+    } finally {
+      remapBtn.disabled = false;
+      remapBtn.textContent = 'Re-map / try another way';
+    }
+  });
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site structure' }),
     el('p', { class: 'muted small', text: 'Looks at robots.txt, the home page, one sitemap and one product page (5 requests at most, paced) to find the product URL pattern, search URL and where the price, EAN, MPN and SKU are. Saved as this site’s recipe. Only runs when you press the button.' }),
     el('div', { class: 'actions' }, btn),
+    el('details', {},
+      el('summary', { class: 'small', text: 'Not working or not mapped? Re-map' }),
+      el('p', { class: 'muted small', text: 'Forgets what was learned automatically (anything you typed by hand is kept) and tries other ways: sitemap addresses (yours first, then robots.txt and common places), category pages, a DuckDuckGo site: search, and every price location (JSON-LD, meta tags, microdata, data attributes, CSS class). Shows what worked and why the rest failed. Paced, at most 14 requests, only when you press the button.' }),
+      el('label', { class: 'field' }, el('span', { text: 'Sitemap address (optional)' }), sitemapIn),
+      el('label', { class: 'field' }, el('span', { text: 'Price selector (optional)' }), priceIn),
+      el('div', { class: 'actions' }, remapBtn)),
     out);
 }
 
@@ -2920,7 +3027,8 @@ function commonPatternSection() {
 }
 
 // Sitemap index and page crawl controls for one website.
-function siteIndexBlock(c) {
+function siteIndexBlock(c, kind = 'retail') {
+  const mfr = kind === 'manufacturer';
   const statusEl = el('div', { class: 'muted small', role: 'status', text: 'Loading index status…' });
   const resultEl = el('div', { class: 'muted small', role: 'status' });
   const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
@@ -2933,8 +3041,12 @@ function siteIndexBlock(c) {
   const allBox = el('input', { type: 'checkbox', 'aria-label': `Crawl all pages for ${c.name}` });
   const allLabel = el('label', { class: 'muted small' }, allBox, ' Looser match (brand or product type alone is enough)');
   const styleEl = el('div', { class: 'muted small' });
-  const base = `/api/sites/${encodeURIComponent(c.id)}`;
+  const sitemapEl = el('div', { class: 'muted small', role: 'status' });
+  const verdictEl = el('div', { class: 'muted small', role: 'status' });
+  const pagesBtn = el('button', { type: 'button', class: 'btn small' }, 'View pages');
+  const base = `${mfr ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(c.id)}`;
   const BATCH = 15;
+  const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts, sitemapIndex: c.sitemapIndex };   // manufacturers have no status endpoint
 
   let running = null;   // 'index' | 'crawl' | 'refresh' | null
   let remaining = { crawl: null, refresh: null };   // what the last batch said is left, shown on the buttons
@@ -2979,11 +3091,23 @@ function siteIndexBlock(c) {
   }
 
   async function refresh() {
+    if (mfr) {
+      statusEl.textContent = mfrState.pages == null ? 'Sitemap not indexed yet.' : `${fmt(mfrState.pages)} pages stored`;
+      const msi = mfrState.sitemapIndex;
+      if (msi) sitemapEl.textContent = `Sitemaps: ${sitemapLine(msi)}${msi.done ? '' : `. ${fmt(msi.read)} of ${fmt(msi.found)} indexed, press Index sitemap again to continue`}.`;
+      if (mfrState.note) {
+        verdictEl.textContent = mfrState.note;
+        verdictEl.className = mfrState.lists === false ? 'recipe-msg bad' : 'muted small';
+      }
+      return;
+    }
     try {
       const s = await api(base);
       let text = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
       if (s.skipped !== undefined && s.skipped !== null) text += ` · ${fmt(s.skipped)} skipped (robots.txt)`;
       statusEl.textContent = text;
+      const si = s.recipe && s.recipe.sitemapIndex;
+      if (si) sitemapEl.textContent = `Sitemaps: ${sitemapLine(si)}${si.done ? '' : `. ${fmt(si.read)} of ${fmt(si.found)} indexed, press Index sitemap again to continue`}.`;
       const st = s.recipe && s.recipe.urlStyle;
       const spot = s.recipe && s.recipe.priceSpot;
       const bits = [];
@@ -2993,6 +3117,11 @@ function siteIndexBlock(c) {
       }
       if (spot) bits.push(`Price read from ${spot.label || spot.type}`);
       styleEl.textContent = bits.join(' · ');
+      const rc = s.recipe || {};
+      if (rc.listsProductsNote) {
+        verdictEl.textContent = rc.listsProductsNote;
+        verdictEl.className = rc.listsProducts === false ? 'recipe-msg bad' : 'muted small';
+      }
       const until = toMs(s.blockedUntil);
       if (until && until > Date.now()) applyPause(until);
       else if (pause && pause.until && pause.until <= Date.now()) { pause = null; paintPause(); }
@@ -3042,13 +3171,26 @@ function siteIndexBlock(c) {
     }
   }
 
+  // one press reads as many sitemaps as one request safely can; press again to carry on where it stopped
+  const sitemapLine = r => {
+    const bits = [`${fmt(r.found)} sitemap${r.found === 1 ? '' : 's'} found`, `${fmt(r.read)} read`];
+    if (r.failed) bits.push(`${fmt(r.failed)} failed`);
+    if (r.skipped) bits.push(`${fmt(r.skipped)} skipped (tag/category/blog)`);
+    return bits.join(', ');
+  };
   indexBtn.addEventListener('click', async () => {
     running = 'index'; paintButtons();
     errEl.textContent = ''; resultEl.textContent = '';
     try {
       const r = await api(`${base}/index`, { method: 'POST' });
-      resultEl.textContent = `Indexed ${fmt(r.pages)} product URLs from ${fmt(r.sitemaps)} sitemaps` +
-        (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '.';
+      if (r.blocked) { applyPause(r.until); resultEl.textContent = 'The site asked us to back off, so nothing more was fetched.'; }
+      else {
+        resultEl.textContent = `Stored ${fmt(r.pages)} page URLs (${fmt(r.productLike)} look like products). Sitemaps: ${sitemapLine(r)}.` +
+          (r.done ? '' : ` ${fmt(r.read)} of ${fmt(r.found)} sitemaps indexed, press again to continue (${fmt(r.pending)} left).`) +
+          (r.capped ? ' Page limit reached for this site.' : '') + ' Nothing else was fetched.' + (r.done && r.note ? ` ${r.note}` : '');
+        if (r.failures && r.failures.length) resultEl.textContent += ` Failed: ${r.failures.map(f => `${f.u} (${f.why})`).join('; ')}.`;
+        if (mfr) { mfrState.pages = r.pages; mfrState.note = r.note; mfrState.lists = r.listsProducts; mfrState.sitemapIndex = r; }
+      }
     } catch (e) {
       showError(e);
     } finally {
@@ -3057,6 +3199,7 @@ function siteIndexBlock(c) {
     }
   });
 
+  pagesBtn.addEventListener('click', () => openRefModal(`${c.name}: indexed pages`, sitePagesView(c, kind), { wide: true }));
   crawlBtn.addEventListener('click', () => { if (!running) runBatch('crawl'); });
   refreshBtn.addEventListener('click', () => { if (!running) runBatch('refresh'); });
 
@@ -3064,7 +3207,7 @@ function siteIndexBlock(c) {
     clearBtn.disabled = true;
     errEl.textContent = '';
     try {
-      await api(`${base}/unblock`, { method: 'POST' });
+      await (mfr ? api(base, { method: 'PUT', body: { unblock: true } }) : api(`${base}/unblock`, { method: 'POST' }));
       pause = null; paintPause();
       await refresh();
     } catch (e) {
@@ -3079,38 +3222,330 @@ function siteIndexBlock(c) {
 
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site index' }),
-    el('p', { class: 'muted small', text: 'Index reads the site\'s sitemap and stores product URLs. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
+    el('p', { class: 'muted small', text: 'Index reads only the site\'s sitemap (robots.txt and the sitemap files, nothing else) and stores every page URL. Price lookups search these stored URLs first, before the live site. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
     statusEl,
-    styleEl,
+    verdictEl,
+    mfr ? null : styleEl,
+    sitemapEl,
     pauseEl,
-    el('div', { class: 'actions' }, indexBtn, crawlBtn, refreshBtn),
-    el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
-    allLabel,
+    el('div', { class: 'actions' }, indexBtn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn),
+    mfr ? null : el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
+    mfr ? null : allLabel,
     resultEl,
     errEl);
+}
+
+// table of every stored page for one website: search box, 100 per page (reads the database only)
+function sitePagesView(c, kind = 'retail') {
+  const PAGE = 100;
+  const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(c.id)}/pages`;
+  let offset = 0;
+  let q = '';
+  const qIn = el('input', { type: 'search', placeholder: 'Search URL, name, SKU (Enter)', 'aria-label': 'Search indexed pages' });
+  const info = el('div', { class: 'muted small', role: 'status' });
+  const tbody = el('tbody', {});
+  const prev = el('button', { type: 'button', class: 'btn small' }, 'Previous');
+  const next = el('button', { type: 'button', class: 'btn small' }, 'Next');
+  const KIND = { product: 'Product', listing: 'Listing', other: 'Other' };
+  async function load() {
+    info.textContent = 'Loading…';
+    try {
+      const r = await api(`${base}?limit=${PAGE}&offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ''}`);
+      tbody.replaceChildren(...r.pages.map(pg => {
+        const link = safeUrl(pg.url);
+        let path = pg.url;
+        try { const u = new URL(pg.url); path = u.pathname + u.search; } catch {}
+        return el('tr', {},
+          el('td', { class: 'small' }, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: path }) : path),
+          el('td', { class: 'small', text: pg.name || '' }),
+          el('td', { class: 'small', text: KIND[pg.kind] || '' }),
+          el('td', { class: 'small', text: pg.product_sku || '' }),
+          el('td', { class: 'num small', text: pg.last_price != null ? `$${Number(pg.last_price).toFixed(2)}` : '' }));
+      }));
+      const to = Math.min(offset + PAGE, r.total);
+      info.textContent = r.total ? `${(offset + 1).toLocaleString()}–${to.toLocaleString()} of ${r.total.toLocaleString()} pages` : 'No pages stored. Press Index sitemap first.';
+      prev.disabled = offset === 0;
+      next.disabled = offset + PAGE >= r.total;
+    } catch (e) {
+      info.textContent = e.message || String(e);
+    }
+  }
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') { q = qIn.value.trim(); offset = 0; load(); } });
+  prev.addEventListener('click', () => { offset = Math.max(0, offset - PAGE); load(); });
+  next.addEventListener('click', () => { offset += PAGE; load(); });
+  load();
+  return el('div', {},
+    el('div', { class: 'actions' }, qIn, prev, next),
+    info,
+    el('div', { class: 'table-wrap' },
+      el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, ['Page', 'Name', 'Type', 'Our SKU', 'Price'].map(h => el('th', { text: h })))),
+        tbody)));
+}
+
+// References tab: find new websites that list technology products in Australia. Every search is one button press.
+function discoverView(existingList) {
+  const msg = el('div', { class: 'muted small', role: 'status' });
+  const errEl = el('div', { class: 'recipe-msg bad', role: 'alert' });
+  const addedHosts = new Set(existingList.map(c => (c.domain || '').toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '')));
+  async function add(item, btn) {
+    btn.disabled = true; errEl.textContent = '';
+    try {
+      await api('/api/competitors', { method: 'POST', body: { name: item.name, kind: 'web', domain: item.domain } });
+      btn.textContent = 'Added'; addedHosts.add(item.domain);
+      msg.textContent = `${item.name} added to Retail website feeds. Open it there to index its sitemap.`;
+    } catch (e) { errEl.textContent = e.message || String(e); btn.disabled = false; }
+  }
+  const row = item => {
+    const done = addedHosts.has(item.domain);
+    const btn = el('button', { type: 'button', class: 'btn small', disabled: done }, done ? 'Added' : 'Add');
+    btn.addEventListener('click', () => add(item, btn));
+    const link = safeUrl(`https://${item.domain}`);
+    return el('tr', {},
+      el('td', {}, el('strong', { text: item.name })),
+      el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: item.domain }) : item.domain),
+      el('td', { class: 'small', text: item.snippet || '' }),
+      el('td', { class: 'num' }, btn));
+  };
+  const table = rows => el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+    el('thead', {}, el('tr', {}, ['Website', 'Domain', 'About', ''].map(h => el('th', { text: h })))),
+    el('tbody', {}, rows.map(row))));
+
+  const curatedHost = el('div', {}, el('p', { class: 'muted', text: 'Loading…' }));
+  api('/api/discover').then(r => curatedHost.replaceChildren(table(r.retailers.map(x => ({ ...x, snippet: '' }))))).catch(e => { errEl.textContent = e.message || String(e); });
+
+  const qIn = el('input', { type: 'search', value: '', placeholder: 'Type what to search for, then press Search', autocomplete: 'off', 'aria-label': 'Search for websites', size: 40 });
+  const goBtn = el('button', { type: 'button', class: 'btn small', disabled: true }, 'Search');
+  let busy = false;
+  const syncBtn = () => { goBtn.disabled = busy || !qIn.value.trim(); };
+  const resHost = el('div', {});
+  async function search() {
+    const q = qIn.value.trim();
+    if (busy || !q) return; // never search on empty input or while a search is running
+    busy = true; syncBtn(); errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching DuckDuckGo…';
+    try {
+      const r = await api('/api/discover/search', { method: 'POST', body: { q } });
+      const fresh = r.results.filter(x => !x.added);
+      msg.textContent = fresh.length ? `${fresh.length} site${fresh.length === 1 ? '' : 's'} you do not have yet. Check each before adding.` : 'Every result is already in your list. Try a different search.';
+      if (fresh.length) resHost.replaceChildren(table(fresh.map(x => ({ name: x.title.slice(0, 60), domain: x.domain, snippet: x.snippet }))));
+    } catch (e) { errEl.textContent = e.message || String(e); msg.textContent = ''; }
+    finally { busy = false; syncBtn(); }
+  }
+  goBtn.addEventListener('click', search);
+  qIn.addEventListener('input', syncBtn);
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  return [
+    el('p', { class: 'muted small', text: 'Find websites that sell technology products in Australia. Nothing runs by itself: a search happens only when you press Search. Add puts a site in Retail website feeds (no fetching); index its sitemap there.' }),
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Search for websites' }),
+      el('div', { class: 'actions' }, qIn, goBtn),
+      msg, errEl, resHost),
+    el('section', { class: 'card-block' },
+      el('h2', { text: 'Australian tech retailers (starter list)' }),
+      curatedHost),
+  ];
+}
+
+
+// ---------- bulk "Work out recipe" and "Index sitemap" for many websites (retail and manufacturers) ----------
+// One press goes through every ticked (or filtered) site, one site at a time, one request per site, with a pause
+// between sites. The limits are per site (the server paces each site and caps its requests and pages); there is no
+// cap on how many sites one press handles. A Stop button ends it after the current site. Sites already done are
+// skipped unless "Do again" is ticked. It only runs while this tab is open and only because a button was pressed.
+const BULK_GAP_MS = 2000;
+
+function siteState(kind, x) {
+  const r = kind === 'manufacturer'
+    ? { structure: x.structure, indexedAt: x.indexedAt, pageCount: x.pageCount, blockedUntil: x.blockedUntil }
+    : parseRecipe(x.recipe);
+  const sm = r.structure;
+  return {
+    hasRecipe: !!sm,
+    // analysed but price or a way to list products was not found: worth a Re-map
+    broken: !!sm && !(sm.page?.price && (sm.find || sm.sitemap)),
+    indexedAt: r.indexedAt || null,
+    pages: r.pageCount ?? null,
+    sitemaps: r.sitemapIndex || null,
+    paused: !!(r.blockedUntil && Date.parse(r.blockedUntil) > Date.now()),
+  };
+}
+
+// registry for one table: add(x, tr) once per row, then tools() returns the bar to show above the table
+function bulkSiteTools(kind, tbody) {
+  const rows = new Map();   // id -> { x, st, tr, check, statusTd }
+  const label = kind === 'manufacturer' ? 'manufacturers' : 'websites';
+  const nameOf = x => (kind === 'manufacturer' ? x.brand : x.name);
+  const statusText = st => `${st.hasRecipe ? 'Recipe ✓' : 'No recipe'} · ${st.indexedAt ? `${Number(st.pages || 0).toLocaleString()} pages${st.sitemaps ? ` · sitemaps ${st.sitemaps.read}/${st.sitemaps.found}${st.sitemaps.failed ? ` (${st.sitemaps.failed} failed)` : ''}${st.sitemaps.done ? '' : ', more to read'}` : ''}` : 'Not indexed'}${st.paused ? ' · Paused' : ''}`;
+  const paintRow = r => { r.statusTd.textContent = statusText(r.st); r.statusTd.className = r.st.paused ? 'small bad' : 'small'; };
+
+  function add(x, tr) {
+    const st = siteState(kind, x);
+    const check = el('input', { type: 'checkbox', 'aria-label': `Select ${nameOf(x)}` });
+    const statusTd = el('td', { class: 'small' });
+    const r = { x, st, tr, check, statusTd };
+    rows.set(x.id, r);
+    paintRow(r);
+    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); paintCount(); });
+    return { checkTd: el('td', {}, check), statusTd };
+  }
+
+  const handled = { recipe: new Set(), index: new Set(), remap: new Set() };   // sites touched since the selection last changed
+  const failed = new Set();
+  const countEl = el('span', { class: 'muted small', role: 'status' });
+  const outEl = el('div', { class: 'small', role: 'status' });
+  const forceBox = el('input', { type: 'checkbox', 'aria-label': 'Do again for sites already done' });
+  const recipeBtn = el('button', { type: 'button', class: 'btn small' }, 'Work out recipe');
+  const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
+  const remapBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'For sites whose recipe or sitemap did not work: forget what was learned automatically and try other ways' }, 'Re-map problem sites');
+  const stopBtn = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop');
+  let stopping = false;
+  const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
+  let busy = false;
+
+  const shown = () => [...rows.values()].filter(r => !r.tr.hidden);
+  // ticked rows win; with nothing ticked, whatever the filter currently shows
+  const targets = () => {
+    const ticked = [...rows.values()].filter(r => r.check.checked);
+    return (ticked.length ? ticked : shown()).filter(r => r.x.domain && String(r.x.domain).trim());
+  };
+  const needs = (act, r, force) => {
+    if (r.st.paused || handled[act].has(r.x.id)) return false;
+    if (act === 'remap') return force || r.st.broken || failed.has(`recipe:${r.x.id}`) || failed.has(`index:${r.x.id}`);
+    return !failed.has(`${act}:${r.x.id}`) && (force || (act === 'recipe' ? !r.st.hasRecipe : (!r.st.indexedAt || (r.st.sitemaps && !r.st.sitemaps.done))));
+  };
+
+  function paintCount() {
+    const ticked = [...rows.values()].filter(r => r.check.checked).length;
+    const t = targets();
+    const f = forceBox.checked;
+    const left = a => t.filter(r => needs(a, r, f)).length;
+    countEl.textContent = (ticked ? `${ticked} selected` : `${t.length} shown (nothing ticked, so the current filter applies)`) +
+      ` · ${left('recipe')} need a recipe · ${left('index')} need a sitemap index · ${left('remap')} could use a re-map`;
+    const idle = !busy;
+    recipeBtn.disabled = !idle || !left('recipe');
+    indexBtn.disabled = !idle || !left('index');
+    remapBtn.disabled = !idle || !left('remap');
+    stopBtn.hidden = idle;
+    forceBox.disabled = !idle;
+  }
+
+  const ACT = { recipe: ['analyze', 'Recipe'], index: ['index', 'Sitemap index'], remap: ['remap', 'Re-map'] };
+  async function run(act) {
+    if (busy) return;
+    const force = forceBox.checked;
+    const batch = targets().filter(r => needs(act, r, force));
+    if (!batch.length) { paintCount(); return; }
+    busy = true; stopping = false; paintCount();
+    const btn = { recipe: recipeBtn, index: indexBtn, remap: remapBtn }[act];
+    const idle = btn.textContent;
+    let ok = 0, paused = 0, done = 0, more = 0;
+    const errs = [];
+    try {
+      for (let i = 0; i < batch.length; i++) {
+        if (stopping) break;
+        const r = batch[i];
+        const msg = `${ACT[act][1]}: ${nameOf(r.x)} (${i + 1} of ${batch.length})…`;
+        btn.replaceChildren(spinner(), ` ${i + 1}/${batch.length}`);
+        outEl.replaceChildren(el('p', { class: 'muted', role: 'status', text: msg + ' One site at a time; press Stop to end after this one.' }));
+        try {
+          const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(r.x.id)}`;
+          const res = await api(`${base}/${ACT[act][0]}`, { method: 'POST' });
+          handled[act].add(r.x.id);
+          done++;
+          if (act === 'index' && !res.blocked && !res.error && !res.done) handled.index.delete(r.x.id);
+          if (res.blocked) { r.st.paused = true; paused++; }
+          else if (res.error) { failed.add(`${act}:${r.x.id}`); errs.push(`${nameOf(r.x)}: ${res.error}`); }
+          else if (act === 'index') {
+            r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; failed.delete(`index:${r.x.id}`);
+            r.st.sitemaps = { found: res.found, read: res.read, failed: res.failed, done: res.done };
+            if (!res.done) more++;
+          }
+          else {
+            r.st.hasRecipe = true; ok++;
+            failed.delete(`recipe:${r.x.id}`);
+            const sm = res.structure;
+            r.st.broken = !(sm?.page?.price && (sm.find || sm.sitemap));
+            if (act === 'remap') { failed.delete(`index:${r.x.id}`); if (r.st.broken) errs.push(`${nameOf(r.x)}: still not working (${(res.strategies || []).filter(x => !x.ok).map(x => x.label).join(', ') || 'see Site structure'})`); }
+          }
+        } catch (e) {
+          failed.add(`${act}:${r.x.id}`);
+          errs.push(`${nameOf(r.x)}: ${e.message}`);
+          handled[act].add(r.x.id);
+          done++;
+        }
+        paintRow(r);
+        paintCount();
+        if (i < batch.length - 1 && !stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS));
+      }
+    } finally {
+      busy = false;
+      btn.textContent = idle;
+      paintCount();
+    }
+    const left = targets().filter(r => needs(act, r, force)).length;
+    outEl.replaceChildren(
+      el('p', { class: errs.length || paused ? 'bad' : 'ok', text:
+        `${ACT[act][1]} ${stopping ? 'stopped' : 'finished'}: ${ok} of ${done} ${label} done` +
+        `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed or still not working` : ''}. ` +
+        (more ? `${more} site${more === 1 ? ' has' : 's have'} more sitemaps to read: press Index sitemap again to continue them. ` : '') +
+        (left ? `${left} left, press the button again to continue.` : 'None left.') }),
+      ...errs.map(m => el('p', { class: 'muted small', text: m })));
+    stopping = false;
+  }
+
+  recipeBtn.addEventListener('click', () => run('recipe'));
+  indexBtn.addEventListener('click', () => run('index'));
+  remapBtn.addEventListener('click', () => run('remap'));
+  stopBtn.addEventListener('click', () => { stopping = true; stopBtn.disabled = true; setTimeout(() => { stopBtn.disabled = false; }, 1500); });
+  forceBox.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); paintCount(); });
+  headCheck.addEventListener('change', () => {
+    for (const r of shown()) r.check.checked = headCheck.checked;
+    handled.recipe.clear(); handled.index.clear(); handled.remap.clear();
+    paintCount();
+  });
+  // filter box edits hide rows: keep the counts in step
+  tbody.addEventListener('filterchange', paintCount);
+
+  const bar = () => {
+    paintCount();
+    return el('div', { class: 'bulk-bar' },
+      el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. It goes through every site you ticked (or the whole filtered list), one site at a time with a pause between sites; each site is paced and capped on its own. Press Stop to end it. Keep this tab open while it runs. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
+      el('div', { class: 'actions' }, recipeBtn, indexBtn, remapBtn, stopBtn,
+        el('label', { class: 'muted small' }, forceBox, ' Do again for sites already done')),
+      countEl, outEl);
+  };
+  return { add, bar, headCheck, rows };
 }
 
 // one condensed row per retail website; domain, recipe and index/crawl controls are in the popup
 function websiteTable(list) {
   const open = c => openRefModal(c.name, websiteCard(c, true), { wide: true });
-  const tbody = el('tbody', {}, list.map(c => {
+  const tbody = el('tbody', {});
+  const bulk = bulkSiteTools('retail', tbody);
+  tbody.replaceChildren(...list.map(c => {
     const recipe = parseRecipe(c.recipe);
     const paused = recipe.blockedUntil && Date.parse(recipe.blockedUntil) > Date.now();
     const learned = recipe.searchUrl || recipe.priceSpot || recipe.linkPattern || recipe.method;
     const link = c.domain ? safeUrl(/^https?:\/\//i.test(c.domain) ? c.domain : `https://${c.domain}`) : null;
-    return openRow(() => open(c), [
+    const ex = bulk.add(c, null);
+    const tr = openRow(() => open(c), [
+      ex.checkTd,
       el('td', {}, el('strong', { text: c.name })),
       el('td', {}, link ? el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: c.domain }) : el('span', { class: 'muted', text: 'No domain' })),
       el('td', { class: 'small', text: learned ? 'Learned' : 'Not yet' }),
+      ex.statusTd,
       el('td', { class: 'small' }, paused ? el('span', { class: 'bad', text: `Paused until ${fmtWhen(recipe.blockedUntil)}` }) : el('span', { class: 'muted', text: 'OK' })),
       el('td', { class: 'num' }, editBtn(() => open(c))),
     ], `${c.name}: open details`);
+    bulk.rows.get(c.id).tr = tr;
+    return tr;
   }));
   return el('div', {},
     list.length > 8 ? el('div', { class: 'actions' }, tableFilter(tbody, 'Filter websites')) : null,
+    bulk.bar(),
     el('div', { class: 'table-wrap' },
       el('table', { class: 'data compact' },
-        el('thead', {}, el('tr', {}, el('th', { text: 'Website' }), el('th', { text: 'Domain' }), el('th', { text: 'Recipe' }), el('th', { text: 'Status' }), el('th', {}))),
+        el('thead', {}, el('tr', {}, el('th', {}, bulk.headCheck), el('th', { text: 'Website' }), el('th', { text: 'Domain' }), el('th', { text: 'Recipe' }), el('th', { text: 'Structure / sitemap' }), el('th', { text: 'Status' }), el('th', {}))),
         tbody)));
 }
 
@@ -3479,11 +3914,15 @@ function equivalentsSection(id, product, data, mine) {
 
   const results = el('ul', { class: 'pick-list', 'aria-label': 'Matching products' });
   let seq = 0;
+  // filters narrow the search (brand, category, attributes); with any filter set, an empty search lists matches
+  const pf = { brand: '', category: '', attrs: [] };
+  const hasFilter = () => !!(pf.brand || pf.category || pf.attrs.length);
   const search = debounce(async q => {
     const mySeq = ++seq;
-    if (!q) { results.replaceChildren(); return; }
+    if (!q && !hasFilter()) { results.replaceChildren(); return; }
     try {
-      const r = await api('/api/products?' + qs({ q }));
+      const params = [qs({ q, brand: pf.brand, category: pf.category }), ...pf.attrs.map(a => 'attr=' + encodeURIComponent(`${a.key}=${a.value}`))].filter(Boolean).join('&');
+      const r = await api('/api/products?' + params);
       if (mySeq !== seq) return;
       const hits = (r.products || []).filter(p => String(p.id) !== String(id) && !linked.has(String(p.id)));
       results.replaceChildren(...(hits.length
@@ -3509,6 +3948,45 @@ function equivalentsSection(id, product, data, mine) {
     type: 'search', placeholder: 'Search SKU, description, MPN, EAN…', 'aria-label': 'Find an equivalent product',
     oninput: e => search(e.target.value.trim()),
   });
+  const runSearch = () => search(findIn.value.trim());
+
+  // filter row: brand, category, attribute = value (chips)
+  const brandSel = el('select', { 'aria-label': 'Filter by brand', onchange: e => { pf.brand = e.target.value; runSearch(); } }, el('option', { value: '', text: 'Any brand' }));
+  const catSel = el('select', { 'aria-label': 'Filter by category', onchange: e => { pf.category = e.target.value; pf.attrs = []; paintChips(); loadAttrs(); runSearch(); } }, el('option', { value: '', text: 'Any category' }));
+  const attrSel = el('select', { 'aria-label': 'Attribute to filter on', onchange: () => paintValues() }, el('option', { value: '', text: 'Attribute…' }));
+  const valSel = el('select', { 'aria-label': 'Attribute value', onchange: e => {
+    if (!attrSel.value || !e.target.value) return;
+    pf.attrs = pf.attrs.filter(a => a.key !== attrSel.value).concat([{ key: attrSel.value, value: e.target.value }]);
+    valSel.value = '';
+    paintChips();
+    runSearch();
+  } }, el('option', { value: '', text: 'Value…' }));
+  const chips = el('span', { class: 'chips' });
+  let attrData = [];
+  function paintChips() {
+    chips.replaceChildren(...pf.attrs.map(a => el('button', {
+      type: 'button', class: 'chip', title: 'Remove filter',
+      onclick: () => { pf.attrs = pf.attrs.filter(x => x !== a); paintChips(); runSearch(); },
+    }, `${a.key}: ${a.value} ×`)));
+  }
+  function paintValues() {
+    const a = attrData.find(x => x.key === attrSel.value);
+    valSel.replaceChildren(el('option', { value: '', text: 'Value…' }), ...(a ? a.values.map(v => el('option', { value: v, text: v })) : []));
+  }
+  async function loadAttrs() {
+    try {
+      const f = await api('/api/products/facets?' + qs({ category: pf.category }));
+      attrData = f.attrs || [];
+      attrSel.replaceChildren(el('option', { value: '', text: 'Attribute…' }), ...attrData.map(a => el('option', { value: a.key, text: a.key })));
+      paintValues();
+      if (!catSel.dataset.ready) {
+        catSel.dataset.ready = '1';
+        catSel.append(...(f.categories || []).map(c => el('option', { value: String(c.id), text: `${c.name} (${c.n})` })));
+      }
+    } catch {}
+  }
+  api('/api/brands').then(r => brandSel.append(...(r.brands || []).map(b => el('option', { value: b.brand, text: `${b.brand} (${b.n})` })))).catch(() => {});
+  loadAttrs();
 
   return el('section', { class: 'card-block' },
     el('h2', { text: 'Equivalent products' }),
@@ -3517,6 +3995,7 @@ function equivalentsSection(id, product, data, mine) {
       ? dataTable(['Product', 'Brand', 'Our price', 'Web lowest', 'Wholesale lowest', ''], rows)
       : el('p', { class: 'muted', text: 'No equivalents linked yet.' }),
     el('label', { class: 'field' }, el('span', { text: 'Link an equivalent' }), findIn),
+    el('div', { class: 'toolbar' }, brandSel, catSel, attrSel, valSel, chips),
     results);
 }
 
