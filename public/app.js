@@ -441,7 +441,7 @@ function attrInfo() {
   const list = [...byKey.values()].map(a => ({ ...a, numeric: a.nums >= 2 && a.nums >= a.n * 0.6 }))
     .sort((a, b) => b.n - a.n || a.name.localeCompare(b.name));
   const cols = list.map(a => ({
-    key: a.key, label: a.unit && a.numeric ? `${a.name} (${a.unit})` : a.name, num: a.numeric, attr: a,
+    key: a.key, def: false, label: a.unit && a.numeric ? `${a.name} (${a.unit})` : a.name, num: a.numeric, attr: a,
     get: a.numeric
       ? p => p.clean?.[a.name]?.n ?? null
       : p => (p.clean?.[a.name]?.t ?? factText(p.specs?.[a.name])).toLowerCase(),
