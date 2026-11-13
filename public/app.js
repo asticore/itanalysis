@@ -2697,51 +2697,199 @@ function manufacturersSection(list) {
     }, brandIn, domainIn, el('button', { type: 'submit', class: 'btn' }, 'Add manufacturer')));
 }
 
-// per-brand buttons: open this brand's products on the dashboard, or find their pages on its website and pull the data
-const BRAND_BATCH = 25;
-const brandPull = { id: null, stop: false };
+// ---------- match a brand's products to manufacturer pages, review, then pull data ----------
+// Step 1 reads only the pages already stored from the sitemap (no fetching). Step 2 runs only on the button:
+// one product at a time per brand, paced by the server, with Stop. Hand-set pages are never replaced by a suggestion.
+const MATCH_PULL_PER_SITE = 40;
+
+function openMatchModal(mfrs) {
+  const list = mfrs.filter(m => m.domain && String(m.domain).trim());
+  if (!list.length) { notify('error', 'These brands have no manufacturer website yet.'); return; }
+  const title = list.length === 1 ? `Match products: ${list[0].brand}` : `Match products: ${list.length} brands`;
+  const host = el('div', {});
+  const modal = openRefModal(title, host, { wide: true });
+  const S = { loading: true, brands: [], rows: [], running: false, stop: false, only: 'todo', done: 0, total: 0, found: 0, missed: 0, errors: [], note: '' };
+
+  async function load() {
+    S.loading = true; S.note = ''; paint();
+    S.brands = []; S.rows = [];
+    for (const m of list) {
+      try {
+        const r = await api(`/api/manufacturers/${encodeURIComponent(m.id)}/match`, { method: 'POST' });
+        S.brands.push(r);
+        for (const p of r.products) {
+          const best = p.candidates[0];
+          const row = { m, p, status: '', sel: p.current ? 'current' : best ? '0' : 'none', link: '', tick: false };
+          row.tick = p.current ? !p.pulled : !!best && best.confidence !== 'low';
+          S.rows.push(row);
+        }
+      } catch (e) {
+        S.brands.push({ id: m.id, brand: m.brand, error: e.message, products: [] });
+      }
+    }
+    S.loading = false; paint();
+  }
+
+  const chosenUrl = r => {
+    if (r.sel === 'none') return { url: '', manual: false };
+    if (r.sel === 'link') return { url: r.link.trim(), manual: true };
+    if (r.sel === 'current') return { url: r.p.current.url, manual: r.p.current.manual };
+    const c = r.p.candidates[+r.sel];
+    return { url: c ? c.url : '', manual: false };
+  };
+
+  async function indexBrand(b) {
+    S.note = `Reading the ${b.brand} sitemap… (one site, paced)`; S.indexing = b.id; paint();
+    try {
+      const res = await api(`/api/manufacturers/${encodeURIComponent(b.id)}/index`, { method: 'POST' });
+      S.note = res.blocked ? `${b.brand} asked us to back off. Try again later.` : res.error ? res.error
+        : `Sitemap read: ${Number(res.pages || 0).toLocaleString()} pages stored${res.done ? '' : '. More sitemaps remain: press Index sitemap again.'}`;
+    } catch (e) { S.note = e.message; }
+    S.indexing = null;
+    const keep = S.note;
+    await load();
+    S.note = keep; paint();
+  }
+
+  // save the ticked choices, grouped per brand
+  async function save(rows) {
+    const out = { saved: 0, keptManual: 0, rejected: [] };
+    for (const m of list) {
+      const items = rows.filter(r => r.m.id === m.id).map(r => { const c = chosenUrl(r); return { product_id: r.p.id, url: c.url, manual: c.manual && (r.sel === 'link' || (r.sel === 'current' && r.p.current.manual)) }; })
+        .filter(i => i.url);
+      if (!items.length) continue;
+      const res = await api(`/api/manufacturers/${encodeURIComponent(m.id)}/matches`, { method: 'POST', body: { items } });
+      out.saved += res.saved; out.keptManual += res.keptManual; out.rejected.push(...res.rejected);
+    }
+    return out;
+  }
+
+  async function saveOnly() {
+    const rows = S.rows.filter(r => r.tick && chosenUrl(r).url);
+    if (!rows.length) { notify('error', 'Tick at least one product with a page.'); return; }
+    try {
+      const res = await save(rows);
+      notify(res.rejected.length ? 'warn' : 'ok', `Saved ${res.saved} page${res.saved === 1 ? '' : 's'}${res.keptManual ? `, kept ${res.keptManual} set by hand` : ''}.`, res.rejected.map(x => `Product ${x.product_id}: ${x.reason}`));
+    } catch (e) { notify('error', e.message); return; }
+    await load();
+  }
+
+  async function saveAndPull() {
+    if (S.running) return;
+    const rows = S.rows.filter(r => r.tick && chosenUrl(r).url);
+    if (!rows.length) { notify('error', 'Tick at least one product with a page.'); return; }
+    try {
+      const res = await save(rows);
+      if (res.rejected.length) notify('warn', `${res.rejected.length} link${res.rejected.length === 1 ? '' : 's'} not saved.`, res.rejected.map(x => `Product ${x.product_id}: ${x.reason}`));
+    } catch (e) { notify('error', e.message); return; }
+    // one lane per brand: its products one after another, MATCH_PULL_PER_SITE at most per press
+    const lanes = list.map(m => ({ m, rows: rows.filter(r => r.m.id === m.id).slice(0, MATCH_PULL_PER_SITE), done: 0, found: 0, blocked: false }))
+      .filter(l => l.rows.length);
+    Object.assign(S, { running: true, stop: false, done: 0, found: 0, missed: 0, errors: [], lanes, total: lanes.reduce((n, l) => n + l.rows.length, 0) });
+    paint();
+    await Promise.all(lanes.map(async lane => {
+      for (const r of lane.rows) {
+        if (S.stop || lane.blocked) break;
+        r.status = 'Reading page…'; paint();
+        try {
+          const res = await api(`/api/products/${encodeURIComponent(r.p.id)}/manufacturer`, { method: 'POST', body: { bulk: true, storedOnly: true } });
+          r.status = res.filled && res.filled.length ? `Filled: ${res.filled.join(', ')}` : 'Read; nothing new to fill';
+          r.p.pulled = true; r.tick = false; r.p.current = { url: res.url, manual: r.sel === 'link' || !!r.p.current?.manual };
+          r.sel = 'current'; lane.found++; S.found++;
+        } catch (e) {
+          if (e.status === 401) S.stop = true;
+          if (e.status === 409) { lane.blocked = true; r.status = 'Site asked us to back off'; }
+          else { r.status = `Failed: ${e.message}`; S.missed++; S.errors.push(`${lane.m.brand} · ${r.p.sku || r.p.id}: ${e.message}`); }
+        }
+        lane.done++; S.done++;
+        if (lane.blocked) S.done += lane.rows.length - lane.done;
+        paint();
+      }
+    }));
+    const stopped = S.stop;
+    S.running = false; S.stop = false; paint();
+    notify(S.missed ? 'warn' : 'ok', `${stopped ? 'Stopped' : 'Batch done'}: data pulled for ${S.found} product${S.found === 1 ? '' : 's'}, ${S.missed} failed. Press the button again for the next batch.`, S.errors.slice(0, 50));
+  }
+
+  function paint() {
+    if (S.loading) { host.replaceChildren(el('p', { class: 'muted', role: 'status' }, spinner(), ' Matching products to stored manufacturer pages (nothing is fetched)…')); return; }
+    const parts = [];
+    for (const b of S.brands) {
+      if (b.error) parts.push(el('p', { class: 'recipe-msg bad', text: `${b.brand}: ${b.error}` }));
+      else if (!b.indexed) {
+        parts.push(el('div', { class: 'recipe-msg bad' },
+          `${b.brand}: its pages are not indexed yet, so there is nothing to match against. `,
+          el('button', { type: 'button', class: 'btn small', disabled: !!S.indexing || S.running, onclick: () => indexBrand(b) }, S.indexing === b.id ? 'Reading…' : 'Index sitemap')));
+      } else if (!b.products.length) parts.push(el('p', { class: 'muted small', text: `${b.brand}: no products with this brand.` }));
+      else if (b.capped) parts.push(el('p', { class: 'muted small', text: `${b.brand}: only the first ${Number(b.scanned).toLocaleString()} of ${Number(b.indexed).toLocaleString()} stored pages were compared.` }));
+    }
+    if (S.note) parts.push(el('p', { class: 'small', role: 'status', text: S.note }));
+    const shown = S.rows.filter(r => S.only === 'all' || !r.p.current || !r.p.pulled);
+    const matched = S.rows.filter(r => r.p.candidates.length || r.p.current).length;
+    if (S.rows.length) {
+      const ticked = S.rows.filter(r => r.tick && chosenUrl(r).url).length;
+      parts.push(
+        el('p', { class: 'muted small', text: `${S.rows.length} product${S.rows.length === 1 ? '' : 's'}, ${matched} with a suggested or saved page. Pick the right page for each (or paste a link, or choose no page), tick the ones to use, then save. Nothing is fetched until you press “Save and pull data”. Details already filled in on a product are kept. Pages you set by hand are never replaced by a suggestion.` }),
+        el('div', { class: 'actions' },
+          el('label', { class: 'check small' }, el('input', { type: 'checkbox', checked: S.only === 'all', disabled: S.running, onchange: e => { S.only = e.target.checked ? 'all' : 'todo'; paint(); } }), ' Also show products already pulled'),
+          el('button', { type: 'button', class: 'btn ghost small', disabled: S.running, onclick: () => { for (const r of shown) r.tick = !!chosenUrl(r).url && (r.p.candidates[0]?.confidence !== 'low' || r.sel !== '0'); paint(); } }, 'Tick all with a page'),
+          el('button', { type: 'button', class: 'btn ghost small', disabled: S.running, onclick: () => { for (const r of S.rows) r.tick = false; paint(); } }, 'Untick all')),
+        el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+          el('thead', {}, el('tr', {}, el('th', {}), list.length > 1 ? el('th', { text: 'Brand' }) : null, el('th', { text: 'Product' }), el('th', { text: 'Manufacturer page' }), el('th', { text: 'Match' }), el('th', { text: 'Result' }))),
+          el('tbody', {}, shown.map(r => matchRow(r))))),
+        el('div', { class: 'actions' },
+          S.running
+            ? el('button', { type: 'button', class: 'btn danger', disabled: S.stop, onclick: () => { S.stop = true; paint(); } }, S.stop ? 'Stopping…' : 'Stop')
+            : [el('button', { type: 'button', class: 'btn', disabled: !ticked, onclick: saveAndPull }, `Save and pull data (${ticked})`),
+              el('button', { type: 'button', class: 'btn ghost', disabled: !ticked, onclick: saveOnly }, 'Save pages only')]));
+      if (S.total) {
+        parts.push(el('progress', { class: 'pull-progress', max: S.total, value: S.done, 'aria-label': 'Pull progress' }),
+          el('div', { class: 'small', text: `${S.done} of ${S.total} · ${S.found} pulled · ${S.missed} failed${S.running ? ' · keep this tab open' : ''}` }));
+        if (S.lanes && S.lanes.some(l => l.blocked)) parts.push(el('p', { class: 'recipe-msg bad', text: `Paused by the site: ${S.lanes.filter(l => l.blocked).map(l => l.m.brand).join(', ')}` }));
+      }
+    }
+    host.replaceChildren(...parts);
+  }
+
+  function matchRow(r) {
+    const { p } = r;
+    const opts = [];
+    if (p.current) opts.push(el('option', { value: 'current', selected: r.sel === 'current', text: `${p.current.manual ? 'Set by hand' : 'Saved'}: ${p.current.url}` }));
+    p.candidates.forEach((c, i) => opts.push(el('option', { value: String(i), selected: r.sel === String(i), text: `${c.url} (${c.confidence})` })));
+    opts.push(el('option', { value: 'link', selected: r.sel === 'link', text: 'Enter a link…' }));
+    opts.push(el('option', { value: 'none', selected: r.sel === 'none', text: 'No page' }));
+    const linkIn = el('input', { type: 'url', class: 'match-pick', value: r.link, placeholder: `https://${r.m.domain}/…`, 'aria-label': `Page link for ${p.sku || p.id}`, hidden: r.sel !== 'link', disabled: S.running });
+    linkIn.addEventListener('input', () => { r.link = linkIn.value; r.tick = !!r.link.trim(); });
+    const pick = el('select', { class: 'match-pick', 'aria-label': `Page for ${p.sku || p.id}`, disabled: S.running }, opts);
+    pick.addEventListener('change', () => { r.sel = pick.value; r.tick = !!chosenUrl(r).url; paint(); });
+    const tick = el('input', { type: 'checkbox', checked: r.tick, disabled: S.running || !chosenUrl(r).url, 'aria-label': `Use page for ${p.sku || p.id}` });
+    tick.addEventListener('change', () => { r.tick = tick.checked; paint(); });
+    const cand = r.sel !== 'current' && /^\d+$/.test(r.sel) ? p.candidates[+r.sel] : null;
+    const href = safeUrl(chosenUrl(r).url);
+    return el('tr', {},
+      el('td', {}, tick),
+      list.length > 1 ? el('td', { class: 'small', text: r.m.brand }) : null,
+      el('td', {}, el('strong', { text: p.sku || p.mpn || `#${p.id}` }), p.description ? el('div', { class: 'muted small', text: p.description }) : null),
+      el('td', {}, pick, linkIn, href ? el('div', { class: 'small' }, el('a', { href, target: '_blank', rel: 'noopener noreferrer', text: 'Open page' })) : null),
+      el('td', {}, cand ? confBadge(cand.confidence) : r.sel === 'current' ? el('span', { class: 'muted small', text: p.current.manual ? 'By hand' : 'Saved' }) : el('span', { class: 'muted small', text: r.sel === 'link' ? 'Your link' : p.candidates.length ? '' : 'No match' })),
+      el('td', { class: 'small', text: r.status || (p.pulled ? 'Already pulled' : '') }));
+  }
+
+  load();
+}
+
+// per-brand buttons: open this brand's products on the dashboard, or match them to its website pages and pull the data
 function brandActions(m) {
   const view = el('button', {
     type: 'button', class: 'btn ghost small', title: `Show ${m.brand} products on the dashboard`,
     onclick: () => { state.dash.brand = m.brand; location.hash = '#/'; },
   }, 'View products');
-  const pull = el('button', { type: 'button', class: 'btn small', title: `Find each ${m.brand} product's page on its website and fill in blank details` }, 'Find pages & pull data');
+  const pull = el('button', { type: 'button', class: 'btn small', title: `Match ${m.brand} products to pages on its website (from the stored sitemap), review them, then pull the data` }, 'Match products and pull data');
   if (!m.domain || m.blockedUntil) {
     pull.disabled = true;
     pull.title = m.blockedUntil ? `Paused until ${fmtWhen(m.blockedUntil)}` : 'Save a website for this brand first';
   }
-  pull.addEventListener('click', async () => {
-    if (brandPull.id === m.id) { brandPull.stop = true; pull.textContent = 'Stopping…'; pull.disabled = true; return; }
-    if (brandPull.id !== null || mfrIndex.running) { notify('warn', 'Another manufacturer pull is running. Wait for it or stop it first.'); return; }
-    let ids;
-    try {
-      const info = await api('/api/manufacturers/pending');
-      ids = (info.manufacturers.find(x => x.id === m.id)?.pending || []).slice(0, BRAND_BATCH);
-    } catch (e) { notify('error', e.message); return; }
-    if (!ids.length) { notify('ok', `${m.brand}: every product with an SKU, MPN or EAN already has its page, or was not found recently.`); return; }
-    brandPull.id = m.id; brandPull.stop = false;
-    pull.textContent = `Stop (0/${ids.length})`;
-    let found = 0, missed = 0, paused = false;
-    const errors = [];
-    for (const [i, id] of ids.entries()) {
-      if (brandPull.stop) break;
-      try {
-        await api(`/api/products/${encodeURIComponent(id)}/manufacturer`, { method: 'POST', body: { bulk: true } });
-        found++;
-      } catch (e) {
-        if (e.status === 401) break;
-        if (e.status === 409) { paused = true; errors.push(e.message); break; }
-        missed++; errors.push(`product ${id}: ${e.message}`);
-      }
-      pull.textContent = `Stop (${i + 1}/${ids.length})`;
-    }
-    const stopped = brandPull.stop;
-    brandPull.id = null; brandPull.stop = false;
-    notify(missed || paused ? 'warn' : 'ok',
-      `${m.brand}: ${stopped ? 'stopped' : 'done'}, ${found} pages found, ${missed} not found${paused ? ', site asked us to back off and is paused' : ''}. Press again for the next ${BRAND_BATCH}.`,
-      errors.slice(0, 50));
-    render();
-  });
+  pull.addEventListener('click', () => openMatchModal([m]));
   return el('span', { class: 'brand-actions' }, view, ' ', pull);
 }
 
@@ -3398,6 +3546,10 @@ function bulkSiteTools(kind, tbody) {
   const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
   const remapBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'For sites whose recipe or sitemap did not work: forget what was learned automatically and try other ways' }, 'Re-map problem sites');
   const stopBtn = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop');
+  const matchBtn = kind === 'manufacturer'
+    ? el('button', { type: 'button', class: 'btn small', title: 'Match the products of the ticked brands to their website pages, then pull data' }, 'Match products and pull data')
+    : null;
+  if (matchBtn) matchBtn.addEventListener('click', () => { const t = targets(); if (t.length) openMatchModal(t.map(r => r.x)); });
   let stopping = false;
   const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
   let busy = false;
@@ -3510,7 +3662,7 @@ function bulkSiteTools(kind, tbody) {
     paintCount();
     return el('div', { class: 'bulk-bar' },
       el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. It goes through every site you ticked (or the whole filtered list), one site at a time with a pause between sites; each site is paced and capped on its own. Press Stop to end it. Keep this tab open while it runs. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
-      el('div', { class: 'actions' }, recipeBtn, indexBtn, remapBtn, stopBtn,
+      el('div', { class: 'actions' }, recipeBtn, indexBtn, remapBtn, matchBtn, stopBtn,
         el('label', { class: 'muted small' }, forceBox, ' Do again for sites already done')),
       countEl, outEl);
   };
