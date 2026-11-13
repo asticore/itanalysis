@@ -1955,6 +1955,11 @@ function domainImportSection(target) {
   });
   const file = el('input', { type: 'file', accept: '.txt,.csv,.tsv,text/plain,text/csv', 'aria-label': 'Upload a list' });
   const replace = el('input', { type: 'checkbox' });
+  const checkBox = el('input', { type: 'checkbox' });
+  const stopCheck = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop checking');
+  let stopChecking = false;
+  stopCheck.addEventListener('click', () => { stopChecking = true; });
+  let current = null;   // rows from the last preview, with sitemap check results
   const previewBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Preview');
   const importBtn = el('button', { type: 'button', class: 'btn', hidden: true }, 'Import');
   const out = el('div', { role: 'status' });
@@ -1966,43 +1971,92 @@ function domainImportSection(target) {
       const text = await f.text();
       ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + text.trim();
       importBtn.hidden = true;
+      current = null;
       out.replaceChildren();
     } catch (e) {
       notify('error', `Could not read ${f.name}: ${e.message}`);
     }
     file.value = '';
   });
-  ta.addEventListener('input', () => { importBtn.hidden = true; });
+  ta.addEventListener('input', () => { importBtn.hidden = true; current = null; });
+
+  const acts = { add: 'Add', update: 'Update', skip: 'Skip' };
+  const willImport = x => (x.action === 'add' || x.action === 'update') && (!x.check || x.check.lists || x.override);
+  const paintRows = () => {
+    const r = current;
+    const rows = r.rows;
+    const n = rows.filter(willImport).length;
+    const held = rows.filter(x => (x.action === 'add' || x.action === 'update') && x.check && !x.check.lists && !x.override).length;
+    out.replaceChildren(
+      el('p', { class: 'small', text: `${n} to add or update, ${rows.filter(x => x.action === 'skip').length} already saved or unusable${held ? `, ${held} held back because their sitemap shows no products (tick “Add anyway” to override)` : ''}. Addresses are saved as the site’s host name (paths are dropped).` }),
+      el('div', { class: 'table-wrap' },
+        el('table', { class: 'data' },
+          el('thead', {}, el('tr', {}, ['Line', isMfr ? 'Brand' : 'Name', 'Website', 'Action', 'Sitemap check', 'Note', ''].map(h => el('th', { text: h })))),
+          el('tbody', {}, rows.map(x => {
+            const hold = (x.action === 'add' || x.action === 'update') && x.check && !x.check.lists;
+            const over = hold ? el('input', { type: 'checkbox', checked: !!x.override, 'aria-label': `Add ${x.domain} anyway` }) : null;
+            if (over) over.addEventListener('change', () => { x.override = over.checked; paintRows(); });
+            return el('tr', {},
+              el('td', { class: 'small', text: x.line }),
+              el('td', { text: x.name || '—' }),
+              el('td', { text: x.domain || '—' }),
+              el('td', {}, el('span', { class: willImport(x) ? 'ok' : 'muted', text: hold && !x.override ? 'Skip (no products)' : acts[x.action] || x.action })),
+              el('td', { class: x.check ? (x.check.lists ? 'small ok' : 'small bad') : 'small muted', text: x.check ? (x.check.lists ? 'Lists products' : 'No products') + ` — ${x.check.note}` : (x.checking ? 'Checking…' : '') }),
+              el('td', { class: 'small muted', text: x.note || (isMfr && x.products ? `${x.products} product${x.products === 1 ? '' : 's'}` : '') }),
+              el('td', {}, over, over ? ' Add anyway' : null));
+          })))));
+    importBtn.hidden = !n;
+    importBtn.textContent = `Import ${n}`;
+  };
+
+  // one request per domain, one at a time with a pause, from this tab; Stop ends it after the current site
+  const checkSites = async () => {
+    const todo = current.rows.filter(x => (x.action === 'add' || x.action === 'update') && x.domain);
+    stopChecking = false;
+    stopCheck.hidden = false;
+    let i = 0;
+    for (const x of todo) {
+      if (stopChecking) break;
+      i++;
+      x.checking = true;
+      previewBtn.replaceChildren(spinner(), ` Checking ${i} of ${todo.length}…`);
+      paintRows();
+      try {
+        x.check = await api('/api/import/check', { method: 'POST', body: { domain: x.domain } });
+      } catch (e) {
+        x.check = { lists: false, note: `could not check: ${e.message}` };
+      }
+      x.checking = false;
+      paintRows();
+      if (i < todo.length && !stopChecking) await new Promise(res => setTimeout(res, 1500));
+    }
+    stopCheck.hidden = true;
+    const left = todo.filter(x => !x.check).length;
+    if (left) notify('error', `Stopped: ${left} site${left === 1 ? '' : 's'} not checked yet. Unchecked sites are still imported; press Preview again to start over.`);
+  };
 
   const run = async dryRun => {
     if (!ta.value.trim()) { notify('error', 'Paste or upload at least one website address.'); return; }
     previewBtn.disabled = true;
     importBtn.disabled = true;
     try {
-      const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun, replace: replace.checked } });
       if (!dryRun) {
-        notify('ok', `Imported: ${r.added} added, ${r.updated} updated, ${r.skipped} skipped.`);
+        // only the lines that passed (or were overridden) are sent
+        const lines = current ? current.rows.filter(willImport).map(x => x.line) : ta.value.split(/\r?\n/);
+        const r = await api('/api/import/domains', { method: 'POST', body: { target, text: lines.join('\n'), dryRun: false, replace: replace.checked } });
+        notify('ok', `Imported: ${r.added} added, ${r.updated} updated, ${r.skipped} skipped${current && current.rows.some(x => x.check && !x.check.lists && !x.override) ? `; ${current.rows.filter(x => x.check && !x.check.lists && !x.override).length} held back (no products in sitemap)` : ''}.`);
         render();
         return;
       }
-      const acts = { add: 'Add', update: 'Update', skip: 'Skip' };
-      out.replaceChildren(
-        el('p', { class: 'small', text: `${r.added} to add, ${r.updated} to update, ${r.skipped} skipped. Addresses are saved as the site’s host name (paths are dropped).` }),
-        el('div', { class: 'table-wrap' },
-          el('table', { class: 'data' },
-            el('thead', {}, el('tr', {}, ['Line', isMfr ? 'Brand' : 'Name', 'Website', 'Action', 'Note'].map(h => el('th', { text: h })))),
-            el('tbody', {}, r.rows.map(x => el('tr', {},
-              el('td', { class: 'small', text: x.line }),
-              el('td', { text: x.name || '—' }),
-              el('td', { text: x.domain || '—' }),
-              el('td', {}, el('span', { class: x.action === 'skip' ? 'muted' : 'ok', text: acts[x.action] || x.action })),
-              el('td', { class: 'small muted', text: x.note || (isMfr && x.products ? `${x.products} product${x.products === 1 ? '' : 's'}` : '') })))))));
-      importBtn.hidden = !(r.added || r.updated);
-      importBtn.textContent = `Import ${r.added + r.updated}`;
+      const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun: true, replace: replace.checked } });
+      current = r;
+      paintRows();
+      if (checkBox.checked) await checkSites();
     } catch (e) {
       notify('error', e.message, e.details);
     } finally {
       previewBtn.disabled = false;
+      previewBtn.textContent = 'Preview';
       importBtn.disabled = false;
     }
   };
@@ -2018,7 +2072,8 @@ function domainImportSection(target) {
     el('div', { class: 'actions' },
       el('label', { class: 'field' }, el('span', { text: 'Or upload a list' }), file),
       isMfr ? el('label', { class: 'check' }, replace, ' Replace the website of a brand that already has one') : null),
-    el('div', { class: 'actions' }, previewBtn, importBtn),
+    el('label', { class: 'check' }, checkBox, ' Check for products first: read each site’s sitemap when you press Preview (one site at a time, paced) and only add sites whose sitemap lists products. Skipped sites show why, and you can override.'),
+    el('div', { class: 'actions' }, previewBtn, stopCheck, importBtn),
     out);
 }
 
@@ -2650,6 +2705,9 @@ function structureBlock(kind, id, name, recipeObj, onDone) {
       el('p', { text: `Analysed ${fmtWhen(st.analyzedAt)} with ${st.requests} request${st.requests === 1 ? '' : 's'}.${st.summary ? ' Recipe: ' + st.summary + '.' : ''}` }),
       el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' }, el('tbody', {}, rows))),
       filled && filled.length ? el('p', { class: 'ok', text: `Saved to the recipe: ${filled.join(', ')} (values you set by hand are kept).` }) : null,
+      st.strategies && st.strategies.length ? el('div', {},
+        el('h5', { text: 'What was tried' }),
+        el('ul', { class: 'small' }, st.strategies.map(x => el('li', {}, el('strong', { class: x.ok ? 'ok' : 'bad', text: `${x.ok ? '✓' : '✗'} ${x.label}: ` }), x.detail)))) : null,
       ...(st.notes || []).map(n => el('p', { class: 'muted', text: n })));
   };
   if (recipeObj && recipeObj.structure) paint(recipeObj.structure, null);
@@ -2672,10 +2730,41 @@ function structureBlock(kind, id, name, recipeObj, onDone) {
       btn.textContent = 'Work out recipe';
     }
   });
+  // Re-map: forget what was learned automatically (never values typed by hand) and try other ways
+  const sitemapIn = el('input', { type: 'text', placeholder: 'https://example.com/sitemap.xml (optional)', 'aria-label': 'Sitemap address' });
+  const priceIn = el('input', { type: 'text', placeholder: 'span.price, .price, [data-price], meta:product:price:amount (optional)', 'aria-label': 'Price selector' });
+  const remapBtn = el('button', { type: 'button', class: 'btn small ghost' }, 'Re-map / try another way');
+  remapBtn.addEventListener('click', async () => {
+    remapBtn.disabled = true;
+    remapBtn.replaceChildren(spinner(), ' Trying other ways (can take a minute)…');
+    try {
+      const r = await api(`${base}/remap`, { method: 'POST', body: { sitemapUrl: sitemapIn.value.trim() || undefined, priceSelector: priceIn.value.trim() || undefined } });
+      if (r.blocked) {
+        out.replaceChildren(el('p', { class: 'bad', text: `The site asked us to back off. Paused until ${fmtWhen(r.until)}.` }));
+      } else {
+        paint(r.structure, r.filled);
+        if (r.discarded && r.discarded.length) out.append(el('p', { class: 'muted small', text: `Forgot the auto-learned: ${r.discarded.join(', ')}.` }));
+        const w = r.worked || {};
+        notify(w.price && w.find ? 'ok' : 'error', `${name}: ${w.find ? `products found via ${w.find}` : 'no way found to list products'}, price ${w.price ? 'found' : 'not found'}.`);
+        if (onDone) onDone();
+      }
+    } catch (e) {
+      notify('error', e.message, e.details);
+    } finally {
+      remapBtn.disabled = false;
+      remapBtn.textContent = 'Re-map / try another way';
+    }
+  });
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site structure' }),
     el('p', { class: 'muted small', text: 'Looks at robots.txt, the home page, one sitemap and one product page (5 requests at most, paced) to find the product URL pattern, search URL and where the price, EAN, MPN and SKU are. Saved as this site’s recipe. Only runs when you press the button.' }),
     el('div', { class: 'actions' }, btn),
+    el('details', {},
+      el('summary', { class: 'small', text: 'Not working or not mapped? Re-map' }),
+      el('p', { class: 'muted small', text: 'Forgets what was learned automatically (anything you typed by hand is kept) and tries other ways: sitemap addresses (yours first, then robots.txt and common places), category pages, a DuckDuckGo site: search, and every price location (JSON-LD, meta tags, microdata, data attributes, CSS class). Shows what worked and why the rest failed. Paced, at most 14 requests, only when you press the button.' }),
+      el('label', { class: 'field' }, el('span', { text: 'Sitemap address (optional)' }), sitemapIn),
+      el('label', { class: 'field' }, el('span', { text: 'Price selector (optional)' }), priceIn),
+      el('div', { class: 'actions' }, remapBtn)),
     out);
 }
 
@@ -2999,17 +3088,21 @@ function discoverView(existingList) {
 
 
 // ---------- bulk "Work out recipe" and "Index sitemap" for many websites (retail and manufacturers) ----------
-// One press = one small batch of sites, one site at a time with a pause between them, then it stops and says how
-// many are left. Sites already done are skipped unless "Do again" is ticked. Nothing here ever runs by itself.
-const BULK_BATCH = { recipe: 5, index: 3 };
-const BULK_GAP_MS = 1500;
+// One press goes through every ticked (or filtered) site, one site at a time, one request per site, with a pause
+// between sites. The limits are per site (the server paces each site and caps its requests and pages); there is no
+// cap on how many sites one press handles. A Stop button ends it after the current site. Sites already done are
+// skipped unless "Do again" is ticked. It only runs while this tab is open and only because a button was pressed.
+const BULK_GAP_MS = 2000;
 
 function siteState(kind, x) {
   const r = kind === 'manufacturer'
     ? { structure: x.structure, indexedAt: x.indexedAt, pageCount: x.pageCount, blockedUntil: x.blockedUntil }
     : parseRecipe(x.recipe);
+  const sm = r.structure;
   return {
-    hasRecipe: !!r.structure,
+    hasRecipe: !!sm,
+    // analysed but price or a way to list products was not found: worth a Re-map
+    broken: !!sm && !(sm.page?.price && (sm.find || sm.sitemap)),
     indexedAt: r.indexedAt || null,
     pages: r.pageCount ?? null,
     paused: !!(r.blockedUntil && Date.parse(r.blockedUntil) > Date.now()),
@@ -3031,17 +3124,20 @@ function bulkSiteTools(kind, tbody) {
     const r = { x, st, tr, check, statusTd };
     rows.set(x.id, r);
     paintRow(r);
-    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); paintCount(); });
+    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); paintCount(); });
     return { checkTd: el('td', {}, check), statusTd };
   }
 
-  const handled = { recipe: new Set(), index: new Set() };   // sites touched since the selection last changed
+  const handled = { recipe: new Set(), index: new Set(), remap: new Set() };   // sites touched since the selection last changed
   const failed = new Set();
   const countEl = el('span', { class: 'muted small', role: 'status' });
   const outEl = el('div', { class: 'small', role: 'status' });
   const forceBox = el('input', { type: 'checkbox', 'aria-label': 'Do again for sites already done' });
   const recipeBtn = el('button', { type: 'button', class: 'btn small' }, 'Work out recipe');
   const indexBtn = el('button', { type: 'button', class: 'btn small' }, 'Index sitemap');
+  const remapBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'For sites whose recipe or sitemap did not work: forget what was learned automatically and try other ways' }, 'Re-map problem sites');
+  const stopBtn = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop');
+  let stopping = false;
   const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
   let busy = false;
 
@@ -3051,8 +3147,11 @@ function bulkSiteTools(kind, tbody) {
     const ticked = [...rows.values()].filter(r => r.check.checked);
     return (ticked.length ? ticked : shown()).filter(r => r.x.domain && String(r.x.domain).trim());
   };
-  const needs = (act, r, force) => !r.st.paused && !failed.has(`${act}:${r.x.id}`) && !handled[act].has(r.x.id)
-    && (force || (act === 'recipe' ? !r.st.hasRecipe : !r.st.indexedAt));
+  const needs = (act, r, force) => {
+    if (r.st.paused || handled[act].has(r.x.id)) return false;
+    if (act === 'remap') return force || r.st.broken || failed.has(`recipe:${r.x.id}`) || failed.has(`index:${r.x.id}`);
+    return !failed.has(`${act}:${r.x.id}`) && (force || (act === 'recipe' ? !r.st.hasRecipe : !r.st.indexedAt));
+  };
 
   function paintCount() {
     const ticked = [...rows.values()].filter(r => r.check.checked).length;
@@ -3060,42 +3159,57 @@ function bulkSiteTools(kind, tbody) {
     const f = forceBox.checked;
     const left = a => t.filter(r => needs(a, r, f)).length;
     countEl.textContent = (ticked ? `${ticked} selected` : `${t.length} shown (nothing ticked, so the current filter applies)`) +
-      ` · ${left('recipe')} need a recipe · ${left('index')} need a sitemap index`;
+      ` · ${left('recipe')} need a recipe · ${left('index')} need a sitemap index · ${left('remap')} could use a re-map`;
     const idle = !busy;
     recipeBtn.disabled = !idle || !left('recipe');
     indexBtn.disabled = !idle || !left('index');
+    remapBtn.disabled = !idle || !left('remap');
+    stopBtn.hidden = idle;
     forceBox.disabled = !idle;
   }
 
+  const ACT = { recipe: ['analyze', 'Recipe'], index: ['index', 'Sitemap index'], remap: ['remap', 'Re-map'] };
   async function run(act) {
     if (busy) return;
     const force = forceBox.checked;
-    const todo = targets().filter(r => needs(act, r, force));
-    const batch = todo.slice(0, BULK_BATCH[act]);
+    const batch = targets().filter(r => needs(act, r, force));
     if (!batch.length) { paintCount(); return; }
-    busy = true; paintCount();
-    const btn = act === 'recipe' ? recipeBtn : indexBtn;
+    busy = true; stopping = false; paintCount();
+    const btn = { recipe: recipeBtn, index: indexBtn, remap: remapBtn }[act];
     const idle = btn.textContent;
-    let ok = 0, paused = 0;
+    let ok = 0, paused = 0, done = 0;
     const errs = [];
     try {
       for (let i = 0; i < batch.length; i++) {
+        if (stopping) break;
         const r = batch[i];
-        btn.replaceChildren(spinner(), ` ${nameOf(r.x)} (${i + 1}/${batch.length})…`);
+        const msg = `${ACT[act][1]}: ${nameOf(r.x)} (${i + 1} of ${batch.length})…`;
+        btn.replaceChildren(spinner(), ` ${i + 1}/${batch.length}`);
+        outEl.replaceChildren(el('p', { class: 'muted', role: 'status', text: msg + ' One site at a time; press Stop to end after this one.' }));
         try {
           const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(r.x.id)}`;
-          const res = await api(`${base}/${act === 'recipe' ? 'analyze' : 'index'}`, { method: 'POST' });
+          const res = await api(`${base}/${ACT[act][0]}`, { method: 'POST' });
           handled[act].add(r.x.id);
+          done++;
           if (res.blocked) { r.st.paused = true; paused++; }
           else if (res.error) { failed.add(`${act}:${r.x.id}`); errs.push(`${nameOf(r.x)}: ${res.error}`); }
-          else if (act === 'recipe') { r.st.hasRecipe = true; ok++; }
-          else { r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; }
+          else if (act === 'index') { r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; failed.delete(`index:${r.x.id}`); }
+          else {
+            r.st.hasRecipe = true; ok++;
+            failed.delete(`recipe:${r.x.id}`);
+            const sm = res.structure;
+            r.st.broken = !(sm?.page?.price && (sm.find || sm.sitemap));
+            if (act === 'remap') { failed.delete(`index:${r.x.id}`); if (r.st.broken) errs.push(`${nameOf(r.x)}: still not working (${(res.strategies || []).filter(x => !x.ok).map(x => x.label).join(', ') || 'see Site structure'})`); }
+          }
         } catch (e) {
           failed.add(`${act}:${r.x.id}`);
           errs.push(`${nameOf(r.x)}: ${e.message}`);
+          handled[act].add(r.x.id);
+          done++;
         }
         paintRow(r);
-        if (i < batch.length - 1) await new Promise(res => setTimeout(res, BULK_GAP_MS));
+        paintCount();
+        if (i < batch.length - 1 && !stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS));
       }
     } finally {
       busy = false;
@@ -3105,18 +3219,21 @@ function bulkSiteTools(kind, tbody) {
     const left = targets().filter(r => needs(act, r, force)).length;
     outEl.replaceChildren(
       el('p', { class: errs.length || paused ? 'bad' : 'ok', text:
-        `${act === 'recipe' ? 'Recipe' : 'Sitemap index'} batch done: ${ok} of ${batch.length} ${label} done` +
-        `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed` : ''}. ` +
-        (left ? `${left} left: press again for the next ${Math.min(left, BULK_BATCH[act])}.` : 'None left.') }),
+        `${ACT[act][1]} ${stopping ? 'stopped' : 'finished'}: ${ok} of ${done} ${label} done` +
+        `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed or still not working` : ''}. ` +
+        (left ? `${left} left, press the button again to continue.` : 'None left.') }),
       ...errs.map(m => el('p', { class: 'muted small', text: m })));
+    stopping = false;
   }
 
   recipeBtn.addEventListener('click', () => run('recipe'));
   indexBtn.addEventListener('click', () => run('index'));
-  forceBox.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); paintCount(); });
+  remapBtn.addEventListener('click', () => run('remap'));
+  stopBtn.addEventListener('click', () => { stopping = true; stopBtn.disabled = true; setTimeout(() => { stopBtn.disabled = false; }, 1500); });
+  forceBox.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); paintCount(); });
   headCheck.addEventListener('change', () => {
     for (const r of shown()) r.check.checked = headCheck.checked;
-    handled.recipe.clear(); handled.index.clear();
+    handled.recipe.clear(); handled.index.clear(); handled.remap.clear();
     paintCount();
   });
   // filter box edits hide rows: keep the counts in step
@@ -3125,8 +3242,8 @@ function bulkSiteTools(kind, tbody) {
   const bar = () => {
     paintCount();
     return el('div', { class: 'bulk-bar' },
-      el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. Each press handles one small batch (${BULK_BATCH.recipe} recipes or ${BULK_BATCH.index} sitemap indexes), one site at a time, then stops. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
-      el('div', { class: 'actions' }, recipeBtn, indexBtn,
+      el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. It goes through every site you ticked (or the whole filtered list), one site at a time with a pause between sites; each site is paced and capped on its own. Press Stop to end it. Keep this tab open while it runs. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
+      el('div', { class: 'actions' }, recipeBtn, indexBtn, remapBtn, stopBtn,
         el('label', { class: 'muted small' }, forceBox, ' Do again for sites already done')),
       countEl, outEl);
   };
