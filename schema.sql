@@ -135,7 +135,8 @@ CREATE TABLE IF NOT EXISTS manufacturer_pages (
   product_id INTEGER PRIMARY KEY REFERENCES products(id),
   manufacturer_id INTEGER NOT NULL REFERENCES manufacturers(id),
   url TEXT NOT NULL,
-  checked_at TEXT
+  checked_at TEXT,
+  manual INTEGER NOT NULL DEFAULT 0 -- 1 = set by the user; a suggested page never replaces it
 );
 
 -- every page url in a manufacturer's sitemap

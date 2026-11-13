@@ -2869,6 +2869,10 @@ async function ensureExtraTables(env) {
          tried_at TEXT NOT NULL)`,
     ].map((q) => env.DB.prepare(q))
   );
+  const mcols = (await env.DB.prepare('PRAGMA table_info(manufacturer_pages)').all()).results;
+  if (!mcols.some((c) => c.name === 'manual')) {
+    await env.DB.prepare('ALTER TABLE manufacturer_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0').run();
+  }
   await dropListingPages(env);
   await ensureCategoryTables(env);
 }
@@ -3747,7 +3751,7 @@ async function manufacturerLookup(env, productId, request) {
     return v.ok;
   };
 
-  let page = null, via = null, learned = null;
+  let page = null, via = null, learned = null, storedManual = false;
   const terms = [...new Set([p.mpn, p.sku, p.ean].map(clean).filter((t) => t && t.length >= 3))].slice(0, 2);
 
   if (clean(b.url)) {
@@ -3757,14 +3761,18 @@ async function manufacturerLookup(env, productId, request) {
     if (html) { page = { url: u, html }; via = 'url'; }
   } else {
     const stored = await env.DB
-      .prepare('SELECT url FROM manufacturer_pages WHERE product_id = ? AND manufacturer_id = ?')
+      .prepare('SELECT url, manual FROM manufacturer_pages WHERE product_id = ? AND manufacturer_id = ?')
       .bind(productId, m.id)
       .first();
     if (stored && !isListingUrl(stored.url)) {
       const html = await read(stored.url);
       if (html) { page = { url: stored.url, html }; via = 'stored'; }
     }
-    if (!page && terms.length) {
+    storedManual = !!stored?.manual;
+    if (!page && stored && b.storedOnly) {
+      return json({ error: `The saved page could not be read (${stored.url}).`, tried, saved: stored.url }, 404);
+    }
+    if (!page && terms.length && !b.storedOnly) {
       const recipe = m.recipe ? JSON.parse(m.recipe) : {};
       const searches = recipe.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
       search: for (const term of terms) {
@@ -3844,9 +3852,16 @@ async function manufacturerLookup(env, productId, request) {
         next.ean, next.mpn, next.name, next.description, next.image,
         Object.keys(specs).length ? JSON.stringify(specs) : null, page.url, now, p.id
       ),
+    // a page set by hand is kept unless the user pasted another link; a pasted link becomes the hand-set page
     env.DB
-      .prepare('INSERT OR REPLACE INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at) VALUES (?, ?, ?, ?)')
-      .bind(p.id, m.id, page.url, now),
+      .prepare(
+        `INSERT INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at, manual) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (product_id) DO UPDATE SET checked_at = ?4,
+           manufacturer_id = CASE WHEN ?6 = 1 THEN manufacturer_id ELSE ?2 END,
+           url = CASE WHEN ?6 = 1 THEN url ELSE ?3 END,
+           manual = CASE WHEN ?6 = 1 THEN 1 ELSE ?5 END`
+      )
+      .bind(p.id, m.id, page.url, now, via === 'url' ? 1 : 0, storedManual && via !== 'url' && via !== 'stored' ? 1 : 0),
     env.DB.prepare('DELETE FROM manufacturer_misses WHERE product_id = ?').bind(p.id),
   ];
   if (learned && !JSON.parse(m.recipe || '{}').searchUrl) {
@@ -3856,6 +3871,113 @@ async function manufacturerLookup(env, productId, request) {
   await env.DB.batch(stmts);
   const updated = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(p.id).first();
   return json({ ok: true, url: page.url, via, filled, learned: !!learned, product: productRow(updated) });
+}
+
+// ---------- match a brand's products to its manufacturer pages (stored sitemap pages only, nothing is fetched) ----------
+const MATCH_MAX_PAGES = 60000;
+
+// body-less POST. Scores every stored page of the manufacturer against each of the brand's products and
+// returns the best few pages per product with a confidence. Products with a saved page keep it as "current".
+async function matchManufacturer(env, id) {
+  const m = await env.DB.prepare('SELECT * FROM manufacturers WHERE id = ?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const [prods, saved, count] = await Promise.all([
+    env.DB
+      .prepare(
+        `SELECT id, brand, sku, mpn, ean, name, description, source_url, enriched_at FROM products
+         WHERE TRIM(brand) = ? COLLATE NOCASE ORDER BY sku, id`
+      )
+      .bind(m.brand)
+      .all(),
+    env.DB.prepare('SELECT product_id, url, manual FROM manufacturer_pages WHERE manufacturer_id = ?').bind(id).all(),
+    env.DB.prepare('SELECT COUNT(*) AS n FROM manufacturer_site_pages WHERE manufacturer_id = ?').bind(id).first(),
+  ]);
+  const products = prods.results;
+  const out = { id, brand: m.brand, domain: m.domain, indexed: count.n, scanned: 0, capped: false, products: [] };
+  const savedBy = new Map(saved.results.map((r) => [r.product_id, r]));
+  const cands = new Map(products.map((p) => [p.id, []]));
+  if (count.n && products.length) {
+    const { match } = buildMatcher(products, {});
+    const byId = new Map(products.map((p) => [p.id, p]));
+    let last = 0;
+    while (out.scanned < MATCH_MAX_PAGES) {
+      const rows = (await env.DB
+        .prepare('SELECT id, url, name FROM manufacturer_site_pages WHERE manufacturer_id = ? AND id > ? ORDER BY id LIMIT 2000')
+        .bind(id, last).all()).results;
+      if (!rows.length) break;
+      for (const r of rows) {
+        last = r.id;
+        out.scanned++;
+        if (isListingUrl(r.url) || NON_PRODUCT_URL.test(r.url)) continue;
+        // the brand is the site itself, so it counts as present in every url
+        const hit = match(r.url, `${m.brand} ${r.name || ''}`);
+        if (!hit || hit.pid == null || !byId.has(hit.pid)) continue;
+        if (hit.via !== 'id' && hit.score < 70) continue; // brand + product type alone is a category, not a product
+        const au = /\/(en-au|au|au-en)\//i.test(r.url) ? 5 : 0;
+        cands.get(hit.pid).push({ url: r.url, name: r.name || null, via: hit.via, score: hit.score, rank: hit.score + au });
+      }
+    }
+    out.capped = out.scanned >= MATCH_MAX_PAGES && out.scanned < count.n;
+  }
+  for (const p of products) {
+    const list = cands.get(p.id).sort((a, b) => b.rank - a.rank || a.url.length - b.url.length).slice(0, 3);
+    const cur = savedBy.get(p.id);
+    out.products.push({
+      id: p.id, sku: p.sku, mpn: p.mpn, ean: p.ean, description: p.description || p.name,
+      current: cur ? { url: cur.url, manual: !!cur.manual } : null,
+      pulled: !!(p.enriched_at && p.source_url),
+      candidates: list.map((c) => ({
+        url: c.url, name: c.name, score: c.score,
+        confidence: c.via === 'id' ? 'high' : c.score >= 95 ? 'medium' : 'low',
+      })),
+    });
+  }
+  return json(out);
+}
+
+// body: { items: [{ product_id, url, manual? }] }. Saves the pages the user confirmed. A page set by hand is never replaced
+// by a suggested one; only an entry marked manual (typed or picked by the user) replaces it. A blank manual url clears it.
+async function saveMatches(env, id, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  const m = await env.DB.prepare('SELECT * FROM manufacturers WHERE id = ?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const items = Array.isArray(b.items) ? b.items.slice(0, 500) : [];
+  const base = baseOf(m);
+  const mine = new Map((await env.DB
+    .prepare('SELECT product_id, manual FROM manufacturer_pages WHERE manufacturer_id = ?').bind(id).all()).results.map((r) => [r.product_id, r]));
+  const brandOf = new Set((await env.DB
+    .prepare('SELECT id FROM products WHERE TRIM(brand) = ? COLLATE NOCASE').bind(m.brand).all()).results.map((r) => r.id));
+  const res = { saved: 0, cleared: 0, keptManual: 0, rejected: [] };
+  const stmts = [];
+  for (const it of items) {
+    const pid = +it.product_id;
+    if (!brandOf.has(pid)) { res.rejected.push({ product_id: pid, reason: `not a ${m.brand} product` }); continue; }
+    const prev = mine.get(pid);
+    const raw = clean(it.url);
+    const hand = it.manual === true;
+    if (!raw) {
+      if (hand && prev) { stmts.push(env.DB.prepare('DELETE FROM manufacturer_pages WHERE product_id = ?').bind(pid)); res.cleared++; }
+      continue;
+    }
+    let u;
+    try { u = new URL(raw); } catch { res.rejected.push({ product_id: pid, reason: 'not a valid URL' }); continue; }
+    if (!/^https?:$/.test(u.protocol) || !sameSite(u.href, base)) { res.rejected.push({ product_id: pid, reason: `the link must be a page on ${m.domain}` }); continue; }
+    if (!hand && (isListingUrl(u.href) || NON_PRODUCT_URL.test(u.pathname))) { res.rejected.push({ product_id: pid, reason: 'that is a listing page, not a product page' }); continue; }
+    if (prev?.manual && !hand) { res.keptManual++; continue; }
+    stmts.push(
+      env.DB
+        .prepare(
+          `INSERT INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at, manual) VALUES (?1, ?2, ?3, NULL, ?4)
+           ON CONFLICT (product_id) DO UPDATE SET manufacturer_id = ?2, url = ?3, manual = ?4,
+             checked_at = CASE WHEN url = ?3 THEN checked_at ELSE NULL END`
+        )
+        .bind(pid, id, pageKey(u.href), hand ? 1 : 0),
+      env.DB.prepare('DELETE FROM manufacturer_misses WHERE product_id = ?').bind(pid)
+    );
+    res.saved++;
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json(res);
 }
 
 // ---------- search-engine page lookup (only when a button is pressed) ----------
@@ -5275,6 +5397,8 @@ export default {
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'manufacturers', +m[1], await request.json().catch(() => ({})));
       if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/match$/)) && method === 'POST') return await matchManufacturer(env, +m[1]);
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/matches$/)) && method === 'POST') return await saveMatches(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url), 'manufacturers');
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/index$/)) && method === 'POST') {
         return json(await guard(env, +m[1], async () => indexSitemap(env, +m[1], 'manufacturers', { restart: !!(await request.clone().json().catch(() => ({})))?.restart }), 'manufacturers'));
