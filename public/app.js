@@ -3059,21 +3059,26 @@ function discoverView(existingList) {
   const curatedHost = el('div', {}, el('p', { class: 'muted', text: 'Loading…' }));
   api('/api/discover').then(r => curatedHost.replaceChildren(table(r.retailers.map(x => ({ ...x, snippet: '' }))))).catch(e => { errEl.textContent = e.message || String(e); });
 
-  const qIn = el('input', { type: 'search', value: 'buy computer components online Australia', 'aria-label': 'Search for websites', size: 40 });
-  const goBtn = el('button', { type: 'button', class: 'btn small' }, 'Search');
+  const qIn = el('input', { type: 'search', value: '', placeholder: 'Type what to search for, then press Search', autocomplete: 'off', 'aria-label': 'Search for websites', size: 40 });
+  const goBtn = el('button', { type: 'button', class: 'btn small', disabled: true }, 'Search');
+  let busy = false;
+  const syncBtn = () => { goBtn.disabled = busy || !qIn.value.trim(); };
   const resHost = el('div', {});
   async function search() {
-    goBtn.disabled = true; errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching DuckDuckGo…';
+    const q = qIn.value.trim();
+    if (busy || !q) return; // never search on empty input or while a search is running
+    busy = true; syncBtn(); errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching DuckDuckGo…';
     try {
-      const r = await api('/api/discover/search', { method: 'POST', body: { q: qIn.value } });
+      const r = await api('/api/discover/search', { method: 'POST', body: { q } });
       const fresh = r.results.filter(x => !x.added);
       msg.textContent = fresh.length ? `${fresh.length} site${fresh.length === 1 ? '' : 's'} you do not have yet. Check each before adding.` : 'Every result is already in your list. Try a different search.';
       if (fresh.length) resHost.replaceChildren(table(fresh.map(x => ({ name: x.title.slice(0, 60), domain: x.domain, snippet: x.snippet }))));
     } catch (e) { errEl.textContent = e.message || String(e); msg.textContent = ''; }
-    finally { goBtn.disabled = false; }
+    finally { busy = false; syncBtn(); }
   }
   goBtn.addEventListener('click', search);
-  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+  qIn.addEventListener('input', syncBtn);
+  qIn.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
   return [
     el('p', { class: 'muted small', text: 'Find websites that sell technology products in Australia. Nothing runs by itself: a search happens only when you press Search. Add puts a site in Retail website feeds (no fetching); index its sitemap there.' }),
     el('section', { class: 'card-block' },
