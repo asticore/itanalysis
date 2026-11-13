@@ -2802,11 +2802,12 @@ function siteIndexBlock(c, kind = 'retail') {
   const allBox = el('input', { type: 'checkbox', 'aria-label': `Crawl all pages for ${c.name}` });
   const allLabel = el('label', { class: 'muted small' }, allBox, ' Looser match (brand or product type alone is enough)');
   const styleEl = el('div', { class: 'muted small' });
+  const sitemapEl = el('div', { class: 'muted small', role: 'status' });
   const verdictEl = el('div', { class: 'muted small', role: 'status' });
   const pagesBtn = el('button', { type: 'button', class: 'btn small' }, 'View pages');
   const base = `${mfr ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(c.id)}`;
   const BATCH = 15;
-  const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts };   // manufacturers have no status endpoint
+  const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts, sitemapIndex: c.sitemapIndex };   // manufacturers have no status endpoint
 
   let running = null;   // 'index' | 'crawl' | 'refresh' | null
   let remaining = { crawl: null, refresh: null };   // what the last batch said is left, shown on the buttons
@@ -2853,6 +2854,8 @@ function siteIndexBlock(c, kind = 'retail') {
   async function refresh() {
     if (mfr) {
       statusEl.textContent = mfrState.pages == null ? 'Sitemap not indexed yet.' : `${fmt(mfrState.pages)} pages stored`;
+      const msi = mfrState.sitemapIndex;
+      if (msi) sitemapEl.textContent = `Sitemaps: ${sitemapLine(msi)}${msi.done ? '' : `. ${fmt(msi.read)} of ${fmt(msi.found)} indexed, press Index sitemap again to continue`}.`;
       if (mfrState.note) {
         verdictEl.textContent = mfrState.note;
         verdictEl.className = mfrState.lists === false ? 'recipe-msg bad' : 'muted small';
@@ -2864,6 +2867,8 @@ function siteIndexBlock(c, kind = 'retail') {
       let text = `${fmt(s.total)} pages found · ${fmt(s.crawled)} crawled · ${fmt(s.withIdentifiers)} with EAN/MPN/SKU`;
       if (s.skipped !== undefined && s.skipped !== null) text += ` · ${fmt(s.skipped)} skipped (robots.txt)`;
       statusEl.textContent = text;
+      const si = s.recipe && s.recipe.sitemapIndex;
+      if (si) sitemapEl.textContent = `Sitemaps: ${sitemapLine(si)}${si.done ? '' : `. ${fmt(si.read)} of ${fmt(si.found)} indexed, press Index sitemap again to continue`}.`;
       const st = s.recipe && s.recipe.urlStyle;
       const spot = s.recipe && s.recipe.priceSpot;
       const bits = [];
@@ -2927,16 +2932,26 @@ function siteIndexBlock(c, kind = 'retail') {
     }
   }
 
+  // one press reads as many sitemaps as one request safely can; press again to carry on where it stopped
+  const sitemapLine = r => {
+    const bits = [`${fmt(r.found)} sitemap${r.found === 1 ? '' : 's'} found`, `${fmt(r.read)} read`];
+    if (r.failed) bits.push(`${fmt(r.failed)} failed`);
+    if (r.skipped) bits.push(`${fmt(r.skipped)} skipped (tag/category/blog)`);
+    return bits.join(', ');
+  };
   indexBtn.addEventListener('click', async () => {
     running = 'index'; paintButtons();
     errEl.textContent = ''; resultEl.textContent = '';
     try {
       const r = await api(`${base}/index`, { method: 'POST' });
-      resultEl.textContent = `Stored ${fmt(r.pages)} page URLs (${fmt(r.productLike)} look like products) from ${fmt(r.sitemaps)} sitemaps` +
-        (r.skippedSitemaps ? ` (skipped ${fmt(r.skippedSitemaps)} tag/category/blog sitemaps)` : '') + '. Nothing else was fetched.' +
-        (r.note ? ` ${r.note}` : '');
       if (r.blocked) { applyPause(r.until); resultEl.textContent = 'The site asked us to back off, so nothing more was fetched.'; }
-      else if (mfr) { mfrState.pages = r.pages; mfrState.note = r.note; mfrState.lists = r.listsProducts; }
+      else {
+        resultEl.textContent = `Stored ${fmt(r.pages)} page URLs (${fmt(r.productLike)} look like products). Sitemaps: ${sitemapLine(r)}.` +
+          (r.done ? '' : ` ${fmt(r.read)} of ${fmt(r.found)} sitemaps indexed, press again to continue (${fmt(r.pending)} left).`) +
+          (r.capped ? ' Page limit reached for this site.' : '') + ' Nothing else was fetched.' + (r.done && r.note ? ` ${r.note}` : '');
+        if (r.failures && r.failures.length) resultEl.textContent += ` Failed: ${r.failures.map(f => `${f.u} (${f.why})`).join('; ')}.`;
+        if (mfr) { mfrState.pages = r.pages; mfrState.note = r.note; mfrState.lists = r.listsProducts; mfrState.sitemapIndex = r; }
+      }
     } catch (e) {
       showError(e);
     } finally {
@@ -2972,6 +2987,7 @@ function siteIndexBlock(c, kind = 'retail') {
     statusEl,
     verdictEl,
     mfr ? null : styleEl,
+    sitemapEl,
     pauseEl,
     el('div', { class: 'actions' }, indexBtn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn),
     mfr ? null : el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
@@ -3110,6 +3126,7 @@ function siteState(kind, x) {
     broken: !!sm && !(sm.page?.price && (sm.find || sm.sitemap)),
     indexedAt: r.indexedAt || null,
     pages: r.pageCount ?? null,
+    sitemaps: r.sitemapIndex || null,
     paused: !!(r.blockedUntil && Date.parse(r.blockedUntil) > Date.now()),
   };
 }
@@ -3119,7 +3136,7 @@ function bulkSiteTools(kind, tbody) {
   const rows = new Map();   // id -> { x, st, tr, check, statusTd }
   const label = kind === 'manufacturer' ? 'manufacturers' : 'websites';
   const nameOf = x => (kind === 'manufacturer' ? x.brand : x.name);
-  const statusText = st => `${st.hasRecipe ? 'Recipe ✓' : 'No recipe'} · ${st.indexedAt ? `${Number(st.pages || 0).toLocaleString()} pages` : 'Not indexed'}${st.paused ? ' · Paused' : ''}`;
+  const statusText = st => `${st.hasRecipe ? 'Recipe ✓' : 'No recipe'} · ${st.indexedAt ? `${Number(st.pages || 0).toLocaleString()} pages${st.sitemaps ? ` · sitemaps ${st.sitemaps.read}/${st.sitemaps.found}${st.sitemaps.failed ? ` (${st.sitemaps.failed} failed)` : ''}${st.sitemaps.done ? '' : ', more to read'}` : ''}` : 'Not indexed'}${st.paused ? ' · Paused' : ''}`;
   const paintRow = r => { r.statusTd.textContent = statusText(r.st); r.statusTd.className = r.st.paused ? 'small bad' : 'small'; };
 
   function add(x, tr) {
@@ -3155,7 +3172,7 @@ function bulkSiteTools(kind, tbody) {
   const needs = (act, r, force) => {
     if (r.st.paused || handled[act].has(r.x.id)) return false;
     if (act === 'remap') return force || r.st.broken || failed.has(`recipe:${r.x.id}`) || failed.has(`index:${r.x.id}`);
-    return !failed.has(`${act}:${r.x.id}`) && (force || (act === 'recipe' ? !r.st.hasRecipe : !r.st.indexedAt));
+    return !failed.has(`${act}:${r.x.id}`) && (force || (act === 'recipe' ? !r.st.hasRecipe : (!r.st.indexedAt || (r.st.sitemaps && !r.st.sitemaps.done))));
   };
 
   function paintCount() {
@@ -3182,7 +3199,7 @@ function bulkSiteTools(kind, tbody) {
     busy = true; stopping = false; paintCount();
     const btn = { recipe: recipeBtn, index: indexBtn, remap: remapBtn }[act];
     const idle = btn.textContent;
-    let ok = 0, paused = 0, done = 0;
+    let ok = 0, paused = 0, done = 0, more = 0;
     const errs = [];
     try {
       for (let i = 0; i < batch.length; i++) {
@@ -3196,9 +3213,14 @@ function bulkSiteTools(kind, tbody) {
           const res = await api(`${base}/${ACT[act][0]}`, { method: 'POST' });
           handled[act].add(r.x.id);
           done++;
+          if (act === 'index' && !res.blocked && !res.error && !res.done) handled.index.delete(r.x.id);
           if (res.blocked) { r.st.paused = true; paused++; }
           else if (res.error) { failed.add(`${act}:${r.x.id}`); errs.push(`${nameOf(r.x)}: ${res.error}`); }
-          else if (act === 'index') { r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; failed.delete(`index:${r.x.id}`); }
+          else if (act === 'index') {
+            r.st.indexedAt = new Date().toISOString(); r.st.pages = res.pages; ok++; failed.delete(`index:${r.x.id}`);
+            r.st.sitemaps = { found: res.found, read: res.read, failed: res.failed, done: res.done };
+            if (!res.done) more++;
+          }
           else {
             r.st.hasRecipe = true; ok++;
             failed.delete(`recipe:${r.x.id}`);
@@ -3226,6 +3248,7 @@ function bulkSiteTools(kind, tbody) {
       el('p', { class: errs.length || paused ? 'bad' : 'ok', text:
         `${ACT[act][1]} ${stopping ? 'stopped' : 'finished'}: ${ok} of ${done} ${label} done` +
         `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed or still not working` : ''}. ` +
+        (more ? `${more} site${more === 1 ? ' has' : 's have'} more sitemaps to read: press Index sitemap again to continue them. ` : '') +
         (left ? `${left} left, press the button again to continue.` : 'None left.') }),
       ...errs.map(m => el('p', { class: 'muted small', text: m })));
     stopping = false;

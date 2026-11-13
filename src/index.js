@@ -659,8 +659,7 @@ function productPageVerdict(html, url, p) {
 }
 
 // ---------- sitemap discovery ----------
-const SITEMAP_CAP = 50000;
-const MAX_CHILD_SITEMAPS = 15;
+const SITEMAP_CAP = 100000;   // stored pages per site
 const PRODUCT_PATH = /product|\/p\/|\/item|\.html$/i;
 const isChildSitemap = (u) => /\.xml(\.gz)?$/i.test(new URL(u).pathname);
 const isProductSitemap = (u) => /product/i.test(new URL(u).pathname);
@@ -876,8 +875,67 @@ function sitemapVerdict(total, productLike, sitemapCount) {
   return { lists: false, note: `Only ${productLike.toLocaleString('en-AU')} of ${total.toLocaleString('en-AU')} URLs look like product pages (no product sitemap, product paths or product-style slugs). This site may not list products.` };
 }
 
+// ---------- resumable sitemap indexing ----------
+// A big site (index of indexes, hundreds of child sitemaps) cannot be read in one Worker request: each request
+// may make only so many subrequests (50 on the free plan, 1000 on paid) and must finish in reasonable time.
+// So one press reads as many sitemaps as the budget allows, saves where it got to (sitemap_progress) and the
+// next press carries on. Nothing continues by itself.
+const SITEMAP_DEPTH_MAX = 4;
+const SITEMAP_FAIL_KEEP = 40;
+const SITEMAP_TIME_MS = 40000;
+// product-style names win: product-sitemap.xml, sitemap_products_1.xml, sitemap-items, catalog, shop, Woo/Shopify/Magento/BigCommerce (?type=products)
+const PRODUCT_SITEMAP_HINT = /product|(^|[^a-z])items?([^a-z]|$)|catalog|merch|goods|(^|[^a-z])(shop|store)([^a-z]|$)|(^|[^a-z])sku([^a-z]|$)|variant|listing/i;
+let sitemapProgressReady = false;
+async function ensureSitemapProgress(env) {
+  if (sitemapProgressReady) return;
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS sitemap_progress (
+       site_table TEXT NOT NULL,
+       site_id INTEGER NOT NULL,
+       state TEXT NOT NULL,
+       updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+       PRIMARY KEY (site_table, site_id))`
+  ).run();
+  sitemapProgressReady = true;
+}
+
+// 3 = product-named, 2 = neutral (sitemap1.xml, nested index), 0 = blog/page/category/tag/brand
+function sitemapRank(u) {
+  let s;
+  try { const x = new URL(u); s = x.pathname + x.search; } catch { s = String(u); }
+  if (PRODUCT_SITEMAP_HINT.test(s)) return 3;
+  if (NON_PRODUCT_SITEMAP.test(s)) return 0;
+  return 2;
+}
+
+// one sitemap file: an index lists child sitemaps, a urlset lists pages. Relative addresses resolve against the file.
+function parseSitemapXml(xml, fileUrl) {
+  const abs = (u) => { try { return new URL(u.replace(/&amp;/g, '&'), fileUrl).href; } catch { return null; } };
+  if (/<sitemapindex/i.test(xml) || /<sitemap[\s>]/i.test(xml)) {
+    const kids = [];
+    for (const m of xml.matchAll(/<sitemap[\s>]([\s\S]*?)<\/sitemap>/gi)) {
+      const loc = m[1].match(/<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)/i);
+      const u = loc && abs(loc[1]);
+      if (u) kids.push(u);
+    }
+    if (kids.length) return { index: true, children: kids, entries: [] };
+  }
+  const entries = sitemapEntries(xml).map((e) => ({ ...e, url: abs(e.url) })).filter((e) => e.url);
+  // some sites list child sitemap files in a plain <url> list: treat .xml / .xml.gz entries as children
+  const children = entries.filter((e) => isChildSitemap(e.url)).map((e) => e.url);
+  return { index: false, children, entries: entries.filter((e) => !isChildSitemap(e.url)) };
+}
+
+async function readSitemapProgress(env, t, id) {
+  try {
+    const row = await env.DB.prepare('SELECT state FROM sitemap_progress WHERE site_table = ? AND site_id = ?').bind(t, id).first();
+    return row ? JSON.parse(row.state) : null;
+  } catch { return null; }
+}
+
 // table: 'competitors' (pages in site_pages) or 'manufacturers' (pages in manufacturer_site_pages)
-async function indexSitemap(env, competitorId, table) {
+// opts.restart: forget saved progress and begin again from the roots
+async function indexSitemap(env, competitorId, table, opts = {}) {
   const t = siteTable(table);
   const pageTable = t === 'manufacturers' ? 'manufacturer_site_pages' : 'site_pages';
   const idCol = t === 'manufacturers' ? 'manufacturer_id' : 'competitor_id';
@@ -885,102 +943,145 @@ async function indexSitemap(env, competitorId, table) {
   if (!c || !c.domain) return { error: 'website with domain not found' };
   const until = activeBlock(c);
   if (until) return { blocked: true, until };
+  await ensureSitemapProgress(env);
   const base = baseOf(c);
   const host = new URL(base).host;
-  const sitemapPath = (u) => { try { return new URL(u).pathname; } catch { return u; } };
+  const bare = (h) => h.replace(/^www\./, '');
+  const startedAt = Date.now();
+  // subrequests: one per sitemap fetched + one per stored batch; keep clear of the plan limit (env.SUBREQUESTS, default 50)
+  const limit = Math.max(20, Number(env.SUBREQUESTS) || 50);
+  const perPress = Math.max(6, Math.floor((limit - 14) / 2));
+  const recipe0 = (() => { try { return JSON.parse(c.recipe || '{}'); } catch { return {}; } })();
+  const gap = Math.min(10000, Math.max((recipe0.robots?.crawlDelay || 0) * 1000, 600));
 
-  let roots = [];
-  // sitemap addresses typed in or found by Re-map win over robots.txt
-  const own = (() => { try { return JSON.parse(c.recipe || '{}').sitemapRoots; } catch { return null; } })();
-  if (Array.isArray(own) && own.length) roots = own.slice(0, 5);
-  else {
-    try {
-      const robots = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
-      checkBlock(robots);
-      if (robots.ok) roots = [...(await robots.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
-    } catch (e) {
-      if (e.blocked) throw e;
+  let st = opts.restart ? null : await readSitemapProgress(env, t, competitorId);
+  if (st && st.done) st = null;
+  const resumed = !!st;
+  let fetches = 0;
+  let reads = 0;
+  if (!st) {
+    // sitemap addresses typed in or found by Re-map win over robots.txt
+    let roots = [];
+    const own = recipe0.sitemapRoots;
+    if (Array.isArray(own) && own.length) roots = own.slice(0, 5);
+    else {
+      try {
+        fetches++;
+        const robots = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+        checkBlock(robots);
+        if (robots.ok) roots = [...(await robots.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => { try { return new URL(m[1], base).href; } catch { return null; } }).filter(Boolean);
+      } catch (e) {
+        if (e.blocked) throw e;
+      }
+      if (!roots.length) roots = [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`];
     }
-    if (!roots.length) roots = [`${base}/sitemap.xml`];
+    roots = [...new Set(roots)];
+    st = { queue: roots.map((u) => ({ u, d: 0 })), read: [], failed: [], skipped: [], seen: roots.slice(), found: roots.length, stored: 0, productLike: 0, capped: false, startedAt: new Date().toISOString(), rootsTried: roots.slice(0, 20) };
   }
-  // tag / category / brand / blog sitemaps list no product pages: not even downloaded
-  const skippedSitemaps = [];
-  const wanted = (u) => {
-    if (!NON_PRODUCT_SITEMAP.test(sitemapPath(u))) return true;
-    skippedSitemaps.push(u);
-    return false;
-  };
-  if (roots.length > 1) roots = roots.filter(wanted);
+  const seen = new Set(st.seen);
 
-  const sitemaps = [];
-  const pages = new Map(); // url -> sitemap title
-  let productLike = 0;
-  const takePages = (entries, product) => {
-    for (const { url: u, title } of entries) {
-      if (pages.size >= SITEMAP_CAP) return;
+  const sortQueue = () => { st.queue = st.queue.map((q, i) => [q, i]).sort((a, b) => (sitemapRank(b[0].u) - sitemapRank(a[0].u)) || (a[0].d - b[0].d) || (a[1] - b[1])).map((x) => x[0]); };
+  sortQueue();
+  // tag / category / blog sitemaps list no product pages: only read when there is nothing product-named waiting
+  const dropNonProduct = () => {
+    if (!st.queue.some((q) => sitemapRank(q.u) >= 2)) return;
+    const keep = [];
+    for (const q of st.queue) { if (sitemapRank(q.u) === 0) st.skipped.push(q.u); else keep.push(q); }
+    st.queue = keep;
+  };
+
+  let blocked = null;
+  const flush = async (rows, product) => {
+    // one statement per chunk: rows travel as a single JSON parameter (D1 allows 100 bound values per statement)
+    const stmts = [];
+    for (let i = 0; i < rows.length; i += 250) {
+      stmts.push(env.DB.prepare(
+        `INSERT INTO ${pageTable} (${idCol}, url, name)
+         SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?) WHERE true
+         ON CONFLICT (${idCol}, url) DO UPDATE SET name = COALESCE(${pageTable}.name, excluded.name)`
+      ).bind(competitorId, JSON.stringify(rows.slice(i, i + 250))));
+    }
+    for (let i = 0; i < stmts.length; i += 40) { fetches++; await env.DB.batch(stmts.slice(i, i + 40)); }
+  };
+
+  while (st.queue.length && !blocked) {
+    dropNonProduct();
+    if (!st.queue.length) break;
+    if (fetches >= perPress || Date.now() - startedAt > SITEMAP_TIME_MS) break;
+    if (st.stored >= SITEMAP_CAP) { st.capped = true; break; }
+    const item = st.queue.shift();
+    if (reads > 0) await sleep(gap);
+    reads++;
+    let xml;
+    try { fetches++; xml = await fetchXml(env, item.u); }
+    catch (e) {
+      if (e.blocked) { blocked = e; st.queue.unshift(item); break; }
+      st.failed.push({ u: item.u, why: String(e.message || e).slice(0, 120) });
+      continue;
+    }
+    st.read.push(item.u);
+    const parsed = parseSitemapXml(xml, item.u);
+    // child sitemaps (any host: sitemaps often sit on a CDN), nested to a few levels
+    const fresh = parsed.children.filter((u) => !seen.has(u));
+    if (item.d + 1 > SITEMAP_DEPTH_MAX && fresh.length) st.failed.push({ u: item.u, why: `nested deeper than ${SITEMAP_DEPTH_MAX} levels` });
+    else for (const u of fresh) { seen.add(u); st.found++; st.queue.push({ u, d: item.d + 1 }); }
+    if (fresh.length) sortQueue();
+    // pages: same site only
+    const inProduct = sitemapRank(item.u) === 3;
+    const rows = [];
+    const dupe = new Set();
+    for (const { url: u, title } of parsed.entries) {
+      if (st.stored + rows.length >= SITEMAP_CAP) { st.capped = true; break; }
       try {
         const x = new URL(u);
-        if (x.host !== host || isChildSitemap(u)) continue;
-        // every page is stored (the pages list shows them all); product-like ones are counted for the verdict
-        if (!pages.has(x.href) && pageKind(x.pathname, product) === 'product') productLike++;
-        pages.set(x.href, title);
+        if (bare(x.host) !== bare(host) || dupe.has(x.href)) continue;
+        dupe.add(x.href);
+        if (pageKind(x.pathname, inProduct) === 'product') st.productLike++;
+        rows.push([x.href, title]);
       } catch {}
     }
+    if (rows.length) { await flush(rows, inProduct); st.stored += rows.length; }
+  }
+  if (st.failed.length > SITEMAP_FAIL_KEEP) st.failed = st.failed.slice(-SITEMAP_FAIL_KEEP);
+  st.seen = [...seen].slice(-6000);
+  st.done = !st.queue.length;
+  if (st.stored >= SITEMAP_CAP) st.capped = true;
+
+  const pending = st.queue.length;
+  const countRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${pageTable} WHERE ${idCol} = ?`).bind(competitorId).first();
+  const total = countRow?.n || 0;
+  const verdict = sitemapVerdict(total || st.stored, st.productLike, st.read.length);
+  const summary = {
+    found: st.found, read: st.read.length, failed: st.failed.length, skipped: st.skipped.length, pending,
+    done: st.done, capped: !!st.capped, failures: st.failed.slice(-8), at: new Date().toISOString(),
   };
 
-  // root sitemaps: either direct url lists or indexes of child sitemaps
-  const children = [];
-  for (const root of roots) {
-    let xml;
-    try { xml = await fetchXml(env, root); } catch (e) { if (e.blocked) throw e; continue; }
-    sitemaps.push(root);
-    const locs = sitemapLocs(xml);
-    if (/<sitemapindex/i.test(xml) || locs.some(isChildSitemap)) children.push(...locs.filter(isChildSitemap));
-    else takePages(sitemapEntries(xml), isProductSitemap(root));
-  }
-
-  // child sitemaps: product-named ones first, at most 15
-  const childUrls = [...new Set(children)]
-    .filter(wanted)
-    .sort((a, b) => isProductSitemap(b) - isProductSitemap(a))
-    .slice(0, MAX_CHILD_SITEMAPS);
-  for (const child of childUrls) {
-    if (pages.size >= SITEMAP_CAP) break;
-    let xml;
-    try { xml = await fetchXml(env, child); } catch (e) { if (e.blocked) throw e; continue; }
-    sitemaps.push(child);
-    takePages(sitemapEntries(xml), isProductSitemap(child));
-  }
-
-  const list = [...pages].slice(0, SITEMAP_CAP);
-  // the sitemap title fills an empty name; a name learned from the page itself is kept
-  const stmts = list.map(([u, title]) =>
-    env.DB
-      .prepare(
-        `INSERT INTO ${pageTable} (${idCol}, url, name) VALUES (?,?,?)
-         ON CONFLICT (${idCol}, url) DO UPDATE SET name = COALESCE(${pageTable}.name, excluded.name)`
-      )
-      .bind(competitorId, u, title)
-  );
-  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
-
-  // learn whether this site puts brands / product types in its urls (decides how crawl narrows)
-  const urlStyle = buildMatcher(await productsForMatching(env)).profile(list.map(([url, name]) => ({ url, name })));
-  const verdict = sitemapVerdict(list.length, productLike, sitemaps.length);
   const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(competitorId).first();
   const recipe = {
     ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}),
-    sitemaps,
-    skippedSitemaps,
+    sitemaps: st.read.slice(0, 40),
+    skippedSitemaps: st.skipped.slice(0, 40),
+    sitemapIndex: summary,
     indexedAt: new Date().toISOString(),
-    pageCount: list.length,
-    productLike,
-    listsProducts: verdict.lists,
-    listsProductsNote: verdict.note,
-    urlStyle,
+    pageCount: total,
+    productLike: st.productLike,
   };
+  if (st.done || !resumed || !recipe.listsProductsNote) {
+    recipe.listsProducts = verdict.lists;
+    recipe.listsProductsNote = verdict.note;
+  }
+  // learn whether this site puts brands / product types in its urls (decides how crawl narrows)
+  if (st.done) {
+    try {
+      const sample = (await env.DB.prepare(`SELECT url, name FROM ${pageTable} WHERE ${idCol} = ? LIMIT 20000`).bind(competitorId).all()).results;
+      recipe.urlStyle = buildMatcher(await productsForMatching(env)).profile(sample);
+    } catch {}
+  }
   await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), competitorId).run();
-  return { pages: list.length, productLike, sitemaps: sitemaps.length, skippedSitemaps: skippedSitemaps.length, listsProducts: verdict.lists, note: verdict.note, urlStyle };
+  if (st.done) await env.DB.prepare('DELETE FROM sitemap_progress WHERE site_table = ? AND site_id = ?').bind(t, competitorId).run();
+  else await env.DB.prepare('INSERT OR REPLACE INTO sitemap_progress (site_table, site_id, state, updated_at) VALUES (?,?,?,?)').bind(t, competitorId, JSON.stringify(st), new Date().toISOString()).run();
+  if (blocked) return { blocked: true, until: await saveBlock(env, competitorId, blocked, table), ...summary, pages: total };
+  return { pages: total, productLike: st.productLike, sitemaps: st.read.length, skippedSitemaps: st.skipped.length, ...summary, listsProducts: recipe.listsProducts, note: recipe.listsProductsNote, urlStyle: recipe.urlStyle, resumed };
 }
 
 // product identifiers from JSON-LD Product objects, with microdata and price fallbacks
@@ -1790,7 +1891,10 @@ async function remapSite(env, table, id, body) {
     if (auto.has(k) && !manual.has(k) && recipe[k] !== undefined) { delete recipe[k]; discarded.push(k); }
   }
   if (!manual.has('priceSpot') && recipe.priceSpot === undefined && recipe.method !== 'regex') delete recipe.method;
-  for (const k of ['structure', 'urlStyle', 'listsProducts', 'listsProductsNote']) delete recipe[k];
+  for (const k of ['structure', 'urlStyle', 'listsProducts', 'listsProductsNote', 'sitemapIndex']) delete recipe[k];
+  // a half-read sitemap queue belongs to the old sitemap addresses: start over on the next Index
+  await ensureSitemapProgress(env);
+  await env.DB.prepare('DELETE FROM sitemap_progress WHERE site_table = ? AND site_id = ?').bind(t, id).run();
   const handPrice = recipe.priceSpot && !auto.has('priceSpot') ? recipe.priceSpot : null;
 
   const strategies = [];
@@ -2901,7 +3005,7 @@ const mfrOut = (m) => {
     blockedUntil: activeBlock(m),
     discovered: recipe.discovered || null,
     structure: recipe.structure || null,
-    indexedAt: recipe.indexedAt || null, pageCount: recipe.pageCount ?? null,
+    indexedAt: recipe.indexedAt || null, pageCount: recipe.pageCount ?? null, sitemapIndex: recipe.sitemapIndex || null,
     listsProducts: recipe.listsProducts ?? null, listsProductsNote: recipe.listsProductsNote || null,
   };
 };
@@ -4980,7 +5084,7 @@ export default {
         return json({ results });
       }
       if ((m = path.match(/^\/api\/sites\/(\d+)\/index$/)) && method === 'POST') {
-        return json(await guard(env, +m[1], () => indexSitemap(env, +m[1])));
+        return json(await guard(env, +m[1], async () => indexSitemap(env, +m[1], undefined, { restart: !!(await request.clone().json().catch(() => ({})))?.restart })));
       }
       if ((m = path.match(/^\/api\/sites\/(\d+)\/crawl$/)) && method === 'POST') {
         const b = await request.json().catch(() => ({}));
@@ -4999,7 +5103,7 @@ export default {
       if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url), 'manufacturers');
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/index$/)) && method === 'POST') {
-        return json(await guard(env, +m[1], () => indexSitemap(env, +m[1], 'manufacturers'), 'manufacturers'));
+        return json(await guard(env, +m[1], async () => indexSitemap(env, +m[1], 'manufacturers', { restart: !!(await request.clone().json().catch(() => ({})))?.restart }), 'manufacturers'));
       }
       if (path === '/api/discover' && method === 'GET') return await retailerList(env);
       if (path === '/api/discover/search' && method === 'POST') return await retailerSearch(env, await request.json().catch(() => ({})));
