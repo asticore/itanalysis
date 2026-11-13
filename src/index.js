@@ -908,6 +908,22 @@ function sitemapRank(u) {
   return 2;
 }
 
+// ---- region paths: benq.com/en-au/... instead of au.benq.com ----
+const COUNTRY_SEG = new Set('au nz uk gb us ca sg hk jp kr cn de fr it es in my ph id th tw vn br mx ae za ie nl se no dk fi pl cz at ch be pt ru tr sa il ar cl co pe'.split(' '));
+function localeOf(pathname) {
+  const m = String(pathname || '').match(/^\/([a-z]{2})(?:[-_]([a-z]{2,4}))?(?=\/|$)/i);
+  if (!m) return null;
+  const a = m[1].toLowerCase(), b = m[2] && m[2].toLowerCase();
+  if (b) return `${a}-${b}`;
+  return COUNTRY_SEG.has(a) ? a : null;
+}
+const localeOfUrl = (u) => { try { return localeOf(new URL(u).pathname); } catch { return null; } };
+// Australian region pages win when a site has several regions
+const AU_FIRST = "(CASE WHEN url LIKE '%/en-au/%' OR url LIKE '%/au/%' OR url LIKE '%/au-en/%' THEN 0 ELSE 1 END)";
+const AU_LOCALES = ['en-au', 'au', 'au-en'];
+const pickAuLocale = (counts) => AU_LOCALES.find((l) => counts[l]) || null;
+const normRegion = (v) => { const t = clean(v)?.toLowerCase().replace(/^\/+|\/+$/g, '').replace(/_/g, '-'); return t && /^[a-z]{2}(-[a-z]{2,4})?$|^all$/.test(t) ? t : null; };
+
 // one sitemap file: an index lists child sitemaps, a urlset lists pages. Relative addresses resolve against the file.
 function parseSitemapXml(xml, fileUrl) {
   const abs = (u) => { try { return new URL(u.replace(/&amp;/g, '&'), fileUrl).href; } catch { return null; } };
@@ -947,6 +963,8 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   const base = baseOf(c);
   const host = new URL(base).host;
   const bare = (h) => h.replace(/^www\./, '');
+  // same site, www or not, or a sub-domain of it (au.benq.com for benq.com)
+  const sameHost = (h) => bare(h) === bare(host) || bare(h).endsWith('.' + bare(host));
   const startedAt = Date.now();
   // subrequests: one per sitemap fetched + one per stored batch; keep clear of the plan limit (env.SUBREQUESTS, default 50)
   const limit = Math.max(20, Number(env.SUBREQUESTS) || 50);
@@ -976,11 +994,21 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       if (!roots.length) roots = [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`];
     }
     roots = [...new Set(roots)];
-    st = { queue: roots.map((u) => ({ u, d: 0 })), read: [], failed: [], skipped: [], seen: roots.slice(), found: roots.length, stored: 0, productLike: 0, capped: false, startedAt: new Date().toISOString(), rootsTried: roots.slice(0, 20) };
+    st = { queue: roots.map((u) => ({ u, d: 0 })), read: [], failed: [], skipped: [], seen: roots.slice(), found: roots.length, stored: 0, productLike: 0, capped: false, startedAt: new Date().toISOString(), rootsTried: roots.slice(0, 20), locales: {}, region: null, regionSkipped: 0 };
   }
+  st.locales = st.locales || {};
+  const manualRegion = normRegion(recipe0.regionPath);
+  if (manualRegion && manualRegion !== 'all') st.region = manualRegion;
+  else if (manualRegion === 'all') st.region = null;
+  const regionActive = () => !!st.region && !!st.locales[st.region];
+  const noteLocales = (urls) => {
+    for (const u of urls) { const l = localeOfUrl(u); if (l && (st.locales[l] || Object.keys(st.locales).length < 80)) st.locales[l] = (st.locales[l] || 0) + 1; }
+    if (!st.region && manualRegion !== 'all') st.region = pickAuLocale(st.locales);
+  };
   const seen = new Set(st.seen);
 
-  const sortQueue = () => { st.queue = st.queue.map((q, i) => [q, i]).sort((a, b) => (sitemapRank(b[0].u) - sitemapRank(a[0].u)) || (a[0].d - b[0].d) || (a[1] - b[1])).map((x) => x[0]); };
+  const regionRank = (u) => (st.region && localeOfUrl(u) === st.region ? 1 : 0);
+  const sortQueue = () => { st.queue = st.queue.map((q, i) => [q, i]).sort((a, b) => (sitemapRank(b[0].u) - sitemapRank(a[0].u)) || (regionRank(b[0].u) - regionRank(a[0].u)) || (a[0].d - b[0].d) || (a[1] - b[1])).map((x) => x[0]); };
   sortQueue();
   // tag / category / blog sitemaps list no product pages: only read when there is nothing product-named waiting
   const dropNonProduct = () => {
@@ -1022,7 +1050,14 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
     st.read.push(item.u);
     const parsed = parseSitemapXml(xml, item.u);
     // child sitemaps (any host: sitemaps often sit on a CDN), nested to a few levels
-    const fresh = parsed.children.filter((u) => !seen.has(u));
+    noteLocales([...parsed.children, ...parsed.entries.map((e) => e.url)]);
+    let fresh = parsed.children.filter((u) => !seen.has(u));
+    if (regionActive()) {
+      const other = fresh.filter((u) => { const l = localeOfUrl(u); return l && l !== st.region; });
+      if (other.length) { for (const u of other) seen.add(u); st.skipped.push(...other.slice(0, 20)); st.regionSkipped += other.length; fresh = fresh.filter((u) => !other.includes(u)); }
+      // already queued sitemaps of other regions are dropped too
+      st.queue = st.queue.filter((q) => { const l = localeOfUrl(q.u); if (l && l !== st.region) { st.regionSkipped++; return false; } return true; });
+    }
     if (item.d + 1 > SITEMAP_DEPTH_MAX && fresh.length) st.failed.push({ u: item.u, why: `nested deeper than ${SITEMAP_DEPTH_MAX} levels` });
     else for (const u of fresh) { seen.add(u); st.found++; st.queue.push({ u, d: item.d + 1 }); }
     if (fresh.length) sortQueue();
@@ -1034,7 +1069,8 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       if (st.stored + rows.length >= SITEMAP_CAP) { st.capped = true; break; }
       try {
         const x = new URL(u);
-        if (bare(x.host) !== bare(host) || dupe.has(x.href)) continue;
+        if (!sameHost(x.host) || dupe.has(x.href)) continue;
+        if (regionActive() && localeOf(x.pathname) && localeOf(x.pathname) !== st.region) { st.regionSkipped = (st.regionSkipped || 0) + 1; continue; }
         dupe.add(x.href);
         if (pageKind(x.pathname, inProduct) === 'product') st.productLike++;
         rows.push([x.href, title]);
@@ -1048,6 +1084,15 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   if (st.stored >= SITEMAP_CAP) st.capped = true;
 
   const pending = st.queue.length;
+  // region chosen: pages stored earlier under other regions (xx-yy paths) are dropped once indexing is complete
+  if (st.done && regionActive()) {
+    const others = Object.keys(st.locales).filter((l) => l !== st.region && l.includes('-')).slice(0, 40);
+    for (let i = 0; i < others.length; i += 20) {
+      const part = others.slice(i, i + 20);
+      await env.DB.prepare(`DELETE FROM ${pageTable} WHERE ${idCol} = ? AND (${part.map(() => "url LIKE ? ESCAPE '\\'").join(' OR ')})`)
+        .bind(competitorId, ...part.map((l) => `%://%/${l.replace(/[\\%_]/g, '\\$&')}/%`)).run();
+    }
+  }
   const countRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${pageTable} WHERE ${idCol} = ?`).bind(competitorId).first();
   const total = countRow?.n || 0;
   const verdict = sitemapVerdict(total || st.stored, st.productLike, st.read.length);
@@ -1065,7 +1110,12 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
     indexedAt: new Date().toISOString(),
     pageCount: total,
     productLike: st.productLike,
+    regions: Object.entries(st.locales || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(([k, n]) => `${k} (${n})`),
+    regionAuto: pickAuLocale(st.locales || {}) || undefined,
+    regionUsed: regionActive() ? st.region : null,
+    regionSkipped: st.regionSkipped || 0,
   };
+  if (!recipe.regionAuto) delete recipe.regionAuto;
   if (st.done || !resumed || !recipe.listsProductsNote) {
     recipe.listsProducts = verdict.lists;
     recipe.listsProductsNote = verdict.note;
@@ -1131,7 +1181,7 @@ async function findSitePage(env, competitorId, p) {
       `SELECT id, url, last_price, fetched_at FROM site_pages WHERE competitor_id = ?1 AND (
          (?2 IS NOT NULL AND gtin = ?2) OR (?3 IS NOT NULL AND mpn = ?3) OR (?4 IS NOT NULL AND sku = ?4))
          AND url NOT IN (SELECT url FROM product_pages WHERE competitor_id = ?1 AND product_id != ?5)
-       LIMIT 1`
+       ORDER BY ${AU_FIRST} LIMIT 1`
     )
     .bind(competitorId, gtin, mpn, sku, p.id)
     .first();
@@ -1141,7 +1191,7 @@ async function findSitePage(env, competitorId, p) {
     const row = await env.DB
       .prepare(
         `SELECT id, url, last_price, fetched_at FROM site_pages WHERE competitor_id = ? AND url LIKE ? ESCAPE '\\'
-         AND ${UNCLAIMED} LIMIT 1`
+         AND ${UNCLAIMED} ORDER BY ${AU_FIRST} LIMIT 1`
       )
       .bind(competitorId, `%${like}%`, p.id)
       .first();
@@ -1174,7 +1224,8 @@ async function findSitePageByUrl(env, competitorId, p) {
   for (const r of rows) {
     if (isListingUrl(r.url) || NON_PRODUCT_URL.test(r.url)) continue;
     const m = match(r.url, r.name);
-    if (m && m.score >= STRICT_SCORE && (!best || m.score > best.score)) best = { ...r, score: m.score };
+    const au = /\/(en-au|au|au-en)\//i.test(r.url) ? 1 : 0;
+    if (m && m.score >= STRICT_SCORE && (!best || m.score + au * 5 > best.score)) best = { ...r, score: m.score + au * 5 };
   }
   return best;
 }
@@ -2885,18 +2936,69 @@ async function unlinkEquivalent(env, id, other) {
 }
 
 // light product search for pickers: SKU first, then name
+// product picker search: free text plus optional brand / category / attribute filters (all must match).
+// attr: repeated "name=value" pairs matched against products.specs (case-insensitive, exact value)
 async function searchProducts(env, url) {
   const q = clean(url.searchParams.get('q'));
-  const like = q ? `%${q}%` : null;
+  const brand = clean(url.searchParams.get('brand'));
+  const category = Number(url.searchParams.get('category')) || null;
+  const attrs = url.searchParams.getAll('attr').map((a) => {
+    const i = a.indexOf('=');
+    return i > 0 ? [a.slice(0, i).trim(), a.slice(i + 1).trim()] : null;
+  }).filter((a) => a && a[0] && a[1]).slice(0, 8);
+  const where = [];
+  const bind = [];
+  if (q) {
+    const like = `%${q}%`;
+    where.push('(sku LIKE ? OR name LIKE ? OR mpn LIKE ? OR ean LIKE ? OR brand LIKE ? OR description LIKE ?)');
+    bind.push(like, like, like, like, like, like);
+  }
+  if (brand) {
+    if (brand === NO_BRAND) where.push("(brand IS NULL OR TRIM(brand) = '')");
+    else { where.push('TRIM(brand) = ? COLLATE NOCASE'); bind.push(brand); }
+  }
+  if (category) { where.push('category_id = ?'); bind.push(category); }
+  for (const [k, v] of attrs) {
+    where.push('EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(products.specs) THEN products.specs ELSE \'{}\' END) WHERE key = ? COLLATE NOCASE AND CAST(value AS TEXT) = ? COLLATE NOCASE)');
+    bind.push(k, v);
+  }
   const rows = await env.DB
     .prepare(
-      `SELECT id, sku, name, brand, mpn, ean FROM products
-       WHERE ?1 IS NULL OR sku LIKE ?1 OR name LIKE ?1 OR mpn LIKE ?1 OR ean LIKE ?1 OR brand LIKE ?1
-       ORDER BY sku IS NULL, sku, name LIMIT 20`
+      `SELECT id, sku, name, brand, mpn, ean, description FROM products
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY sku IS NULL, sku, name LIMIT 30`
     )
-    .bind(like)
+    .bind(...bind)
     .all();
   return json({ products: rows.results });
+}
+
+// what the picker can filter on: categories in use, and attribute names with their distinct values (2 to 60 each)
+async function productFacets(env, url) {
+  const category = Number(url.searchParams.get('category')) || null;
+  const [cats, rows] = await Promise.all([
+    env.DB.prepare('SELECT c.id, c.name, COUNT(p.id) AS n FROM categories c JOIN products p ON p.category_id = c.id GROUP BY c.id ORDER BY c.name COLLATE NOCASE').all(),
+    category
+      ? env.DB.prepare('SELECT specs FROM products WHERE category_id = ? AND specs IS NOT NULL').bind(category).all()
+      : env.DB.prepare('SELECT specs FROM products WHERE specs IS NOT NULL').all(),
+  ]);
+  const attrs = new Map();
+  for (const r of rows.results) {
+    const sp = parseSpecs(r.specs) || {};
+    for (const [k, v] of Object.entries(sp)) {
+      if (v === null || typeof v === 'object') continue;
+      const t = String(v).trim();
+      if (!t || t.length > 80) continue;
+      const m = attrs.get(k) || attrs.set(k, new Map()).get(k);
+      m.set(t, (m.get(t) || 0) + 1);
+    }
+  }
+  return json({
+    categories: cats.results,
+    attrs: [...attrs].filter(([, m]) => m.size >= 2 && m.size <= 60)
+      .map(([key, m]) => ({ key, values: [...m].sort((a, b) => b[1] - a[1]).map((x) => x[0]) }))
+      .sort((a, b) => a.key.localeCompare(b.key)),
+  });
 }
 
 // --- custom columns the user adds and fills ---
@@ -3002,6 +3104,7 @@ const mfrOut = (m) => {
   return {
     id: m.id, brand: m.brand, domain: m.domain, products: m.products ?? undefined,
     searchUrl: recipe.searchUrl || null, linkPattern: recipe.linkPattern || null,
+    regionPath: recipe.regionPath || null, regionAuto: recipe.regionAuto || null, regionUsed: recipe.regionUsed || null, regions: recipe.regions || null,
     blockedUntil: activeBlock(m),
     discovered: recipe.discovered || null,
     structure: recipe.structure || null,
@@ -3034,6 +3137,12 @@ function recipePatch(recipe, b) {
     const v = clean(b.linkPattern);
     if (v) recipe.linkPattern = v;
     else delete recipe.linkPattern;
+  }
+  if ('regionPath' in b) {
+    const v = normRegion(b.regionPath);
+    if (clean(b.regionPath) && !v) throw Object.assign(new Error('region path looks like en-au, au or zh-tw ("all" turns region filtering off); leave blank to auto-detect'), { userError: true });
+    if (v) recipe.regionPath = v;
+    else delete recipe.regionPath;
   }
   if (b.unblock === true) delete recipe.blockedUntil;
   return recipe;
@@ -4985,6 +5094,7 @@ export default {
       let m;
       if (path === '/api/products' && method === 'POST') return await addProduct(env, request);
       if (path === '/api/products' && method === 'GET') return await searchProducts(env, url);
+      if (path === '/api/products/facets' && method === 'GET') return await productFacets(env, url);
       if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents$/)) && method === 'POST') return await linkEquivalent(env, +m[1], request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/equivalents\/(\d+)$/)) && method === 'DELETE') {
         return await unlinkEquivalent(env, +m[1], +m[2]);

@@ -2514,6 +2514,7 @@ function manufacturersSection(list) {
 function openMfrModal(m) {
   const domainIn = el('input', { type: 'text', value: m.domain || '', placeholder: 'manufacturer.com', 'aria-label': `Website for ${m.brand}` });
   const searchIn = el('input', { type: 'text', value: m.searchUrl || '', placeholder: 'https://manufacturer.com/search?q={q} (optional)', 'aria-label': `Search URL for ${m.brand}` });
+  const regionIn = el('input', { type: 'text', value: m.regionPath || '', placeholder: m.regionAuto ? `auto: ${m.regionAuto}` : 'auto (en-au preferred)', 'aria-label': `Region path for ${m.brand}`, maxlength: 8 });
   const save = async body => {
     try {
       await api(`/api/manufacturers/${encodeURIComponent(m.id)}`, { method: 'PUT', body });
@@ -2528,7 +2529,7 @@ function openMfrModal(m) {
   const link = m.domain ? safeUrl(/^https?:\/\//i.test(m.domain) ? m.domain : `https://${m.domain}`) : null;
   openRefModal(m.brand, el('form', {
     class: 'stack-form',
-    onsubmit: e => { e.preventDefault(); save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim() }); },
+    onsubmit: e => { e.preventDefault(); save({ domain: domainIn.value.trim(), searchUrl: searchIn.value.trim(), regionPath: regionIn.value.trim() }); },
   },
   el('p', { class: 'muted small', text: `${m.products || 0} product${m.products === 1 ? '' : 's'} with this brand.` }),
   m.discovered
@@ -2537,6 +2538,10 @@ function openMfrModal(m) {
     : null,
   el('label', { class: 'field' }, el('span', { text: 'Website' }), domainIn),
   link ? el('p', { class: 'small' }, el('a', { href: link, target: '_blank', rel: 'noopener noreferrer', text: `Open ${m.domain}` })) : null,
+  el('label', { class: 'field' }, el('span', { text: 'Region path (optional)' }), regionIn),
+  el('p', { class: 'muted small', text: m.regions && m.regions.length
+    ? `Some sites keep each country under a path, e.g. benq.com/en-au/ (not au.benq.com). Leave blank to auto-detect (en-au preferred); type another such as en-us, or "all" to keep every region. ${m.regionUsed ? `Indexing only /${m.regionUsed}/ pages and global ones. ` : ''}Seen in the sitemap: ${m.regions.slice(0, 12).join(', ')}.`
+    : 'Some sites keep each country under a path, e.g. benq.com/en-au/ (not au.benq.com). Leave blank to auto-detect from the sitemap (en-au preferred); type another such as en-us, or "all" to keep every region. Applies the next time you press Index sitemap.' }),
   el('label', { class: 'field' }, el('span', { text: 'Search URL (optional)' }), searchIn),
   el('p', { class: 'muted small', text: 'A product page’s “Search manufacturer site” button looks the product up on this site (robots.txt respected, requests paced, pauses when the site says back off). The search URL is learned after the first hit, so it can usually stay empty.' }),
   m.linkPattern ? el('p', { class: 'muted small' }, 'Learned product link pattern: ', el('code', { text: m.linkPattern })) : null,
@@ -3675,11 +3680,15 @@ function equivalentsSection(id, product, data, mine) {
 
   const results = el('ul', { class: 'pick-list', 'aria-label': 'Matching products' });
   let seq = 0;
+  // filters narrow the search (brand, category, attributes); with any filter set, an empty search lists matches
+  const pf = { brand: '', category: '', attrs: [] };
+  const hasFilter = () => !!(pf.brand || pf.category || pf.attrs.length);
   const search = debounce(async q => {
     const mySeq = ++seq;
-    if (!q) { results.replaceChildren(); return; }
+    if (!q && !hasFilter()) { results.replaceChildren(); return; }
     try {
-      const r = await api('/api/products?' + qs({ q }));
+      const params = [qs({ q, brand: pf.brand, category: pf.category }), ...pf.attrs.map(a => 'attr=' + encodeURIComponent(`${a.key}=${a.value}`))].filter(Boolean).join('&');
+      const r = await api('/api/products?' + params);
       if (mySeq !== seq) return;
       const hits = (r.products || []).filter(p => String(p.id) !== String(id) && !linked.has(String(p.id)));
       results.replaceChildren(...(hits.length
@@ -3705,6 +3714,45 @@ function equivalentsSection(id, product, data, mine) {
     type: 'search', placeholder: 'Search SKU, description, MPN, EAN…', 'aria-label': 'Find an equivalent product',
     oninput: e => search(e.target.value.trim()),
   });
+  const runSearch = () => search(findIn.value.trim());
+
+  // filter row: brand, category, attribute = value (chips)
+  const brandSel = el('select', { 'aria-label': 'Filter by brand', onchange: e => { pf.brand = e.target.value; runSearch(); } }, el('option', { value: '', text: 'Any brand' }));
+  const catSel = el('select', { 'aria-label': 'Filter by category', onchange: e => { pf.category = e.target.value; pf.attrs = []; paintChips(); loadAttrs(); runSearch(); } }, el('option', { value: '', text: 'Any category' }));
+  const attrSel = el('select', { 'aria-label': 'Attribute to filter on', onchange: () => paintValues() }, el('option', { value: '', text: 'Attribute…' }));
+  const valSel = el('select', { 'aria-label': 'Attribute value', onchange: e => {
+    if (!attrSel.value || !e.target.value) return;
+    pf.attrs = pf.attrs.filter(a => a.key !== attrSel.value).concat([{ key: attrSel.value, value: e.target.value }]);
+    valSel.value = '';
+    paintChips();
+    runSearch();
+  } }, el('option', { value: '', text: 'Value…' }));
+  const chips = el('span', { class: 'chips' });
+  let attrData = [];
+  function paintChips() {
+    chips.replaceChildren(...pf.attrs.map(a => el('button', {
+      type: 'button', class: 'chip', title: 'Remove filter',
+      onclick: () => { pf.attrs = pf.attrs.filter(x => x !== a); paintChips(); runSearch(); },
+    }, `${a.key}: ${a.value} ×`)));
+  }
+  function paintValues() {
+    const a = attrData.find(x => x.key === attrSel.value);
+    valSel.replaceChildren(el('option', { value: '', text: 'Value…' }), ...(a ? a.values.map(v => el('option', { value: v, text: v })) : []));
+  }
+  async function loadAttrs() {
+    try {
+      const f = await api('/api/products/facets?' + qs({ category: pf.category }));
+      attrData = f.attrs || [];
+      attrSel.replaceChildren(el('option', { value: '', text: 'Attribute…' }), ...attrData.map(a => el('option', { value: a.key, text: a.key })));
+      paintValues();
+      if (!catSel.dataset.ready) {
+        catSel.dataset.ready = '1';
+        catSel.append(...(f.categories || []).map(c => el('option', { value: String(c.id), text: `${c.name} (${c.n})` })));
+      }
+    } catch {}
+  }
+  api('/api/brands').then(r => brandSel.append(...(r.brands || []).map(b => el('option', { value: b.brand, text: `${b.brand} (${b.n})` })))).catch(() => {});
+  loadAttrs();
 
   return el('section', { class: 'card-block' },
     el('h2', { text: 'Equivalent products' }),
@@ -3713,6 +3761,7 @@ function equivalentsSection(id, product, data, mine) {
       ? dataTable(['Product', 'Brand', 'Our price', 'Web lowest', 'Wholesale lowest', ''], rows)
       : el('p', { class: 'muted', text: 'No equivalents linked yet.' }),
     el('label', { class: 'field' }, el('span', { text: 'Link an equivalent' }), findIn),
+    el('div', { class: 'toolbar' }, brandSel, catSel, attrSel, valSel, chips),
     results);
 }
 
