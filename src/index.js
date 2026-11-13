@@ -461,10 +461,13 @@ function readSpot(html, spot) {
       return m ? num(m[1].replace(/,/g, '')) : null;
     }
     case 'css': {
+      // tag '*' (typed by hand as ".price") matches any element; the closing tag must be the same one
+      const any = spot.tag === '*';
+      const tag = any ? '([a-z][a-z0-9]*)' : reEsc(spot.tag);
       const re = new RegExp(
-        `<${reEsc(spot.tag)}\\b[^>]*class=["'][^"']*\\b${reEsc(spot.cls)}\\b[^"']*["'][^>]*>([\\s\\S]{0,300}?)</${reEsc(spot.tag)}>`, 'i');
+        `<${tag}\\b[^>]*class=["'][^"']*\\b${reEsc(spot.cls)}\\b[^"']*["'][^>]*>([\\s\\S]{0,300}?)</${any ? '\\1' : tag}>`, 'i');
       const m = html.match(re);
-      return m ? textPrice(m[1]) : null;
+      return m ? textPrice(any ? m[2] : m[1]) : null;
     }
     case 'regex': {
       try {
@@ -887,14 +890,19 @@ async function indexSitemap(env, competitorId, table) {
   const sitemapPath = (u) => { try { return new URL(u).pathname; } catch { return u; } };
 
   let roots = [];
-  try {
-    const robots = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
-    checkBlock(robots);
-    if (robots.ok) roots = [...(await robots.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
-  } catch (e) {
-    if (e.blocked) throw e;
+  // sitemap addresses typed in or found by Re-map win over robots.txt
+  const own = (() => { try { return JSON.parse(c.recipe || '{}').sitemapRoots; } catch { return null; } })();
+  if (Array.isArray(own) && own.length) roots = own.slice(0, 5);
+  else {
+    try {
+      const robots = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+      checkBlock(robots);
+      if (robots.ok) roots = [...(await robots.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
+    } catch (e) {
+      if (e.blocked) throw e;
+    }
+    if (!roots.length) roots = [`${base}/sitemap.xml`];
   }
-  if (!roots.length) roots = [`${base}/sitemap.xml`];
   // tag / category / brand / blog sitemaps list no product pages: not even downloaded
   const skippedSitemaps = [];
   const wanted = (u) => {
@@ -1577,6 +1585,8 @@ function recipeSummary(s) {
   const bits = [];
   if (s.find === 'sitemap') bits.push(`find products in the sitemap (${s.urlPattern?.template || 'urls'})`);
   else if (s.find === 'search') bits.push('find products with site search');
+  else if (s.find === 'listing') bits.push('find products from category pages');
+  else if (s.find === 'websearch') bits.push('find products with a web search of the site');
   if (s.page?.price) bits.push(`price from ${s.page.price.label}`);
   const ids = Object.entries(s.page?.ids || {}).filter(([, v]) => v).map(([k, v]) => `${k.toUpperCase() === 'GTIN' ? 'EAN' : k.toUpperCase()}: ${v}`);
   if (ids.length) bits.push(ids.join(', '));
@@ -1703,8 +1713,293 @@ async function analyzeSite(env, table, id) {
       filled.push('sitemaps');
     }
     recipe.structure = s;
+    recipe.auto = [...new Set([...(recipe.auto || []), ...filled])];
     await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
     return json({ structure: s, filled, recipe });
+  } catch (e) {
+    if (!e.blocked) throw e;
+    return json({ blocked: true, until: await saveBlock(env, id, e, t), requests: fetches });
+  }
+}
+
+
+// ---------- Re-map: throw away what was learned automatically and try other ways ----------
+// Only runs when the user presses "Re-map". Discards auto-learned recipe parts (never anything typed by hand:
+// recipe.auto lists what automatic runs filled in, recipe.manual what the user entered here), then tries, in order:
+//   1 sitemap: typed address, robots.txt, common locations, index children
+//   2 category pages from the home page (product links)
+//   3 a DuckDuckGo "site:" search for product urls
+//   4 price on one product page: typed selector, JSON-LD, meta tags, microdata, data attributes, CSS class
+// and reports which way worked or why each failed. One request per site, at most REMAP_MAX_FETCHES paced fetches.
+const REMAP_MAX_FETCHES = 14;
+const SITEMAP_GUESSES = ['/sitemap.xml', '/sitemap_index.xml', '/sitemap-index.xml', '/sitemaps/sitemap.xml', '/wp-sitemap.xml',
+  '/product-sitemap.xml', '/sitemap-products.xml', '/sitemap_products_1.xml', '/sitemap/sitemap.xml'];
+const SITEMAP_TRY_MAX = 6;
+
+// price selector typed by hand -> a spot readSpot understands
+// "span.price", ".price", "[data-price]", "meta:product:price:amount", "jsonld", "itemprop", or /regex with (group)/
+function parsePriceSelector(text) {
+  const t = clean(text);
+  if (!t) return null;
+  let m;
+  if (/^jsonld$/i.test(t)) return { type: 'jsonld' };
+  if (/^itemprop$/i.test(t)) return { type: 'itemprop' };
+  if ((m = t.match(/^meta:(.+)$/i))) return { type: 'meta', name: m[1].trim() };
+  if ((m = t.match(/^\[([\w-]+)\]$/))) return { type: 'attr', attr: m[1] };
+  if ((m = t.match(/^\/(.+)\/$/))) { try { new RegExp(m[1]); return { type: 'regex', regex: m[1] }; } catch { return null; } }
+  if ((m = t.match(/^([a-z][a-z0-9]*)?\.([\w-]+)$/i))) return { type: 'css', tag: (m[1] || '*').toLowerCase(), cls: m[2] };
+  return null;
+}
+
+async function remapSite(env, table, id, body) {
+  const t = siteTable(table);
+  const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  if (!clean(row.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const until = activeBlock(row);
+  if (until) return json({ blocked: true, until });
+  row._table = t;
+  const base = baseOf(row);
+  const host = new URL(base).host;
+  const manualSitemap = clean(body?.sitemapUrl);
+  const manualPrice = clean(body?.priceSelector);
+  let manualSitemapUrl = null;
+  if (manualSitemap) {
+    try { const u = new URL(/^https?:\/\//i.test(manualSitemap) ? manualSitemap : `https://${manualSitemap}`); if (u.host === host || u.host === `www.${host}` || `www.${u.host}` === host) manualSitemapUrl = u.href; } catch {}
+    if (!manualSitemapUrl) return json({ error: `The sitemap address must be a URL on ${host}.` }, 400);
+  }
+  // a sitemap address typed on an earlier re-map is tried first again (and dropped if it no longer works)
+  const savedManualRoot = (() => { try { const r = JSON.parse(row.recipe || '{}'); return (r.manual || []).includes('sitemapRoots') ? r.sitemapRoots?.[0] || null : null; } catch { return null; } })();
+  if (!manualSitemapUrl && savedManualRoot) manualSitemapUrl = savedManualRoot;
+  const manualSpot = manualPrice ? parsePriceSelector(manualPrice) : null;
+  if (manualPrice && !manualSpot) return json({ error: 'Price selector not understood. Use span.price, .price, [data-price], meta:product:price:amount, jsonld, itemprop or /regex with (group)/.' }, 400);
+
+  // 1. discard what automatic runs learned; keep everything typed by hand
+  const recipe0 = row.recipe ? JSON.parse(row.recipe) : {};
+  const manual = new Set(recipe0.manual || []);
+  const st0 = recipe0.structure || {};
+  const auto = new Set(recipe0.auto || []);
+  // recipes from before "auto" was recorded: a value equal to what the analysis derived is automatic
+  if (st0.search?.url && recipe0.searchUrl === st0.search.url) auto.add('searchUrl');
+  if (st0.urlPattern?.linkPattern && recipe0.linkPattern === st0.urlPattern.linkPattern) auto.add('linkPattern');
+  if (recipe0.priceSpot?.learnedAt) auto.add('priceSpot');
+  if (st0.sitemap && Array.isArray(recipe0.sitemaps) && recipe0.sitemaps[0] === st0.sitemap.url) auto.add('sitemaps');
+  const discarded = [];
+  const recipe = { ...recipe0 };
+  for (const k of ['searchUrl', 'linkPattern', 'priceSpot', 'sitemaps', 'sitemapRoots']) {
+    if (auto.has(k) && !manual.has(k) && recipe[k] !== undefined) { delete recipe[k]; discarded.push(k); }
+  }
+  if (!manual.has('priceSpot') && recipe.priceSpot === undefined && recipe.method !== 'regex') delete recipe.method;
+  for (const k of ['structure', 'urlStyle', 'listsProducts', 'listsProductsNote']) delete recipe[k];
+  const handPrice = recipe.priceSpot && !auto.has('priceSpot') ? recipe.priceSpot : null;
+
+  const strategies = [];
+  const strat = (id, label, ok, detail) => strategies.push({ id, label, ok, detail });
+  const notes = [];
+  let fetches = 0;
+  const s = { analyzedAt: new Date().toISOString(), base, requests: 0, remapped: true };
+
+  try {
+    const robots = await loadRobots(env, row, base);
+    const pace = throttle(robots, true);
+    s.robots = { found: true, crawlDelay: robots.crawlDelay, disallowRules: robots.disallow.length };
+    const fetchPage = async (url, xml = false) => {
+      if (fetches >= REMAP_MAX_FETCHES) return { skipped: 'fetch limit reached' };
+      if (!allowed(robots, url)) return { skipped: `robots.txt disallows ${new URL(url).pathname}` };
+      fetches++;
+      await pace();
+      try {
+        return xml ? { text: await fetchXml(env, url), url } : { text: (await get(env, url)).html, url };
+      } catch (e) {
+        if (e.blocked) throw e;
+        return { skipped: e.message };
+      }
+    };
+
+    // home page: platform, search url and category links
+    let homeHtml = '';
+    const home = await fetchPage(`${base}/`);
+    if (home.text) {
+      homeHtml = home.text;
+      s.platform = platformOf(homeHtml);
+      s.search = searchFromHome(homeHtml, home.url || base);
+      strat('home', 'Home page', true, `${s.platform || 'platform not recognised'}${s.search ? `; search ${s.search.url}` : '; no search form found'}.`);
+    } else strat('home', 'Home page', false, home.skipped);
+
+    // 2. sitemap
+    let urls = [];
+    let sitemapRoots = [];
+    const sm = { url: null, index: false, children: 0, productSitemaps: [] };
+    const robotsTxt = await (async () => {
+      const r = await fetchPage(`${base}/robots.txt`);
+      return r.text || '';
+    })();
+    const fromRobots = [...robotsTxt.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
+    const candidates = [...new Set([manualSitemapUrl, ...fromRobots, ...SITEMAP_GUESSES.map((p) => `${base}${p}`)].filter(Boolean))].slice(0, SITEMAP_TRY_MAX + 1);
+    const tried = [];
+    let usedIdx = 0;
+    for (const cand of candidates) {
+      if (urls.length >= 5 || usedIdx >= SITEMAP_TRY_MAX) break;
+      usedIdx++;
+      const x = await fetchPage(cand, true);
+      if (!x.text) { tried.push(`${cand} (${x.skipped})`); continue; }
+      const locs = sitemapLocs(x.text);
+      if (!locs.length) { tried.push(`${cand} (no urls in it)`); continue; }
+      sm.url = cand;
+      let got = locs;
+      if (/<sitemapindex/i.test(x.text) || locs.some(isChildSitemap)) {
+        sm.index = true;
+        const kids = locs.filter(isChildSitemap);
+        sm.children = kids.length;
+        const wanted = kids.filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } });
+        sm.productSitemaps = wanted.filter(isProductSitemap).slice(0, 20);
+        got = [];
+        for (const k of [...sm.productSitemaps, ...wanted.filter((u) => !isProductSitemap(u))].slice(0, 2)) {
+          const y = await fetchPage(k, true);
+          if (y.text) { sm.opened = sm.opened || k; got.push(...sitemapLocs(y.text)); } else tried.push(`${k} (${y.skipped})`);
+          if (got.length >= 5) break;
+        }
+      }
+      got = got.filter((u) => { try { const q = new URL(u); return q.host === host && !isChildSitemap(u) && !NON_PRODUCT_URL.test(q.pathname) && !isListingUrl(u) && q.pathname.length > 1; } catch { return false; } });
+      if (got.length >= 5) { urls = got.slice(0, ANALYZE_SAMPLE); sitemapRoots = [cand]; break; }
+      tried.push(`${cand} (${got.length} product-like urls)`);
+    }
+    if (urls.length) {
+      s.sitemap = { ...sm, sampled: urls.length };
+      strat('sitemap', 'Sitemap', true, `${sm.url}${sm.index ? ` (index of ${sm.children} sitemaps${sm.opened ? `, opened ${sm.opened}` : ''})` : ''}: ${urls.length.toLocaleString('en-AU')} product-like urls.${tried.length ? ` Tried first: ${tried.join('; ')}.` : ''}`);
+    } else strat('sitemap', 'Sitemap', false, tried.length ? `Nothing usable: ${tried.join('; ')}.` : 'No sitemap address to try.');
+
+    let found = urls.slice(0, 5000);
+    let find = urls.length >= 5 ? 'sitemap' : null;
+    let listUrls = [];
+
+    // 3. category pages from the home page
+    if (!find && homeHtml) {
+      const cats = [];
+      for (const m of homeHtml.matchAll(/<a\b[^>]*href=["']([^"'#]+)["']/gi)) {
+        try {
+          const u = new URL(m[1].replace(/&amp;/g, '&'), base);
+          if (u.host !== host || u.search || !/^\/[\w%-]+(\/[\w%-]+)?\/?$/.test(u.pathname)) continue;
+          if (/\/(cart|checkout|account|login|register|contact|about|blog|news|help|faq|terms|privacy|returns|shipping|wishlist|compare|search)\b/i.test(u.pathname)) continue;
+          if (!cats.includes(u.href)) cats.push(u.href);
+        } catch {}
+      }
+      const picked = cats.slice(0, 3);
+      const got = new Set();
+      const msgs = [];
+      for (const cu of picked) {
+        const r = await fetchPage(cu);
+        if (!r.text) { msgs.push(`${new URL(cu).pathname} (${r.skipped})`); continue; }
+        const links = productLinks(r.text, cu, null, 60).filter((u) => !isListingUrl(u));
+        msgs.push(`${new URL(cu).pathname} (${links.length} product links)`);
+        links.forEach((u) => got.add(u));
+        if (got.size >= 5) break;
+      }
+      if (got.size >= 5) {
+        listUrls = [...got];
+        found = listUrls;
+        find = 'listing';
+        strat('listing', 'Category pages', true, `${got.size} product links from ${msgs.join(', ')}.`);
+      } else strat('listing', 'Category pages', false, picked.length ? `Too few product links: ${msgs.join(', ')}.` : 'No category links found on the home page.');
+    } else if (!find) strat('listing', 'Category pages', false, 'Home page was not readable.');
+
+    // 4. web search of the site
+    if (!find) {
+      try {
+        const res = await webSearch(env, `site:${bareHost(row.domain)} buy`, 'duckduckgo');
+        const hits = res.results.map((x) => x.url).filter((u) => { try { return new URL(u).host.replace(/^www\./, '') === host.replace(/^www\./, '') && !isListingUrl(u); } catch { return false; } });
+        if (hits.length >= 2) { found = hits; listUrls = hits; find = 'websearch'; strat('websearch', 'DuckDuckGo site: search', true, `${hits.length} product-like pages found, e.g. ${hits[0]}`); }
+        else strat('websearch', 'DuckDuckGo site: search', false, `${res.results.length} results, ${hits.length} usable product pages.`);
+      } catch (e) {
+        strat('websearch', 'DuckDuckGo site: search', false, String(e.message || e));
+      }
+    }
+    if (!find && s.search) { find = 'search'; strat('search', 'Site search', true, `Will use the site's own search: ${s.search.url}`); }
+    if (!find) notes.push('No way found to list this site\'s products. Enter a sitemap address by hand and try again.');
+
+    s.find = find;
+    const pats = found.length >= 5 ? urlPattern(found) : null;
+    s.urlPattern = pats;
+
+    // 5. price: one product page
+    const known = t === 'competitors'
+      ? await env.DB.prepare('SELECT url FROM product_pages WHERE competitor_id = ? ORDER BY manual DESC, last_ok_at DESC LIMIT 1').bind(id).first()
+      : await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE manufacturer_id = ? LIMIT 1').bind(id).first();
+    const samples = [known?.url, ...found.filter((u) => PRODUCT_PATH.test(new URL(u).pathname) || find !== 'sitemap').slice(Math.floor(found.length / 2)), ...found].filter(Boolean);
+    const sampleList = [...new Set(samples)].slice(0, 2);
+    let spot = null, priceSample = null, priceHtml = null, priceUrl = null;
+    const priceTries = [];
+    const spots = [
+      ...(manualSpot ? [['Your selector', manualSpot]] : []),
+      ...(handPrice ? [['Price set by hand', handPrice]] : []),
+      ['JSON-LD offers.price', { type: 'jsonld' }],
+      ...PRICE_META.map((n) => [`<meta ${n}>`, { type: 'meta', name: n }]),
+      ['itemprop="price"', { type: 'itemprop' }],
+      ...PRICE_ATTRS.map((a) => [`[${a}]`, { type: 'attr', attr: a }]),
+    ];
+    for (const su of sampleList) {
+      const pg = await fetchPage(su);
+      if (!pg.text) { priceTries.push(`${new URL(su).pathname}: ${pg.skipped}`); continue; }
+      priceHtml = priceHtml || pg.text;
+      priceUrl = priceUrl || pg.url || su;
+      const results = [];
+      for (const [label, sp] of spots) {
+        const v = readSpot(pg.text, sp);
+        results.push(`${label} ${v ? '✓' : '✗'}`);
+        if (v && !spot) { spot = sp; priceSample = v; priceUrl = pg.url || su; }
+      }
+      if (!spot) {
+        const g = guessCssSpot(pg.text);
+        results.push(`CSS class ${g ? '✓' : '✗'}`);
+        if (g) { spot = g.spot; priceSample = g.price; priceUrl = pg.url || su; }
+      }
+      priceTries.push(`${new URL(su).pathname}: ${results.join(', ')}`);
+      if (spot) { priceHtml = pg.text; break; }
+    }
+    if (spot) strat('price', 'Price', true, `${spotLabel(spot)} (sample ${priceSample}). ${priceTries.join(' | ')}`);
+    else strat('price', 'Price', false, sampleList.length ? `Not found on ${sampleList.length} page${sampleList.length === 1 ? '' : 's'}: ${priceTries.join(' | ')}. The page may need JavaScript or be behind bot protection; enter a price selector by hand.` : 'No product page to look at.');
+    if (priceHtml) {
+      s.page = { url: priceUrl, ...productPageMap(priceHtml) };
+      if (spot) s.page.price = { ...spot, label: spotLabel(spot), sample: priceSample };
+    }
+
+    // 6. save: what worked, plus anything typed by hand (kept for later re-maps)
+    const filled = [];
+    const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(id).first();
+    const out = { ...recipe, ...(fresh?.recipe ? Object.fromEntries(Object.entries(JSON.parse(fresh.recipe)).filter(([k]) => k === 'robots' || k === 'blockedUntil')) : {}) };
+    if (s.search?.url && !out.searchUrl) { out.searchUrl = s.search.url; filled.push('searchUrl'); }
+    if (pats?.linkPattern && !out.linkPattern) { out.linkPattern = pats.linkPattern; filled.push('linkPattern'); }
+    if (spot && (manualSpot || !out.priceSpot)) {
+      const { type, ...rest } = spot;
+      if (spot.type === 'regex') { out.priceRegex = spot.regex; out.method = 'regex'; }
+      else out.priceSpot = { ...spot, label: spotLabel(spot), learnedAt: s.analyzedAt };
+      if (!manualSpot) { if (out.method !== 'regex') out.method = type; filled.push('priceSpot'); }
+    }
+    if (manualSpot && spot && sameSpot(spot, manualSpot)) manual.add(manualSpot.type === 'regex' ? 'priceRegex' : 'priceSpot');
+    if (sitemapRoots.length) {
+      out.sitemaps = [sm.url, ...(sm.productSitemaps || [])].slice(0, 16);
+      out.sitemapRoots = sitemapRoots;
+      if (manualSitemapUrl && sitemapRoots[0] === manualSitemapUrl) { manual.add('sitemaps'); manual.add('sitemapRoots'); }
+      else { manual.delete('sitemaps'); manual.delete('sitemapRoots'); filled.push('sitemaps'); }
+    }
+    // pages found without a sitemap are stored so View pages and crawl have something to work from
+    if (listUrls.length) {
+      const pageTable = t === 'manufacturers' ? 'manufacturer_site_pages' : 'site_pages';
+      const idCol = t === 'manufacturers' ? 'manufacturer_id' : 'competitor_id';
+      const stmts = listUrls.slice(0, 200).map((u) => env.DB.prepare(`INSERT OR IGNORE INTO ${pageTable} (${idCol}, url) VALUES (?,?)`).bind(id, u));
+      for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+      out.indexedAt = s.analyzedAt;
+      out.pageCount = Math.max(out.pageCount || 0, listUrls.length);
+    }
+    s.requests = fetches;
+    s.notes = notes;
+    s.strategies = strategies;
+    s.summary = recipeSummary(s);
+    out.structure = s;
+    out.auto = [...new Set([...auto].filter((k) => out[k] !== undefined && !manual.has(k)).concat(filled))];
+    out.manual = [...manual];
+    await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(out), id).run();
+    return json({ structure: s, strategies, discarded, filled, worked: { sitemap: !!sitemapRoots.length, find, price: !!spot }, recipe: out });
   } catch (e) {
     if (!e.blocked) throw e;
     return json({ blocked: true, until: await saveBlock(env, id, e, t), requests: fetches });
@@ -2942,6 +3237,77 @@ function parseImportLines(text) {
     out.push({ line, host, name });
   }
   return out;
+}
+
+// "Check for products first" when importing: reads one domain's sitemap (robots.txt, then common places; for an
+// index, at most two child sitemaps) and says whether it lists products. Nothing is saved. One site per call,
+// paced, at most 6 requests; the browser calls it once per domain, only when the user asks for the check.
+async function checkDomainSitemap(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  // https unless the address was typed with an explicit http:// (local testing)
+  let base, host;
+  if (/^http:\/\//i.test(String(b.domain))) { try { base = new URL(b.domain).origin; host = new URL(b.domain).hostname; } catch {} }
+  else { host = normalHost(b.domain); base = host && `https://${host}`; }
+  if (!host || !base) return json({ error: 'not a website address' }, 400);
+  const pace = throttle(null, false);
+  let fetches = 0;
+  const tried = [];
+  const step = async (url, xml) => {
+    if (fetches >= 6) return null;
+    fetches++;
+    await pace();
+    try {
+      if (xml) return await fetchXml(env, url);
+      const r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
+      checkBlock(r);
+      return r.ok ? await r.text() : null;
+    } catch (e) {
+      if (e.blocked) throw e;
+      tried.push(`${url} (${String(e.message || e).slice(0, 60)})`);
+      return null;
+    }
+  };
+  try {
+    const robotsTxt = (await step(`${base}/robots.txt`, false)) || '';
+    const lines = [...robotsTxt.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
+    const roots = (lines.length ? lines : [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`])
+      .filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } })
+      .sort((x, y) => isProductSitemap(y) - isProductSitemap(x));
+    let total = 0, productLike = 0, used = null;
+    const count = (locs, inProduct) => {
+      for (const u of locs) {
+        try {
+          const x = new URL(u);
+          if (isChildSitemap(u) || x.hostname.replace(/^www\./, '') !== host.replace(/^www\./, '')) continue;
+          total++;
+          if (pageKind(x.pathname, inProduct) === 'product') productLike++;
+        } catch {}
+      }
+    };
+    for (const root of roots.slice(0, 3)) {
+      const xml = await step(root, true);
+      if (!xml) continue;
+      const locs = sitemapLocs(xml);
+      if (!locs.length) continue;
+      used = root;
+      if (/<sitemapindex/i.test(xml) || locs.some(isChildSitemap)) {
+        const kids = locs.filter(isChildSitemap).filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } })
+          .sort((x, y) => isProductSitemap(y) - isProductSitemap(x));
+        for (const k of kids.slice(0, 2)) {
+          const y = await step(k, true);
+          if (y) count(sitemapLocs(y), isProductSitemap(k));
+        }
+        // an index with a product-named child counts as listing products even if only two children were opened
+        if (kids.some(isProductSitemap) && !productLike && total) productLike = total;
+      } else count(locs, isProductSitemap(root));
+      break;
+    }
+    const v = sitemapVerdict(total, productLike, used ? 1 : 0);
+    return json({ domain: host, lists: v.lists, note: v.note, sitemap: used, total, productLike, tried });
+  } catch (e) {
+    if (!e.blocked) throw e;
+    return json({ domain: host, lists: false, blocked: true, note: 'The site asked us to back off, so it was not checked. Try again later.' });
+  }
 }
 
 // body: { target: 'manufacturers' | 'web', text, dryRun?, replace? }
@@ -4555,6 +4921,7 @@ export default {
       if (path === '/api/manufacturers/discover' && method === 'POST') return await discoverBrand(env, request);
       if (path === '/api/manufacturers/discovered' && method === 'POST') return await saveDiscovered(env, request);
       if (path === '/api/import/domains' && method === 'POST') return await importDomains(env, request);
+      if (path === '/api/import/check' && method === 'POST') return await checkDomainSitemap(env, request);
       if (path === '/api/manufacturers' && method === 'POST') return await createManufacturer(env, request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'PUT') return await updateManufacturer(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'DELETE') return await deleteManufacturer(env, +m[1]);
@@ -4626,6 +4993,8 @@ export default {
       if ((m = path.match(/^\/api\/sites\/(\d+)\/unblock$/)) && method === 'POST') return await unblock(env, +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'competitors', +m[1], await request.json().catch(() => ({})));
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'manufacturers', +m[1], await request.json().catch(() => ({})));
       if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url), 'manufacturers');
