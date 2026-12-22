@@ -87,6 +87,9 @@ async function upload(env, body) {
   return json({ ok, skipped, unmatched, day });
 }
 
+// the dashboard loads every matching product up to this many (feeds can hold thousands)
+const DASH_MAX = 20000;
+
 async function dashboard(env, url) {
   const day = url.searchParams.get('day') || feedDay(env);
   const q = url.searchParams.get('q');
@@ -104,7 +107,7 @@ async function dashboard(env, url) {
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2)
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
          AND (?5 = 0 OR p.added_via IS NOT NULL)
-       ORDER BY p.name LIMIT 500`
+       ORDER BY p.name LIMIT ${DASH_MAX}`
     )
     .bind(day, like, brand, NO_BRAND, added ? 1 : 0)
     .all();
@@ -188,7 +191,7 @@ async function dashboard(env, url) {
       wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
-  return json({ day, products: out, columns, webSites: webCount?.n || 0, sites: sitesRes.results });
+  return json({ day, products: out, truncated: out.length >= DASH_MAX, columns, webSites: webCount?.n || 0, sites: sitesRes.results });
 }
 
 const NO_BRAND = '(none)';
