@@ -475,7 +475,7 @@ function attrInfo() {
 
 // one column per retail website: link to the product's indexed page there, or "missing"
 const siteCols = () => (state.dash.sites || []).map(x => ({
-  key: `site:${x.id}`, label: `${x.name} page`, num: false,
+  key: `site:${x.id}`, label: `${x.name} page`, num: false, def: false,
   get: p => (p.sitePages?.[x.id] ? 1 : 0),
   cell: p => {
     const u = safeUrl(p.sitePages?.[x.id]);
@@ -495,12 +495,14 @@ const MFR_PAGE_COL = {
   },
 };
 
-// a saved column choice predates these columns: show them once, the Columns menu can hide them again
+// a saved column choice: show the manufacturer page column once and drop the per-site page columns (still in the Columns menu)
 function ensurePageCols() {
   const s = state.dash;
-  if (!s.visible || s.visible.includes('pgcols')) return;
+  if (!s.visible || s.visible.includes('pgcols2')) return;
   if (!s.visibleLoaded) return;
-  saveVisible([...s.visible, 'pgcols', 'mfrpg', ...siteCols().map(c => c.key)]);
+  const keep = s.visible.filter(k => !String(k).startsWith('site:'));
+  if (!keep.includes('mfrpg')) keep.push('mfrpg');
+  saveVisible([...keep, 'pgcols', 'pgcols2']);
 }
 
 // built-in columns, the user's custom columns (key c:<id>) and product attributes (key s:<name>)
