@@ -95,15 +95,18 @@ async function dashboard(env, url) {
   const all = url.searchParams.get('all') === '1';
   // brand: exact (case-insensitive) brand name; NO_BRAND lists products without one
   const brand = clean(url.searchParams.get('brand'));
+  // added=1: only products a feed or retail site added to the list (shown even without our price)
+  const added = url.searchParams.get('added') === '1';
   const prods = await env.DB
     .prepare(
-      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, p.specs, o.price AS own
-       FROM products p ${all ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
+      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, p.specs, p.added_via, o.price AS own
+       FROM products p ${all || added ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2)
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
+         AND (?5 = 0 OR p.added_via IS NOT NULL)
        ORDER BY p.name LIMIT 500`
     )
-    .bind(day, like, brand, NO_BRAND)
+    .bind(day, like, brand, NO_BRAND, added ? 1 : 0)
     .all();
   const [web, whole] = await Promise.all([
     env.DB.prepare('SELECT product_id, price FROM web_prices WHERE day = ?').bind(day).all(),
@@ -2946,6 +2949,7 @@ async function ensureExtraTables(env) {
   if (!mcols.some((c) => c.name === 'manual')) {
     await env.DB.prepare('ALTER TABLE manufacturer_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0').run();
   }
+  await ensureFeedCols(env);
   await dropListingPages(env);
   await ensureCategoryTables(env);
 }
@@ -5093,7 +5097,7 @@ const safeError = (e) =>
 
 const validUrl = (u) => {
   try {
-    return new URL(u).protocol === 'https:';
+    return ['https:', 'http:'].includes(new URL(u).protocol);
   } catch {
     return false;
   }
@@ -5104,11 +5108,24 @@ const feedHeaders = (env) => ({
   accept: 'text/csv, application/json, application/xml, text/xml;q=0.9, */*;q=0.5',
 });
 
-async function fetchFeedText(env, url) {
+// credentials (own fields, or user:pass@ in the url) go out as a Basic header, never in the url
+async function fetchFeedText(env, url, auth) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 60000);
   try {
-    const r = await fetch(url, { headers: feedHeaders(env), redirect: 'follow', signal: ctrl.signal, cf: { cacheTtl: 0 } });
+    const headers = feedHeaders(env);
+    let target = url;
+    try {
+      const u = new URL(url);
+      let user = auth?.user || '', pass = auth?.pass || '';
+      if (!user && u.username) { user = decodeURIComponent(u.username); pass = decodeURIComponent(u.password); }
+      u.username = '';
+      u.password = '';
+      target = u.href;
+      if (user) headers.authorization = 'Basic ' + btoa(unescape(encodeURIComponent(`${user}:${pass}`)));
+    } catch {}
+    const r = await fetch(target, { headers, redirect: 'follow', signal: ctrl.signal, cf: { cacheTtl: 0 } });
+    if (r.status === 401 || r.status === 403) throw new Error(`HTTP ${r.status}: login rejected, check the username, password or token`);
     if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
     const text = await r.text();
     if (!text.trim()) throw new Error('empty response body');
@@ -5121,38 +5138,63 @@ async function fetchFeedText(env, url) {
   }
 }
 
+const feedAuth = (f) => ({ user: f.auth_user || '', pass: f.auth_pass || '' });
+
+// feed_sources gets login fields and "add new products"; products remember which feed or site added them
+async function ensureFeedCols(env) {
+  const fc = (await env.DB.prepare('PRAGMA table_info(feed_sources)').all()).results.map((c) => c.name);
+  const add = [];
+  if (!fc.includes('auth_user')) add.push('ALTER TABLE feed_sources ADD COLUMN auth_user TEXT');
+  if (!fc.includes('auth_pass')) add.push('ALTER TABLE feed_sources ADD COLUMN auth_pass TEXT');
+  if (!fc.includes('add_new')) add.push('ALTER TABLE feed_sources ADD COLUMN add_new INTEGER NOT NULL DEFAULT 1');
+  if (!fc.includes('last_added')) add.push('ALTER TABLE feed_sources ADD COLUMN last_added INTEGER');
+  const pc = (await env.DB.prepare('PRAGMA table_info(products)').all()).results.map((c) => c.name);
+  if (!pc.includes('added_via')) add.push('ALTER TABLE products ADD COLUMN added_via TEXT');
+  for (const q of add) await env.DB.prepare(q).run();
+}
+
 async function listFeeds(env) {
+  await ensureFeedCols(env);
   const rows = (await env.DB
     .prepare(
       `SELECT f.id, f.name, f.kind, f.competitor_id, f.url, f.format, f.mapping, f.enabled,
-         f.last_pulled_at, f.last_status, f.last_count, c.name AS competitor_name
+         f.last_pulled_at, f.last_status, f.last_count, f.last_added, f.add_new, f.auth_user,
+         (f.auth_pass IS NOT NULL AND f.auth_pass != '') AS has_pass, c.name AS competitor_name
        FROM feed_sources f LEFT JOIN competitors c ON c.id = f.competitor_id ORDER BY f.kind, f.name`
     )
     .all()).results;
-  return json(rows.map((f) => ({ ...f, url: maskUrl(f.url), mapping: parseSpecs(f.mapping), enabled: !!f.enabled })));
+  return json(rows.map((f) => ({ ...f, url: maskUrl(f.url), mapping: parseSpecs(f.mapping), enabled: !!f.enabled, add_new: f.add_new !== 0, has_pass: !!f.has_pass })));
 }
 
 async function createFeed(env, request) {
   const b = (await request.json().catch(() => null)) || {};
   const name = clean(b.name), url = clean(b.url);
-  const competitor_id = b.competitor_id ? +b.competitor_id : null;
+  let competitor_id = b.competitor_id ? +b.competitor_id : null;
   if (!name) return json({ error: 'name required' }, 400);
   if (!['own', 'wholesale'].includes(b.kind)) return json({ error: 'kind must be own|wholesale' }, 400);
-  if (b.kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
-  if (!validUrl(url)) return json({ error: 'url must be https' }, 400);
+  if (!validUrl(url)) return json({ error: 'url must start with http:// or https://' }, 400);
+  if (b.kind === 'wholesale' && !competitor_id) {
+    // no competitor chosen: use (or create) a wholesale competitor named like the feed
+    const ex = await env.DB.prepare("SELECT id FROM competitors WHERE name = ? AND kind = 'wholesale'").bind(name).first();
+    competitor_id = ex
+      ? ex.id
+      : (await env.DB.prepare("INSERT INTO competitors (name, kind) VALUES (?, 'wholesale')").bind(name).run()).meta.last_row_id;
+  }
+  await ensureFeedCols(env);
   const r = await env.DB
-    .prepare('INSERT INTO feed_sources (name, kind, competitor_id, url, enabled) VALUES (?,?,?,?,1)')
-    .bind(name, b.kind, b.kind === 'own' ? null : competitor_id, url)
+    .prepare('INSERT INTO feed_sources (name, kind, competitor_id, url, enabled, auth_user, auth_pass, add_new) VALUES (?,?,?,?,1,?,?,?)')
+    .bind(name, b.kind, b.kind === 'own' ? null : competitor_id, url, clean(b.username), clean(b.password), b.add_new === false ? 0 : 1)
     .run();
   return json({ id: r.meta.last_row_id });
 }
 
 async function updateFeed(env, id, request) {
+  await ensureFeedCols(env);
   const cur = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
   if (!cur) return json({ error: 'not found' }, 404);
   const b = (await request.json().catch(() => null)) || {};
   const url = clean(b.url);
-  if (url && !validUrl(url)) return json({ error: 'url must be https' }, 400);
+  if (url && !validUrl(url)) return json({ error: 'url must start with http:// or https://' }, 400);
   const competitor_id =
     cur.kind === 'own' ? null : b.competitor_id !== undefined ? (+b.competitor_id || null) : cur.competitor_id;
   if (cur.kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
@@ -5160,7 +5202,7 @@ async function updateFeed(env, id, request) {
   // a new url may serve a different format; let the next pull detect it again
   const urlChanged = !!url && url !== cur.url;
   await env.DB
-    .prepare('UPDATE feed_sources SET name = ?, url = ?, mapping = ?, enabled = ?, competitor_id = ?, format = ? WHERE id = ?')
+    .prepare('UPDATE feed_sources SET name = ?, url = ?, mapping = ?, enabled = ?, competitor_id = ?, format = ?, auth_user = ?, auth_pass = ?, add_new = ? WHERE id = ?')
     .bind(
       clean(b.name) ?? cur.name,
       url ?? cur.url,
@@ -5168,6 +5210,9 @@ async function updateFeed(env, id, request) {
       b.enabled === undefined ? cur.enabled : b.enabled ? 1 : 0,
       competitor_id,
       urlChanged ? null : cur.format,
+      b.username === undefined ? cur.auth_user : clean(b.username),
+      b.password === undefined ? cur.auth_pass : clean(b.password),
+      b.add_new === undefined ? cur.add_new : b.add_new ? 1 : 0,
       id
     )
     .run();
@@ -5180,10 +5225,11 @@ async function deleteFeed(env, id) {
 }
 
 async function previewFeed(env, id) {
+  await ensureFeedCols(env);
   const feed = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
   if (!feed) return json({ error: 'not found' }, 404);
   try {
-    const p = parseFeed(await fetchFeedText(env, feed.url));
+    const p = parseFeed(await fetchFeedText(env, feed.url, feedAuth(feed)));
     if (!p.rows.length) return json({ error: 'no rows found' }, 422);
     return json({
       format: p.format,
@@ -5198,6 +5244,7 @@ async function previewFeed(env, id) {
 }
 
 async function pullFeedById(env, id) {
+  await ensureFeedCols(env);
   const feed = await env.DB.prepare('SELECT * FROM feed_sources WHERE id = ?').bind(id).first();
   if (!feed) return json({ error: 'not found' }, 404);
   return json(await pullFeed(env, feed));
@@ -5206,12 +5253,13 @@ async function pullFeedById(env, id) {
 // same rules as upload(), run for a whole feed: product ids are preloaded, unknown own products are created,
 // blank product fields are filled but never overwritten, and writes go out in batches of 100 rows
 async function pullFeed(env, feed) {
+  let added = null;
   const finish = (status, count = null, format = null) =>
     env.DB
       .prepare(
-        'UPDATE feed_sources SET last_pulled_at = ?, last_status = ?, last_count = COALESCE(?, last_count), format = COALESCE(?, format) WHERE id = ?'
+        'UPDATE feed_sources SET last_pulled_at = ?, last_status = ?, last_count = COALESCE(?, last_count), format = COALESCE(?, format), last_added = COALESCE(?, last_added) WHERE id = ?'
       )
-      .bind(new Date().toISOString(), status.slice(0, 300), count, format, feed.id)
+      .bind(new Date().toISOString(), status.slice(0, 300), count, format, added, feed.id)
       .run()
       .then(
         () => ({ ok: status.startsWith('ok'), status }),
@@ -5221,7 +5269,7 @@ async function pullFeed(env, feed) {
     if (feed.kind === 'wholesale' && !feed.competitor_id) return await finish('error: competitor not set');
     let parsed;
     try {
-      parsed = parseFeed(await fetchFeedText(env, feed.url));
+      parsed = parseFeed(await fetchFeedText(env, feed.url, feedAuth(feed)));
     } catch (e) {
       return await finish(`error: ${safeError(e)}`);
     }
@@ -5254,6 +5302,8 @@ async function pullFeed(env, feed) {
 
     const rows = parsed.rows;
     let matched = 0, skipped = 0;
+    const addNew = own || feed.add_new !== 0; // wholesale feeds add products we do not list yet
+    added = 0;
     for (let i = 0; i < rows.length; i += 100) {
       const writes = [], created = [], priced = [];
       for (const raw of rows.slice(i, i + 100)) {
@@ -5275,7 +5325,7 @@ async function pullFeed(env, feed) {
           specs: JSON.stringify(specs),
         };
         let ref = find(r);
-        if (!ref && !own) { skipped++; continue; } // competitor feeds only attach to known products
+        if (!ref && !addNew) { skipped++; continue; } // this feed is set to attach to known products only
         if (!ref) {
           ref = { id: null, ins: { ...r, ...x, specs: x.specs === '{}' ? null : x.specs } };
           created.push(ref);
@@ -5301,9 +5351,10 @@ async function pullFeed(env, feed) {
       const inserts = created.map((ref) => {
         const i = ref.ins;
         return env.DB
-          .prepare('INSERT INTO products (ean, mpn, sku, name, brand, image, description, specs) VALUES (?,?,?,?,?,?,?,?)')
-          .bind(i.ean, i.mpn, i.sku, i.name, i.brand, i.image, i.description, i.specs);
+          .prepare('INSERT INTO products (ean, mpn, sku, name, brand, image, description, specs, added_via) VALUES (?,?,?,?,?,?,?,?,?)')
+          .bind(i.ean, i.mpn, i.sku, i.name, i.brand, i.image, i.description, i.specs, own ? null : `feed: ${feed.name}`);
       });
+      if (!own) added += created.length;
       if (writes.length || inserts.length) {
         const res = await env.DB.batch([...writes, ...inserts]);
         created.forEach((ref, j) => { ref.id = res[writes.length + j].meta.last_row_id; });
@@ -5318,10 +5369,114 @@ async function pullFeed(env, feed) {
       if (prices.length) await env.DB.batch(prices);
       matched += prices.length;
     }
-    return await finish(`ok: ${rows.length} rows, ${matched} matched, ${skipped} skipped`, matched, parsed.format);
+    return await finish(`ok: ${rows.length} rows, ${matched} priced, ${added} new products added to the list, ${skipped} skipped`, matched, parsed.format);
   } catch (e) {
     return await finish(`error: ${safeError(e)}`);
   }
+}
+
+
+// ---------- suggestions: equivalents and same-product replacements ----------
+const WORD_STOP = new Set(['the', 'and', 'with', 'for', 'new', 'of', 'a', 'in', 'to']);
+const nameTokens = (s) => String(s || '').toLowerCase().match(/[a-z0-9]+/g) || [];
+// a model/part code mixes letters and digits ("MX500", "WD40EZAZ"); changing only that is a SKU change
+const isCodeToken = (t) => t.length >= 4 && /\d/.test(t) && /[a-z]/.test(t);
+const IGNORE_SPEC = new Set(['status', 'stock', 'weight', 'unit_of_measure']);
+
+function suggestProfile(p) {
+  const codes = new Set([p.sku, p.mpn, p.ean].filter(Boolean).map((x) => String(x).toLowerCase()));
+  const toks = nameTokens(p.name).filter((t) => !WORD_STOP.has(t) && !codes.has(t));
+  const words = new Set(toks.filter((t) => !isCodeToken(t)));
+  const spec = {};
+  const sp = parseSpecs(p.specs);
+  if (sp) for (const [k, v] of Object.entries(sp)) if (!IGNORE_SPEC.has(k) && v != null && v !== '') spec[k] = String(v).trim().toLowerCase();
+  return { words, spec, codes };
+}
+
+function suggestScore(a, b) {
+  let inter = 0;
+  for (const w of a.words) if (b.words.has(w)) inter++;
+  const union = a.words.size + b.words.size - inter;
+  const sim = union ? inter / union : 0;
+  let shared = 0, same = 0;
+  for (const k of Object.keys(a.spec)) if (k in b.spec) { shared++; if (a.spec[k] === b.spec[k]) same++; }
+  return { sim, shared, same, conflicts: shared - same };
+}
+
+async function productSuggestions(env, id) {
+  await ensureExtraTables(env);
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  if (!p) return json({ error: 'not found' }, 404);
+  const me = suggestProfile(p);
+  const g = await groupOf(env, id);
+  const linked = new Set(
+    g == null ? [] : (await env.DB.prepare('SELECT product_id FROM product_equivalents WHERE group_id = ?').bind(g).all()).results.map((r) => r.product_id)
+  );
+  const hook = [...me.words].filter((w) => w.length >= 4 && !/^\d+$/.test(w))[0];
+  const cands = (
+    await env.DB
+      .prepare(
+        `SELECT id, sku, mpn, ean, name, brand, specs, added_via FROM products
+         WHERE id != ?1 AND ((?2 IS NOT NULL AND TRIM(brand) = ?2 COLLATE NOCASE)
+           OR (?3 IS NOT NULL AND category_id = ?3) OR (?4 IS NOT NULL AND name LIKE ?4)) LIMIT 2000`
+      )
+      .bind(id, clean(p.brand), p.category_id ?? null, hook ? `%${hook}%` : null)
+      .all()
+  ).results;
+  const sameBrand = (c) => !!p.brand && !!c.brand && p.brand.trim().toLowerCase() === c.brand.trim().toLowerCase();
+  const replacements = [], equivalents = [];
+  for (const c of cands) {
+    if (linked.has(c.id)) continue;
+    const cp = suggestProfile(c);
+    const sc = suggestScore(me, cp);
+    const codeDiffers = ![c.sku, c.mpn, c.ean].filter(Boolean).some((x) => me.codes.has(String(x).toLowerCase())) || (c.sku && p.sku && c.sku !== p.sku);
+    const row = { id: c.id, sku: c.sku, mpn: c.mpn, name: c.name, brand: c.brand, added_via: c.added_via };
+    if (sameBrand(c) && me.words.size >= 2 && sc.sim >= 0.85 && sc.conflicts === 0 && codeDiffers) {
+      replacements.push({ ...row, score: sc.sim + sc.same * 0.05, reason: `Same brand and description, only the SKU differs${sc.shared ? `; ${sc.same} spec${sc.same === 1 ? '' : 's'} identical` : ''}` });
+    } else if (sc.sim >= 0.5 && sc.conflicts <= Math.max(0, Math.floor(sc.shared / 4)) && (sc.shared > 0 || sc.sim >= 0.65)) {
+      equivalents.push({ ...row, score: sc.sim + sc.same * 0.05 - sc.conflicts * 0.1, reason: `${Math.round(sc.sim * 100)}% same description words${sc.shared ? `, ${sc.same} of ${sc.shared} shared specs match` : ''}${sameBrand(c) ? '' : ' (different brand)'}` });
+    }
+  }
+  const top = (a, n) => a.sort((x, y) => y.score - x.score).slice(0, n);
+  return json({ replacements: top(replacements, 8), equivalents: top(equivalents, 12) });
+}
+
+// lists products that retail sites carry (from the sitemap pages already stored) but our list does not; no fetching
+async function addProductsFromSites(env, request) {
+  await ensureExtraTables(env);
+  const b = (await request.json().catch(() => null)) || {};
+  const cid = b.competitor_id ? +b.competitor_id : null;
+  const limit = Math.min(Math.max(+b.limit || 500, 1), 2000);
+  const have = new Set();
+  for (const r of (await env.DB.prepare('SELECT ean, mpn, sku FROM products').all()).results) {
+    for (const [t, v] of [['e', r.ean], ['m', r.mpn], ['s', r.sku]]) if (v) have.add(`${t}:${String(v).toLowerCase()}`);
+  }
+  const pages = (
+    await env.DB
+      .prepare(
+        `SELECT s.gtin, s.mpn, s.sku, s.name, c.name AS site FROM site_pages s JOIN competitors c ON c.id = s.competitor_id
+         WHERE c.kind = 'web' AND (?1 IS NULL OR c.id = ?1) AND s.name IS NOT NULL AND TRIM(s.name) != ''
+           AND (s.gtin IS NOT NULL OR s.mpn IS NOT NULL OR s.sku IS NOT NULL)`
+      )
+      .bind(cid)
+      .all()
+  ).results;
+  const stmts = [];
+  let candidates = 0;
+  for (const r of pages) {
+    const keys = [['e', r.gtin], ['m', r.mpn], ['s', r.sku]].filter(([, v]) => v).map(([t, v]) => `${t}:${String(v).toLowerCase()}`);
+    if (!keys.length || keys.some((k) => have.has(k))) continue;
+    candidates++;
+    if (stmts.length >= limit) continue;
+    keys.forEach((k) => have.add(k));
+    stmts.push(
+      env.DB
+        .prepare('INSERT INTO products (ean, mpn, sku, name, added_via) VALUES (?,?,?,?,?)')
+        .bind(clean(r.gtin), clean(r.mpn), clean(r.sku), clean(r.name), `site: ${r.site}`)
+    );
+  }
+  for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+  return json({ added: stmts.length, remaining: candidates - stmts.length });
 }
 
 export default {
@@ -5348,6 +5503,8 @@ export default {
       if (path === '/api/brands' && method === 'GET') return await brands(env);
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
+      if (path === '/api/products/add-from-sites' && method === 'POST') return await addProductsFromSites(env, request);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/suggestions$/)) && method === 'GET') return await productSuggestions(env, +m[1]);
       if (path === '/api/products' && method === 'POST') return await addProduct(env, request);
       if (path === '/api/products' && method === 'GET') return await searchProducts(env, url);
       if (path === '/api/products/facets' && method === 'GET') return await productFacets(env, url);

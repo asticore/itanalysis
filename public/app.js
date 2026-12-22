@@ -171,6 +171,7 @@ const EMPTY_FILTERS = {
   equiv: '',      // '' | yes | no   has equivalent products
   pages: '',      // '' | none | some | all   indexed product pages on retail websites
   mfr: '',        // '' | page | nopage | nosite
+  added: '',      // '' | yes | no   product was added to the list by a feed or retail site
   min: '',        // our price from
   max: '',        // our price to
 };
@@ -348,6 +349,7 @@ const DASH_COLS = [
       el('a', { class: 'sku-line', href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}` },
         el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
         el('span', { class: 'sku-desc', text: p.name || '' })),
+      p.added_via ? el('span', { class: 'chip small', title: 'Added to the list by ' + p.added_via, text: 'new · ' + p.added_via }) : null,
       p.brand ? el('button', {
         type: 'button',
         class: 'linkish muted small',
@@ -785,6 +787,7 @@ const FILTER_LABELS = {
   own: { yes: 'has our price', no: 'no our price' },
   equiv: { yes: 'has equivalents', no: 'no equivalents' },
   pages: { none: 'no pages indexed', some: 'some pages indexed', all: 'indexed on every site' },
+  added: { yes: 'added from a feed or site', no: 'not added from a feed or site' },
   mfr: { page: 'manufacturer page found', nopage: 'manufacturer page missing', nosite: 'no manufacturer website' },
 };
 const NO_TYPE = '(none)';
@@ -855,6 +858,7 @@ function passesFilters(p) {
   if (f.mfr === 'page' && !p.mfrPage) return false;
   if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
   if (f.mfr === 'nosite' && p.mfrSite) return false;
+  if (!yn(f.added, !!p.added_via)) return false;
   for (const a of state.dash.attrFilters) {
     if (!attrActive(a)) continue;
     if (a.range) {
@@ -873,6 +877,7 @@ function passesFilters(p) {
 
 function setFilter(key, value) {
   state.dash.filters[key] = value;
+  if (key === 'added') loadDashboard();
   paintFilters();
   renderDashSummary();
   renderDashTable();
@@ -922,6 +927,7 @@ function paintFilters() {
       select('equiv', 'Equivalents', any),
       select('pages', `Pages indexed (${sites} site${sites === 1 ? '' : 's'})`, [['', 'Any'], ['none', 'None'], ['some', 'Some sites'], ['all', 'Every site']]),
       select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
+      select('added', 'Added from a feed or site', any),
       n ? el('button', {
         type: 'button', class: 'btn ghost small clear-filters',
         onclick: () => { s.filters = { ...EMPTY_FILTERS }; s.attrFilters = []; paintFilters(); renderDashSummary(); renderDashTable(); },
@@ -1028,7 +1034,7 @@ async function loadDashboard() {
   const seq = ++s.req;
   try {
     const data = await api('/api/dashboard?' + qs({
-      day: s.day, q: s.q, brand: s.brand, all: s.includeNoPrice ? '1' : '',
+      day: s.day, q: s.q, brand: s.brand, all: s.includeNoPrice ? '1' : '', added: s.filters.added === 'yes' ? '1' : '',
     }));
     if (seq !== s.req || !dashUI) return;
     s.products = data.products || [];
@@ -2142,12 +2148,30 @@ async function viewReferences(match, params) {
     const list = await api('/api/competitors');
     body = [
       el('p', { class: 'muted small', text: 'Competitor retail websites whose prices are pulled from the dashboard. Nothing is fetched until you press a button.' }),
+      addFoundProductsSection(),
       domainImportSection('web'),
       commonPatternSection(),
       websiteSection(list.filter(c => c.kind === 'web')),
     ];
   }
   return el('div', {}, el('h1', { text: 'References' }), bar, ...body);
+}
+
+// lists products already seen on retail sites (indexed sitemap pages) that are not in our list; no fetching
+function addFoundProductsSection() {
+  const out = el('span', { class: 'muted small', role: 'status' });
+  const btn = el('button', { type: 'button', class: 'btn ghost small' }, 'Add products found on retail sites');
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const r = await api('/api/products/add-from-sites', { method: 'POST', body: {} });
+      out.textContent = `${r.added} added to the list (marked “new”)${r.remaining ? `, ${r.remaining} more: press again` : ''}. Use the dashboard filter “Added from a feed or site”.`;
+    } catch (e) { out.textContent = e.message; }
+    btn.disabled = false;
+  });
+  return el('section', { class: 'ref-block' },
+    el('p', { class: 'muted small', text: 'Products that indexed retail pages carry (SKU/MPN/EAN and name from their sitemaps) but that are not in our list can be added in one press. Uses stored data only, nothing is fetched.' }),
+    el('div', { class: 'actions' }, btn, out));
 }
 
 // paste or upload a list of website addresses; preview what happens, then import
@@ -4055,7 +4079,8 @@ const lowestOf = arr => {
 // "SKU  description" line used in product lists
 const skuLine = p => el('span', { class: 'sku-line' },
   el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
-  el('span', { class: 'sku-desc', text: p.name || '' }));
+  el('span', { class: 'sku-desc', text: p.name || '' }),
+  p.added_via ? el('span', { class: 'chip small', title: 'Added to the list by ' + p.added_via, text: 'new · ' + p.added_via }) : null);
 
 /* ==========================================================================
    Equivalent products (linked as interchangeable; prices shown together)
@@ -4178,9 +4203,46 @@ function equivalentsSection(id, product, data, mine) {
     list.length
       ? dataTable(['Product', 'Brand', 'Our price', 'Web lowest', 'Wholesale lowest', ''], rows)
       : el('p', { class: 'muted', text: 'No equivalents linked yet.' }),
+    suggestionsBlock(id),
     el('label', { class: 'field' }, el('span', { text: 'Link an equivalent' }), findIn),
     el('div', { class: 'toolbar' }, brandSel, catSel, attrSel, valSel, chips),
     results);
+}
+
+
+// button-triggered: suggests same-brand SKU replacements and likely equivalents from our own list (no fetching)
+function suggestionsBlock(id) {
+  const host = el('div', { class: 'suggest-host' });
+  const btn = el('button', { type: 'button', class: 'btn ghost small' }, 'Suggest equivalents and replacements');
+  const link = async (c, ev) => {
+    ev.currentTarget.disabled = true;
+    try {
+      await api(`/api/products/${encodeURIComponent(id)}/equivalents`, { method: 'POST', body: { product_id: c.id } });
+      notify('ok', `Linked ${c.sku || c.name || c.id}.`);
+      render();
+    } catch (ex) { notify('error', ex.message); ev.currentTarget.disabled = false; }
+  };
+  const list = (title, note, rows) => el('div', {},
+    el('h3', { text: title }), el('p', { class: 'muted small', text: note }),
+    rows.length
+      ? el('ul', { class: 'pick-list' }, rows.map(c => el('li', {},
+        el('a', { href: `#/product/${encodeURIComponent(c.id)}` }, skuLine(c)),
+        c.brand ? el('span', { class: 'muted small', text: ` · ${c.brand}` }) : null,
+        el('div', { class: 'muted small', text: c.reason }),
+        el('button', { type: 'button', class: 'btn small', onclick: ev => link(c, ev) }, 'Link as equivalent'))))
+      : el('p', { class: 'muted small', text: 'None found.' }));
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    host.replaceChildren(el('p', { class: 'muted small' }, spinner(), ' Looking…'));
+    try {
+      const r = await api(`/api/products/${encodeURIComponent(id)}/suggestions`);
+      host.replaceChildren(
+        list('Possible replacements (same brand, only the SKU changes)', 'Linking a replacement puts it in the same equivalents group so prices compare together.', r.replacements || []),
+        list('Possible equivalents', 'Similar description and matching specs, any brand.', r.equivalents || []));
+    } catch (ex) { host.replaceChildren(el('p', { class: 'muted small', text: ex.message })); }
+    btn.disabled = false;
+  });
+  return el('div', {}, btn, host);
 }
 
 /* ==========================================================================
@@ -4437,6 +4499,9 @@ async function viewFeeds() {
     type: 'text', name: 'url', required: true, autocomplete: 'off', spellcheck: 'false',
     inputmode: 'url', 'aria-label': 'Feed URL', 'aria-describedby': 'feed-url-help',
   });
+  const userIn = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Feed username (optional)' });
+  const passIn = el('input', { type: 'password', autocomplete: 'new-password', 'aria-label': 'Feed password (optional)' });
+  const addNewBox = el('input', { type: 'checkbox', checked: true, 'aria-label': 'Add products we do not list yet' });
   const compSel = el('select', { 'aria-label': 'Wholesale competitor' });
   const quickIn = el('input', {
     type: 'text', autocomplete: 'off', placeholder: 'New competitor name', 'aria-label': 'New wholesale competitor name',
@@ -4461,9 +4526,13 @@ async function viewFeeds() {
       el('label', { class: 'radio' }, wlRadio, el('span', { text: 'Wholesale competitor' }))),
     compBox,
     el('label', { class: 'field' }, el('span', { text: 'Feed URL' }), urlIn),
+    el('div', { class: 'form-row' },
+      el('label', { class: 'field grow' }, el('span', { text: 'Username (if the supplier gives one)' }), userIn),
+      el('label', { class: 'field grow' }, el('span', { text: 'Password' }), passIn)),
+    el('label', { class: 'check' }, addNewBox, ' Add products we do not list yet (marked “new” on the dashboard)'),
     el('p', {
       id: 'feed-url-help', class: 'muted small',
-      text: 'Paste the full feed URL. It may contain an access token; it is stored server-side only and shown masked.',
+      text: 'Paste the feed URL (http or https). Put a username and password in the boxes, or paste an access token in the URL. They are stored server-side only and shown masked. For a wholesale feed you can leave the competitor empty and one is created from the feed name.',
     }),
     el('div', { class: 'actions' }, submitBtn)));
 
@@ -4487,7 +4556,7 @@ async function viewFeeds() {
   });
 
   feedsUI = {
-    addHost, addBtn, pullAllBtn, nameIn, urlIn, ownRadio, wlRadio, compSel, compBox, quickIn, quickBtn, submitBtn,
+    addHost, addBtn, pullAllBtn, nameIn, urlIn, userIn, passIn, addNewBox, ownRadio, wlRadio, compSel, compBox, quickIn, quickBtn, submitBtn,
     mapHost: el('div', {}),
     listHost: el('div', {}),
   };
@@ -4620,6 +4689,15 @@ function feedCard(f, inModal = false) {
   });
   enabledBox.addEventListener('change', () => setFeedEnabled(f, enabledBox, enabledText));
 
+  const addNewText = el('span', { text: f.add_new ? 'Adds products we do not list yet' : 'Only prices products already listed' });
+  const addNewBox = el('input', { type: 'checkbox', role: 'switch', checked: !!f.add_new, 'aria-label': `Add new products: ${f.name}` });
+  addNewBox.addEventListener('change', async () => {
+    try {
+      await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body: { add_new: addNewBox.checked } });
+      f.add_new = addNewBox.checked;
+      addNewText.textContent = f.add_new ? 'Adds products we do not list yet' : 'Only prices products already listed';
+    } catch (e) { addNewBox.checked = !addNewBox.checked; notify('error', e.message, e.details); }
+  });
   const pullBtn = el('button', { type: 'button', class: 'btn small', disabled: pulling }, pulling ? [spinner(), ' Pulling…'] : 'Pull now');
   pullBtn.addEventListener('click', () => pullFeed(f));
   const editing = feedsState.editing.has(key);
@@ -4642,8 +4720,10 @@ function feedCard(f, inModal = false) {
     el('div', { class: 'feed-url-row' },
       el('span', { class: 'muted small', text: 'Saved URL' }),
       el('code', { class: 'feed-url', text: f.url || '' })),
+    f.auth_user ? el('p', { class: 'muted small', text: `Login: ${f.auth_user}${f.has_pass ? ' / password saved' : ''}` }) : null,
     editing ? feedUrlForm(f) : null,
     el('label', { class: 'switch' }, enabledBox, enabledText),
+    isOwn ? null : el('label', { class: 'switch' }, addNewBox, addNewText),
     el('dl', { class: 'meta feed-meta' },
       el('div', {},
         el('dt', { text: 'Last pulled' }),
@@ -4729,29 +4809,36 @@ function feedUrlForm(f) {
     'data-feed-url-input': key, value: feedsState.editing.get(key) || '', disabled: saving,
   });
   input.addEventListener('input', () => feedsState.editing.set(key, input.value));
+  const userIn = el('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: f.auth_user ? `Username (now ${f.auth_user})` : 'Username (optional)', 'aria-label': 'Feed username', disabled: saving });
+  const passIn = el('input', { type: 'password', autocomplete: 'new-password', placeholder: f.has_pass ? 'Password (leave empty to keep)' : 'Password (optional)', 'aria-label': 'Feed password', disabled: saving });
   const saveBtn = el('button', { type: 'submit', class: 'btn small', disabled: saving }, saving ? [spinner(), ' Saving…'] : 'Save & pull now');
   const saveOnlyBtn = el('button', { type: 'button', class: 'btn ghost small', disabled: saving }, 'Save only');
   const cancelBtn = el('button', { type: 'button', class: 'btn ghost small', disabled: saving }, 'Cancel');
-  saveOnlyBtn.addEventListener('click', () => saveFeedUrl(f, input.value, false));
+  const login = () => ({ username: userIn.value.trim(), password: passIn.value });
+  saveOnlyBtn.addEventListener('click', () => saveFeedUrl(f, input.value, false, login()));
   cancelBtn.addEventListener('click', () => { feedsState.editing.delete(key); paintFeedList(); });
   return el('form', {
     class: 'stack-form feed-url-form',
-    onsubmit: e => { e.preventDefault(); saveFeedUrl(f, input.value, true); },
+    onsubmit: e => { e.preventDefault(); saveFeedUrl(f, input.value, true, login()); },
   },
   input,
+  el('div', { class: 'form-row' }, userIn, passIn),
   el('p', { class: 'muted small', text: 'The URL may contain an access token. It is stored server-side only and shown masked.' }),
   el('div', { class: 'actions' }, saveBtn, saveOnlyBtn, cancelBtn));
 }
 
-async function saveFeedUrl(f, value, pullAfter) {
+async function saveFeedUrl(f, value, pullAfter, login = {}) {
   const key = String(f.id);
   const url = String(value || '').trim();
   if (!url) { notify('error', 'Paste the new feed URL.'); return; }
-  if (!/^https:\/\//i.test(url)) { notify('error', 'The feed URL must start with https://'); return; }
+  if (!/^https?:\/\//i.test(url)) { notify('error', 'The feed URL must start with http:// or https://'); return; }
   feedsState.saving.add(key);
   paintFeedList();
   try {
-    await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body: { url } });
+    const body = { url };
+    if (login.username) { body.username = login.username; if (login.password) body.password = login.password; }
+    else if (login.password) body.password = login.password;
+    await api(`/api/feeds/${encodeURIComponent(f.id)}`, { method: 'PUT', body });
     feedsState.editing.delete(key);
     notify('ok', `${f.name}: feed URL saved.`);
   } catch (e) {
@@ -4786,11 +4873,9 @@ async function submitFeed() {
   const kind = f.wlRadio.checked ? 'wholesale' : 'own';
   if (!name) { notify('error', 'Enter a feed name.'); return; }
   if (!url) { notify('error', 'Enter the feed URL.'); return; }
-  const body = { name, kind, url };
-  if (kind === 'wholesale') {
-    if (!f.compSel.value) { notify('error', 'Choose a wholesale competitor.'); return; }
-    body.competitor_id = numOrStr(f.compSel.value);
-  }
+  const body = { name, kind, url, add_new: f.addNewBox.checked };
+  if (f.userIn.value.trim()) { body.username = f.userIn.value.trim(); body.password = f.passIn.value; }
+  if (kind === 'wholesale' && f.compSel.value) body.competitor_id = numOrStr(f.compSel.value);
   f.submitBtn.disabled = true;
   f.submitBtn.replaceChildren(spinner(), ' Saving…');
   try {
@@ -4798,6 +4883,8 @@ async function submitFeed() {
     notify('ok', `Feed “${name}” saved. Check the column mapping, then press Pull now.`);
     f.nameIn.value = '';
     f.urlIn.value = '';
+    f.userIn.value = '';
+    f.passIn.value = '';
     f.addHost.hidden = true;
     f.addBtn.setAttribute('aria-expanded', 'false');
     f.addBtn.textContent = 'New feed';
