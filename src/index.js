@@ -305,7 +305,7 @@ async function ensureThrottle(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0)').run();
   throttleReady = true;
 }
-const hostOf = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return null; } };
+const throttleHost = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return null; } };
 
 // remember a site's robots.txt Crawl-delay so every later request waits that long
 async function setSiteGap(env, host, crawlDelaySec) {
@@ -317,7 +317,7 @@ async function setSiteGap(env, host, crawlDelaySec) {
 
 // wait for this host's next free slot (min gap minMs + 0-1.5s jitter, or its Crawl-delay if longer)
 async function paceHost(env, url, minMs = 2000) {
-  const host = hostOf(url);
+  const host = throttleHost(url);
   if (!host) return;
   await ensureThrottle(env);
   const now = Date.now();
@@ -332,7 +332,7 @@ async function paceHost(env, url, minMs = 2000) {
 
 // after an answer: a run of server errors slows the site, then pauses it; a good answer resets the count
 async function noteResponse(env, url, status) {
-  const host = hostOf(url);
+  const host = throttleHost(url);
   if (!host) return;
   await ensureThrottle(env);
   if (status >= 500 && status !== 503) {
@@ -430,7 +430,7 @@ function parseRobots(txt) {
 async function loadRobots(env, comp, base) {
   const recipe = comp.recipe ? JSON.parse(comp.recipe) : {};
   if (recipe.robots && Date.now() - Date.parse(recipe.robots.fetchedAt) < ROBOTS_TTL_MS) {
-    await setSiteGap(env, hostOf(base), recipe.robots.crawlDelay);
+    await setSiteGap(env, throttleHost(base), recipe.robots.crawlDelay);
     return recipe.robots;
   }
   let robots;
@@ -447,7 +447,7 @@ async function loadRobots(env, comp, base) {
   }
   robots = { fetchedAt: new Date().toISOString(), ...robots };
   recipe.robots = robots;
-  await setSiteGap(env, hostOf(base), robots.crawlDelay);
+  await setSiteGap(env, throttleHost(base), robots.crawlDelay);
   comp.recipe = JSON.stringify(recipe); // keep the in-memory row in step with the saved one
   await env.DB.prepare(`UPDATE ${siteTable(comp._table)} SET recipe = ? WHERE id = ?`).bind(comp.recipe, comp.id).run();
   return robots;
