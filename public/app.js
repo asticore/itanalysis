@@ -1113,8 +1113,10 @@ async function loadDashboard() {
 
 // search the saved manufacturers and pick one; the manufacturer's website comes with it, so no address is typed.
 // returns { node, get() } where get() is the picked manufacturer (or null)
-function manufacturerPicker(initialBrand, onChange) {
+function manufacturerPicker(initialBrand, onChange0) {
   let all = [], picked = null;
+  const api0 = {};
+  const onChange = m => { if (onChange0) onChange0(m); if (api0.onChange) api0.onChange(m); };
   const input = el('input', { type: 'search', placeholder: 'Search manufacturers…', 'aria-label': 'Search manufacturers', autocomplete: 'off' });
   const status = el('p', { class: 'small muted', role: 'status', text: 'Loading manufacturers…' });
   const results = el('div', { class: 'stack-form', role: 'listbox', 'aria-label': 'Manufacturers', style: 'max-height:14rem;overflow:auto;gap:.25rem' });
@@ -1149,7 +1151,7 @@ function manufacturerPicker(initialBrand, onChange) {
     const cur = initialBrand && all.find(m => m.brand.toLowerCase() === initialBrand.trim().toLowerCase());
     if (cur) choose(cur); else { status.textContent = 'Pick a manufacturer from the list.'; draw(); }
   }).catch(e => { status.textContent = `Could not load manufacturers: ${e.message}`; });
-  return { node: el('div', { class: 'stack-form' }, input, status, results), input, get: () => picked };
+  return Object.assign(api0, { node: el('div', { class: 'stack-form' }, input, status, results), input, get: () => picked });
 }
 
 // set the brand (manufacturer) on every product the table currently shows, picked from the saved manufacturers
@@ -4747,7 +4749,6 @@ function productDetails(id, product, data = {}) {
   });
 
   const nameIn = el('input', { type: 'text', name: 'name', value: product.name || '', 'aria-label': 'Name' });
-  const brandPick = manufacturerPicker(product.brand || '');
   const statusIn = el('select', { name: 'lifecycle', 'aria-label': 'Status' },
     el('option', { value: '', text: 'Normal (no status)' }),
     LIFECYCLES.map(([v, t]) => el('option', { value: v, text: t, selected: product.lifecycle === v })));
@@ -4763,7 +4764,6 @@ function productDetails(id, product, data = {}) {
           method: 'PUT',
           body: {
             name: nameIn.value.trim(),
-            brand: brandPick.get() ? brandPick.get().brand : (brandPick.input.value.trim() ? product.brand || '' : ''),
             description: descIn.value.trim(),
             lifecycle: statusIn.value,
           },
@@ -4777,10 +4777,29 @@ function productDetails(id, product, data = {}) {
     },
   },
   el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
-  el('label', { class: 'field' }, el('span', { text: 'Manufacturer (search and pick; clear the box to remove it)' }), brandPick.node),
   el('label', { class: 'field' }, el('span', { text: 'Status (set by hand; feeds never change it)' }), statusIn),
   el('label', { class: 'field' }, el('span', { text: 'Description' }), descIn),
   el('div', { class: 'actions' }, saveBtn));
+
+  // change manufacturer: always visible, search a saved one or type a new name, saves at once
+  const mfrPick = manufacturerPicker('');
+  const mfrBtn = el('button', { type: 'button', class: 'btn', disabled: true }, 'Change manufacturer');
+  mfrPick.onChange = m => { mfrBtn.disabled = !m || m.brand.toLowerCase() === (product.brand || '').trim().toLowerCase(); };
+  mfrBtn.addEventListener('click', async () => {
+    const m = mfrPick.get();
+    if (!m) return;
+    mfrBtn.disabled = true;
+    try {
+      await api('/api/products/retag', { method: 'POST', body: { ids: [Number(id)], brand: m.brand } });
+      notify('ok', `Manufacturer is now ${m.brand}.`);
+      render();
+    } catch (ex) { notify('error', ex.message, ex.details); mfrBtn.disabled = false; }
+  });
+  const mfrChange = el('div', { class: 'card-block' },
+    el('h2', { text: 'Manufacturer' }),
+    el('p', { class: 'small', text: `Currently ${product.brand ? product.brand : 'not set'}. Search the saved manufacturers and pick the right one, or type a new name to add it. No website address is needed.` }),
+    mfrPick.node,
+    el('div', { class: 'actions' }, mfrBtn));
 
   return el('section', { class: 'card-block' },
     el('div', { class: 'product-top' },
@@ -4795,6 +4814,7 @@ function productDetails(id, product, data = {}) {
           product.enriched_at ? `Details enriched ${fmtWhen(product.enriched_at)}` : 'Not enriched yet'),
         el('div', { class: 'actions' }, relookBtn))),
     categoryBlock(id, product, data),
+    mfrChange,
     manufacturerBlock(id, product, data),
     el('h2', { text: 'Specs' }),
     specs.length
