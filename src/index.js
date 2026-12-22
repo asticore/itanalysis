@@ -4508,13 +4508,45 @@ let lastSearchAt = 0;
 const userError = (msg) => Object.assign(new Error(msg), { userError: true });
 
 // engines to try in order for one button press
+// Keys saved in the app (Search APIs tab) win over Worker secrets. Any keyed engine is tried before keyless DuckDuckGo.
 function searchProviders(env) {
-  const out = ['duckduckgo'];
-  if (clean(env.BRAVE_SEARCH_KEY)) out.push('brave');
-  if (clean(env.GOOGLE_CSE_KEY) && clean(env.GOOGLE_CSE_CX)) out.push('google');
+  const out = [];
+  for (const id of Object.keys(SEARCH_APIS)) if (searchKey(env, id)) out.push(id);
+  out.push('duckduckgo');
   return out;
 }
-const PROVIDER_LABEL = { duckduckgo: 'DuckDuckGo', brave: 'Brave Search', google: 'Google Programmable Search' };
+
+const SEARCH_APIS = {
+  serper: { label: 'Serper (Google results)', signup: 'https://serper.dev', note: 'Real Google results, cheap, 2,500 free searches on signup.' },
+  tavily: { label: 'Tavily (AI search)', signup: 'https://tavily.com', note: 'Search API built for AI; 1,000 free searches a month.' },
+  exa: { label: 'Exa (AI search)', signup: 'https://exa.ai', note: 'Neural search; good at finding product pages by description.' },
+  perplexity: { label: 'Perplexity Search API', signup: 'https://www.perplexity.ai/settings/api', note: 'Ranked web results from Perplexity.' },
+  brave: { label: 'Brave Search', signup: 'https://brave.com/search/api/', note: 'Independent index, free monthly allowance.' },
+  google: { label: 'Google Programmable Search', signup: 'https://programmablesearch.google.com', note: 'Needs the API key and a search engine ID (cx).', cx: true },
+};
+const SEARCH_ENV = { brave: ['BRAVE_SEARCH_KEY'], google: ['GOOGLE_CSE_KEY', 'GOOGLE_CSE_CX'] };
+const PROVIDER_LABEL = { duckduckgo: 'DuckDuckGo', ...Object.fromEntries(Object.entries(SEARCH_APIS).map(([k, v]) => [k, v.label])) };
+
+// env with saved search keys merged in: env.__sk = { id: { key, cx } }
+async function withSearchKeys(env) {
+  const sk = {};
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS search_api_keys (provider TEXT PRIMARY KEY, api_key TEXT, cx TEXT, enabled INTEGER NOT NULL DEFAULT 1)').run();
+    const rows = await env.DB.prepare('SELECT provider, api_key, cx, enabled FROM search_api_keys').all();
+    for (const r of rows.results) if (SEARCH_APIS[r.provider] && r.enabled) sk[r.provider] = { key: clean(r.api_key), cx: clean(r.cx) };
+  } catch {}
+  for (const [id, [k, cx]] of Object.entries(SEARCH_ENV)) {
+    if (!sk[id] && clean(env[k]) && (!cx || clean(env[cx]))) sk[id] = { key: clean(env[k]), cx: cx ? clean(env[cx]) : null };
+  }
+  return Object.assign(Object.create(env), { __sk: sk });
+}
+function searchKey(env, id) {
+  const k = env.__sk?.[id];
+  if (k) return !!k.key && (!SEARCH_APIS[id].cx || !!k.cx);
+  // not hydrated: fall back to raw secrets
+  const e = SEARCH_ENV[id];
+  return !!e && e.every((n) => clean(env[n]));
+}
 
 const bareHost = (d) =>
   clean(d)?.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '').replace(/^www\./i, '').toLowerCase() || null;
@@ -4601,18 +4633,24 @@ async function webSearch(env, q, provider) {
   if (provider === 'duckduckgo') {
     raw = await ddgSearch(env, q);
   } else {
-    let url;
-    const headers = { accept: 'application/json' };
+    const sk = env.__sk?.[provider] || { key: clean(env[SEARCH_ENV[provider]?.[0]]), cx: clean(env[SEARCH_ENV[provider]?.[1]]) };
+    const q1 = encodeURIComponent(q);
+    let url, init = { headers: { accept: 'application/json' } };
     if (provider === 'brave') {
-      url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${SEARCH_RESULTS}`;
-      headers['x-subscription-token'] = env.BRAVE_SEARCH_KEY;
+      url = `https://api.search.brave.com/res/v1/web/search?q=${q1}&count=${SEARCH_RESULTS}`;
+      init.headers['x-subscription-token'] = sk.key;
+    } else if (provider === 'google') {
+      url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(sk.key)}&cx=${encodeURIComponent(sk.cx)}&num=${SEARCH_RESULTS}&q=${q1}`;
     } else {
-      url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(env.GOOGLE_CSE_KEY)}` +
-        `&cx=${encodeURIComponent(env.GOOGLE_CSE_CX)}&num=${SEARCH_RESULTS}&q=${encodeURIComponent(q)}`;
+      const post = (u, headers, body) => { url = u; init = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }; };
+      if (provider === 'serper') post('https://google.serper.dev/search', { 'x-api-key': sk.key }, { q, num: SEARCH_RESULTS });
+      else if (provider === 'tavily') post('https://api.tavily.com/search', { authorization: `Bearer ${sk.key}` }, { query: q, max_results: SEARCH_RESULTS });
+      else if (provider === 'exa') post('https://api.exa.ai/search', { 'x-api-key': sk.key }, { query: q, numResults: SEARCH_RESULTS, contents: { text: { maxCharacters: 300 } } });
+      else if (provider === 'perplexity') post('https://api.perplexity.ai/search', { authorization: `Bearer ${sk.key}` }, { query: q, max_results: SEARCH_RESULTS });
     }
     let r;
     try {
-      r = await fetch(url, { headers, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
+      r = await fetch(url, { ...init, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
     } catch {
       throw userError(`${PROVIDER_LABEL[provider]} did not answer. Try again in a minute.`);
     }
@@ -4620,9 +4658,15 @@ async function webSearch(env, q, provider) {
     if (r.status === 401 || r.status === 403) throw userError(`${PROVIDER_LABEL[provider]} refused the API key (HTTP ${r.status}). Check the secret.`);
     if (!r.ok) throw userError(`${PROVIDER_LABEL[provider]} error: HTTP ${r.status}.`);
     const data = await r.json().catch(() => ({}));
-    raw = provider === 'brave'
-      ? (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description }))
-      : (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet }));
+    const pick = {
+      brave: () => (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description })),
+      google: () => (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet })),
+      serper: () => (data.organic || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet })),
+      tavily: () => (data.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.content })),
+      exa: () => (data.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.text || x.summary })),
+      perplexity: () => (data.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.snippet })),
+    };
+    raw = pick[provider]();
   }
   return {
     provider,
@@ -4701,6 +4745,59 @@ async function enrichResults(env, t, p, results) {
   return results;
 }
 
+// --- AI / search API keys, saved in the app (never sent back to the browser, only masked) ---
+const maskKey = (k) => (k ? (k.length > 8 ? `${k.slice(0, 3)}…${k.slice(-4)}` : '••••') : null);
+
+async function searchApiList(env) {
+  const e = await withSearchKeys(env);
+  const rows = await env.DB.prepare('SELECT provider, api_key, cx, enabled FROM search_api_keys').all();
+  const saved = new Map(rows.results.map((r) => [r.provider, r]));
+  return json({
+    apis: Object.entries(SEARCH_APIS).map(([id, a]) => {
+      const r = saved.get(id);
+      return { id, label: a.label, signup: a.signup, note: a.note, needsCx: !!a.cx, saved: !!r, enabled: r ? !!r.enabled : null,
+        masked: r ? maskKey(r.api_key) : null, hasCx: !!r?.cx, fromSecret: !r && searchKey(e, id), active: !!e.__sk[id] };
+    }),
+    order: searchProviders(e),
+  });
+}
+
+async function searchApiSave(env, id, request) {
+  if (!SEARCH_APIS[id]) return json({ error: 'unknown search API' }, 404);
+  const b = (await request.json().catch(() => null)) || {};
+  await withSearchKeys(env);
+  const cur = await env.DB.prepare('SELECT api_key, cx FROM search_api_keys WHERE provider = ?').bind(id).first();
+  const key = clean(b.key)?.slice(0, 400) || cur?.api_key || null;
+  const cx = SEARCH_APIS[id].cx ? clean(b.cx)?.slice(0, 200) || cur?.cx || null : null;
+  if (!key) return json({ error: 'Paste the API key first.' }, 400);
+  if (/\s/.test(key)) return json({ error: 'An API key has no spaces. Check what was pasted.' }, 400);
+  if (SEARCH_APIS[id].cx && !cx) return json({ error: 'Google also needs the search engine ID (cx).' }, 400);
+  const enabled = b.enabled === false ? 0 : 1;
+  await env.DB.prepare('INSERT OR REPLACE INTO search_api_keys (provider, api_key, cx, enabled) VALUES (?, ?, ?, ?)').bind(id, key, cx, enabled).run();
+  return json({ ok: true });
+}
+
+async function searchApiDelete(env, id) {
+  if (!SEARCH_APIS[id]) return json({ error: 'unknown search API' }, 404);
+  await withSearchKeys(env);
+  await env.DB.prepare('DELETE FROM search_api_keys WHERE provider = ?').bind(id).run();
+  return json({ ok: true });
+}
+
+// one search with the saved key, only when the Test button is pressed
+async function searchApiTest(env, id) {
+  if (!SEARCH_APIS[id]) return json({ error: 'unknown search API' }, 404);
+  const e = await withSearchKeys(env);
+  if (!e.__sk[id]) return json({ error: 'No key saved (or it is switched off).' }, 400);
+  try {
+    const r = await webSearch(e, 'site:wikipedia.org espresso machine', id);
+    return json({ ok: r.results.length > 0, count: r.results.length, first: r.results[0]?.url || null });
+  } catch (err) {
+    if (!err.userError) throw err;
+    return json({ ok: false, error: err.message });
+  }
+}
+
 // POST /api/lookup/search { productId, target: 'web'|'manufacturer', siteId?, q? }
 // -> { provider, query, queries, links, results: [{ url, title, snippet, onSite, listing, idMatch, takenBy, current }] }
 async function lookupSearch(env, request) {
@@ -4711,6 +4808,7 @@ async function lookupSearch(env, request) {
   const queries = lookupQueries(p, t.host, t.name);
   const q = clean(b.q)?.slice(0, 300) || queries[0]?.q;
   if (!q) return json({ error: 'The product has no SKU, MPN, EAN or description to search for.' }, 400);
+  env = await withSearchKeys(env);
   const providers = searchProviders(env);
   const base = { provider: providers[0], providerLabel: PROVIDER_LABEL[providers[0]], query: q, queries, links: searchLinks(q), host: t.host };
   // suggest: only the ready-made queries and links, no search is made
@@ -5919,6 +6017,10 @@ export default {
       if ((m = path.match(/^\/api\/products\/(\d+)\/custom\/(\d+)$/)) && method === 'PUT') {
         return await setCustomValue(env, +m[1], +m[2], request);
       }
+      if (path === '/api/search-apis' && method === 'GET') return await searchApiList(env);
+      if ((m = path.match(/^\/api\/search-apis\/([a-z]+)$/)) && method === 'PUT') return await searchApiSave(env, m[1], request);
+      if ((m = path.match(/^\/api\/search-apis\/([a-z]+)$/)) && method === 'DELETE') return await searchApiDelete(env, m[1]);
+      if ((m = path.match(/^\/api\/search-apis\/([a-z]+)\/test$/)) && method === 'POST') return await searchApiTest(env, m[1]);
       if (path === '/api/lookup/search' && method === 'POST') return await lookupSearch(env, request);
       if (path === '/api/lookup/check' && method === 'POST') return await lookupCheck(env, request);
       if (path === '/api/categories' && method === 'GET') return await listCategories(env);
