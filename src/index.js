@@ -2795,10 +2795,15 @@ async function retagProducts(env, request) {
   }
   if (!ids.length) return json({ error: 'no products to retag' }, 400);
   if (ids.length > 5000) return json({ error: 'too many products at once (max 5000)' }, 400);
-  const known = await env.DB.prepare('SELECT brand FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first();
-  if (!known) return json({ error: `${brand} is not a saved manufacturer. Pick one from the manufacturers list.` }, 400);
-  const name = known.brand;
-  const createdMfr = false;
+  // keep the spelling of an existing manufacturer or brand; a new name creates a manufacturer without a website
+  const known = await env.DB.prepare('SELECT brand FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first()
+    || await env.DB.prepare('SELECT TRIM(brand) AS brand FROM products WHERE TRIM(brand) = ? COLLATE NOCASE LIMIT 1').bind(brand).first();
+  const name = known?.brand || brand;
+  let createdMfr = false;
+  if (!(await env.DB.prepare('SELECT id FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(name).first())) {
+    await env.DB.prepare('INSERT INTO manufacturers (brand, domain) VALUES (?, NULL)').bind(name).run();
+    createdMfr = true;
+  }
   for (let i = 0; i < ids.length; i += 50) {
     const part = ids.slice(i, i + 50);
     await env.DB.prepare(`UPDATE products SET brand = ? WHERE id IN (${part.map(() => '?').join(',')})`).bind(name, ...part).run();

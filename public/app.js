@@ -1105,22 +1105,31 @@ function manufacturerPicker(initialBrand, onChange) {
   const choose = m => {
     picked = m;
     input.value = m.brand;
-    status.textContent = m.domain ? `Selected ${m.brand} (${m.domain}).` : `Selected ${m.brand}. It has no website saved yet; add one on the References tab.`;
+    status.textContent = m.isNew ? `Selected ${m.brand} (new manufacturer, no website needed).` : m.domain ? `Selected ${m.brand} (${m.domain}).` : `Selected ${m.brand}. It has no website saved yet; add one on the References tab.`;
     draw();
     if (onChange) onChange(m);
   };
   function draw() {
     const q = input.value.trim().toLowerCase();
     const hits = all.filter(m => !q || m.brand.toLowerCase().includes(q) || (m.domain || '').toLowerCase().includes(q)).slice(0, 50);
+    const typed = input.value.trim();
+    if (typed && !all.some(m => m.brand.toLowerCase() === typed.toLowerCase())) hits.push({ id: 'new:' + typed, brand: typed, domain: '', isNew: true });
     results.replaceChildren(...(hits.length ? hits.map(m => el('button', {
       type: 'button', role: 'option', class: 'btn ghost', 'aria-selected': picked && picked.id === m.id ? 'true' : 'false',
       style: 'text-align:left;justify-content:flex-start',
       onclick: () => choose(m),
-    }, picked && picked.id === m.id ? '✓ ' : '', m.brand, m.domain ? ` · ${m.domain}` : ' · no website')) : [el('p', { class: 'small muted', text: all.length ? 'No manufacturer matches. Add it on the References tab first.' : 'No manufacturers saved yet. Add one on the References tab first.' })]));
+    }, picked && picked.id === m.id ? '✓ ' : '', m.isNew ? `Add “${m.brand}” as a new manufacturer` : m.brand, m.isNew ? '' : m.domain ? ` · ${m.domain}` : ' · no website saved')) : [el('p', { class: 'small muted', text: all.length ? 'Type a name to add a new manufacturer.' : 'Type a name to add a new manufacturer.' })]));
   }
   input.addEventListener('input', () => { if (picked && input.value.trim() !== picked.brand) { picked = null; if (onChange) onChange(null); status.textContent = 'Pick a manufacturer from the list.'; } draw(); });
   api('/api/manufacturers').then(r => {
-    all = r.manufacturers || [];
+    all = (r.manufacturers || []).slice();
+    // brands already on products but without a saved manufacturer (e.g. ASUS, Gigabyte) are offered too
+    const have = new Set(all.map(m => m.brand.toLowerCase()));
+    for (const b of (state.dash.brands?.brands || [])) {
+      const n = (b.brand || '').trim();
+      if (n && !have.has(n.toLowerCase())) { have.add(n.toLowerCase()); all.push({ id: 'brand:' + n, brand: n, domain: '' }); }
+    }
+    all.sort((a, b) => a.brand.localeCompare(b.brand));
     const cur = initialBrand && all.find(m => m.brand.toLowerCase() === initialBrand.trim().toLowerCase());
     if (cur) choose(cur); else { status.textContent = 'Pick a manufacturer from the list.'; draw(); }
   }).catch(e => { status.textContent = `Could not load manufacturers: ${e.message}`; });
@@ -1149,7 +1158,7 @@ async function openRetagModal() {
       } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
     },
   },
-  el('p', { class: 'small', text: `Sets the manufacturer on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). Search and pick one; its website is used automatically. Pages found automatically on the old brand’s site are cleared; pages you set by hand are kept.` }),
+  el('p', { class: 'small', text: `Sets the manufacturer on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). Search and pick one, or type a new name to add it; no website address is needed. Pages found automatically on the old brand’s site are cleared; pages you set by hand are kept.` }),
   picker.node,
   el('div', { class: 'actions' }, btn));
   openRefModal('Retag products', form);
