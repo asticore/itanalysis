@@ -224,7 +224,7 @@ const parseSpecs = (s) => {
     return null;
   }
 };
-const productRow = (p) => ({ ...p, specs: parseSpecs(p.specs) });
+const productRow = (p) => ({ ...p, specs: parseSpecs(p.specs), extras: parseSpecs(p.extras) });
 
 async function productDetail(env, id, url) {
   await ensureLifecycle(env);
@@ -2855,6 +2855,7 @@ async function ensureLifecycle(env) {
   if (lifecycleReady) return;
   const pc = (await env.DB.prepare('PRAGMA table_info(products)').all()).results.map((c) => c.name);
   if (!pc.includes('lifecycle')) await env.DB.prepare('ALTER TABLE products ADD COLUMN lifecycle TEXT').run();
+  if (!pc.includes('extras')) await env.DB.prepare('ALTER TABLE products ADD COLUMN extras TEXT').run();
   lifecycleReady = true;
 }
 const lifecycleOf = (v) => (LIFECYCLES.includes(v) ? v : null);
@@ -4173,6 +4174,132 @@ async function manufacturerLookup(env, productId, request) {
   await env.DB.batch(stmts);
   const updated = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(p.id).first();
   return json({ ok: true, url: page.url, via, filled, learned: !!learned, product: productRow(updated) });
+}
+
+// ---------- extra product data: manuals, datasheets, features, key facts (one saved page, one press) ----------
+const DOC_WORDS = /manual|data ?sheet|spec(?:ification)? ?sheet|user ?guide|quick ?(?:start|guide)|install|setup guide|warranty|brochure|white ?paper|driver|firmware|software|download|release notes|safety|compliance|certificate|energy label|\bguide\b|\bpdf\b/i;
+const docKind = (t) => {
+  if (/warranty/i.test(t)) return 'warranty';
+  if (/data ?sheet|spec(?:ification)? ?sheet/i.test(t)) return 'datasheet';
+  if (/quick ?(?:start|guide)|install|setup guide/i.test(t)) return 'quick start';
+  if (/manual|user ?guide|\bguide\b/i.test(t)) return 'manual';
+  if (/driver|firmware|software|release notes/i.test(t)) return 'software';
+  if (/brochure|white ?paper/i.test(t)) return 'brochure';
+  if (/safety|compliance|certificate|energy label/i.test(t)) return 'compliance';
+  return 'document';
+};
+
+function extrasFromHtml(html, pageUrl) {
+  const text = (h) => h.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
+  const docs = new Map();
+  for (const m of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const href = m[1].match(/\bhref=["']([^"']+)["']/i)?.[1];
+    if (!href || /^(#|mailto:|tel:|javascript:)/i.test(href)) continue;
+    const url = abs(href.replace(/&amp;/g, '&'), pageUrl);
+    if (!url || !/^https?:/i.test(url)) continue;
+    const title = text(m[2]).slice(0, 120) || m[1].match(/\b(?:title|aria-label)=["']([^"']+)["']/i)?.[1] || '';
+    const isPdf = /\.pdf(?:$|[?#])/i.test(url);
+    const hay = `${title} ${url.split('?')[0].split('/').pop()}`;
+    // a PDF always counts; anything else needs a document-like label and a download-like address
+    if (!isPdf && !(DOC_WORDS.test(title) && /download|manual|datasheet|support|document|resource|\.(docx?|zip)(?:$|[?#])/i.test(url))) continue;
+    if (docs.has(url) || docs.size >= 40) continue;
+    const file = decodeURIComponent(url.split('?')[0].split('/').pop() || '').replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' ');
+    docs.set(url, { title: title || file || url, url, kind: docKind(hay) });
+  }
+  // bullet lists inside a "features" / "highlights" block
+  const features = [];
+  for (const open of html.matchAll(/<[a-z][^>]*\b(?:class|id)=["'][^"']*(?:feature|highlight|key-?points?|benefit)[^"']*["'][^>]*>/gi)) {
+    for (const li of html.slice(open.index, open.index + 8000).matchAll(/<li[^>]*>([\s\S]*?)<\/li>/gi)) {
+      const t = text(li[1]);
+      if (t.length >= 6 && t.length <= 240 && !features.includes(t)) features.push(t);
+      if (features.length >= 20) break;
+    }
+    if (features.length >= 20) break;
+  }
+  // key facts from the JSON-LD Product (weight, size, colour, model, warranty, origin ...)
+  const facts = {};
+  const val = (v) => {
+    if (v == null) return null;
+    if (typeof v === 'string' || typeof v === 'number') return clean(v);
+    if (Array.isArray(v)) return v.map(val).filter(Boolean).join(', ') || null;
+    if (typeof v === 'object') {
+      if (v.value != null) return clean(`${val(v.value)} ${val(v.unitText || v.unitCode) || ''}`);
+      if (v.name) return val(v.name);
+      if (v.durationOfWarranty) return val(v.durationOfWarranty);
+    }
+    return null;
+  };
+  const images = [];
+  for (const m of html.matchAll(/<script[^>]+application\/ld\+json[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const walk = (o) => {
+        if (!o || typeof o !== 'object') return;
+        if (Array.isArray(o)) return o.forEach(walk);
+        if (/Product/i.test([].concat(o['@type'] || []).join(' '))) {
+          for (const k of ['weight', 'width', 'height', 'depth', 'color', 'material', 'model', 'category', 'countryOfOrigin', 'warranty', 'releaseDate', 'productID', 'pattern', 'size']) {
+            const v = val(o[k]);
+            if (v && !facts[k]) facts[k] = v.slice(0, 160);
+          }
+          for (const im of [].concat(o.image || [])) { const u = abs(firstUrl(im), pageUrl); if (u && !images.includes(u) && images.length < 8) images.push(u); }
+        }
+        Object.values(o).forEach(walk);
+      };
+      walk(JSON.parse(m[1]));
+    } catch {}
+  }
+  return { documents: [...docs.values()], features, facts, images };
+}
+
+// POST /api/products/:id/extras { url? } reads ONE page (the saved manufacturer page, else the page last used for details)
+// and stores manuals / datasheets / features / key facts. Existing specs are never overwritten. Button only, one fetch.
+async function pullExtras(env, id, request) {
+  await ensureLifecycle(env);
+  await ensureExtraTables(env);
+  const b = (await request.json().catch(() => null)) || {};
+  const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  if (!p) return json({ error: 'not found' }, 404);
+  const saved = await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE product_id = ?').bind(id).first();
+  const target = clean(b.url) || saved?.url || clean(p.source_url);
+  if (!target || !/^https?:\/\//i.test(target)) {
+    return json({ error: 'No product page saved yet. Search the manufacturer site above or save its page link first.' }, 400);
+  }
+  if (isListingUrl(target)) return json({ error: 'That is a listing page, not a product page.' }, 400);
+  // paced + robots-aware fetch through the owner of the page: the brand's manufacturer or a competitor on that host
+  const host = (() => { try { return new URL(target).host; } catch { return ''; } })();
+  let owner = await manufacturerFor(env, clean(p.brand));
+  if (owner) owner._table = 'manufacturers';
+  if (!owner || !clean(owner.domain) || !sameSite(target, baseOf(owner))) {
+    const comps = (await env.DB.prepare(`SELECT * FROM competitors WHERE ${WEB_WITH_DOMAIN}`).all()).results;
+    owner = comps.find((c) => sameSite(target, baseOf(c))) || null;
+  }
+  if (!owner) return json({ error: `${host} is not a saved manufacturer or competitor site. Add it under References first so requests are paced and back-off is honoured.` }, 400);
+  const paused = activeBlock(owner);
+  if (paused) return json({ error: `${host} is paused until ${paused} (it asked us to back off).`, blocked: true, until: paused }, 409);
+  const fetchPage = await fetcherFor(env, owner);
+  const html = fetchPage ? await fetchPage(target) : null;
+  if (!html) {
+    const until = fetchPage?.blockedUntil;
+    return json({ error: until ? `${host} asked us to back off; paused until ${until}.` : `Could not read ${target}.`, blocked: !!until, until }, until ? 409 : 404);
+  }
+  const landed = fetchPage.lastUrl || target;
+  const ex = extrasFromHtml(html, landed);
+  const old = parseSpecs(p.extras) || {};
+  // newest documents first, earlier ones kept (a hand-collected link is never dropped)
+  const seen = new Set(), documents = [];
+  for (const d of [...ex.documents, ...(old.documents || [])]) if (!seen.has(d.url)) { seen.add(d.url); documents.push(d); }
+  const extras = { documents: documents.slice(0, 60), features: ex.features.length ? ex.features : old.features || [], images: ex.images.length ? ex.images : old.images || [], page: landed, pulled_at: new Date().toISOString() };
+  // key facts go into specs only where the spec is blank
+  const specs = parseSpecs(p.specs) || {};
+  const label = { weight: 'Weight', width: 'Width', height: 'Height', depth: 'Depth', color: 'Colour', material: 'Material', model: 'Model', category: 'Category', countryOfOrigin: 'Country of origin', warranty: 'Warranty', releaseDate: 'Release date', productID: 'Product ID', pattern: 'Pattern', size: 'Size' };
+  const addedSpecs = [];
+  for (const [k, v] of Object.entries(ex.facts)) {
+    const key = label[k] || k;
+    if (!Object.keys(specs).some((s) => s.toLowerCase() === key.toLowerCase())) { specs[key] = v; addedSpecs.push(key); }
+  }
+  await env.DB.prepare('UPDATE products SET extras = ?, specs = ? WHERE id = ?')
+    .bind(JSON.stringify(extras), Object.keys(specs).length ? JSON.stringify(specs) : null, id).run();
+  const row = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
+  return json({ ok: true, url: landed, documents: extras.documents.length, newDocuments: ex.documents.filter((d) => !(old.documents || []).some((o) => o.url === d.url)).length, features: extras.features.length, addedSpecs, product: productRow(row) });
 }
 
 // ---------- match a brand's products to its manufacturer pages (stored sitemap pages only, nothing is fetched) ----------
@@ -5785,6 +5912,7 @@ export default {
       if (path === '/api/manufacturers' && method === 'POST') return await createManufacturer(env, request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'PUT') return await updateManufacturer(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)$/)) && method === 'DELETE') return await deleteManufacturer(env, +m[1]);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/extras$/)) && method === 'POST') return await pullExtras(env, +m[1], request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/enrich$/)) && method === 'POST') {
         if (!(await env.DB.prepare('SELECT id FROM products WHERE id = ?').bind(+m[1]).first())) {
           return json({ error: 'not found' }, 404);

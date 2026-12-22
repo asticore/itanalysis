@@ -4726,6 +4726,42 @@ function specValue(v) {
   return String(v);
 }
 
+function extrasBlock(id, product) {
+  const ex = product.extras && typeof product.extras === 'object' ? product.extras : null;
+  const btn = el('button', { type: 'button', class: 'btn' }, ex ? 'Pull again' : 'Pull manuals & more');
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    btn.replaceChildren(spinner(), ' Reading page…');
+    try {
+      const r = await api(`/api/products/${encodeURIComponent(id)}/extras`, { method: 'POST', body: {} });
+      notify('ok', `Read ${hostOf(r.url)}: ${r.documents} document${r.documents === 1 ? '' : 's'} (${r.newDocuments} new), ${r.features} feature${r.features === 1 ? '' : 's'}${r.addedSpecs.length ? `, added specs: ${r.addedSpecs.join(', ')}` : ''}.`);
+      render();
+    } catch (e) {
+      notify('error', e.message, e.details);
+      btn.disabled = false;
+      btn.textContent = ex ? 'Pull again' : 'Pull manuals & more';
+    }
+  });
+  const docs = ex && Array.isArray(ex.documents) ? ex.documents : [];
+  const feats = ex && Array.isArray(ex.features) ? ex.features : [];
+  return el('div', { class: 'mfr-box' },
+    el('h2', { text: 'Manuals, documents and key info' }),
+    el('p', { class: 'muted small', text: ex
+      ? `Read from ${hostOf(ex.page) || 'the product page'} ${fmtWhen(ex.pulled_at)}.`
+      : 'Reads the one saved manufacturer page for manuals, datasheets, feature lists and key facts. Nothing is fetched until you press the button.' }),
+    docs.length
+      ? el('ul', { class: 'doc-list' }, docs.map(d => {
+          const u = safeUrl(d.url);
+          return el('li', {}, el('span', { class: 'chip', text: d.kind || 'document' }), ' ',
+            u ? el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: d.title || u }) : (d.title || ''));
+        }))
+      : (ex ? el('p', { class: 'muted small', text: 'No manuals or documents found on that page.' }) : null),
+    feats.length
+      ? el('div', {}, el('h3', { text: 'Features' }), el('ul', {}, feats.map(f => el('li', { text: f }))))
+      : null,
+    el('div', { class: 'actions' }, btn));
+}
+
 function productDetails(id, product, data = {}) {
   const img = safeUrl(product.image);
   const src = safeUrl(product.source_url);
@@ -4796,6 +4832,7 @@ function productDetails(id, product, data = {}) {
         el('div', { class: 'actions' }, relookBtn))),
     categoryBlock(id, product, data),
     manufacturerBlock(id, product, data),
+    extrasBlock(id, product),
     el('h2', { text: 'Specs' }),
     specs.length
       ? el('div', { class: 'table-wrap' },
