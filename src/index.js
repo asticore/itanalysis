@@ -1998,6 +1998,97 @@ function parsePriceSelector(text) {
   return null;
 }
 
+
+// --- sitemap suggestions: where a site's sitemap might be, to pick from, edit or add by hand (no requests) ---
+// GET returns candidates (robots.txt lines, what the recipe found, then usual locations), the saved list and a
+// short note. POST saves the chosen addresses as the site's own sitemap list (kept by Re-map and Work out recipe).
+// POST .../sitemap/test opens one address (paced, robots.txt respected) and says what it holds.
+const sameSiteUrl = (base, text) => {
+  try {
+    const u = new URL(/^https?:\/\//i.test(text) ? text : new URL(text.startsWith('/') ? text : `/${text}`, base).href);
+    const b = new URL(base);
+    const bare = (h) => h.replace(/^www\./, '');
+    return bare(u.host) === bare(b.host) || bare(u.host).endsWith('.' + bare(b.host)) ? u.href : null;
+  } catch { return null; }
+};
+
+async function sitemapSuggestions(env, table, id) {
+  const t = siteTable(table);
+  const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  if (!clean(row.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const base = baseOf(row);
+  const recipe = (() => { try { return JSON.parse(row.recipe || '{}'); } catch { return {}; } })();
+  const manual = (recipe.manual || []).includes('sitemapRoots');
+  const saved = Array.isArray(recipe.sitemapRoots) ? recipe.sitemapRoots : [];
+  const out = [];
+  const add = (url, source) => { const u = url && sameSiteUrl(base, url); if (u && !out.some((o) => o.url === u)) out.push({ url: u, source }); };
+  for (const u of saved) add(u, manual ? 'Saved by you' : 'Found earlier');
+  for (const u of recipe.structure?.robots?.sitemaps || []) add(u, 'Listed in robots.txt');
+  if (recipe.structure?.sitemap?.url) add(recipe.structure.sitemap.url, 'Found by Work out recipe');
+  for (const p of SITEMAP_GUESSES) add(`${base}${p}`, 'Usual location (not checked)');
+  const analysed = !!recipe.structure;
+  return json({
+    site: row.name || row.brand, base, manual, saved, candidates: out, analysed,
+    note: !analysed ? 'This site has not been analysed yet, so these are only usual locations.'
+      : recipe.structure?.sitemap ? 'A sitemap was found.' : 'No sitemap was found automatically. Pick likely addresses below, or type your own.',
+  });
+}
+
+async function saveSitemapRoots(env, table, id, request) {
+  const t = siteTable(table);
+  const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  if (!clean(row.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const b = await request.json().catch(() => ({}));
+  const base = baseOf(row);
+  const input = Array.isArray(b.roots) ? b.roots : [];
+  const roots = [];
+  for (const x of input.slice(0, 20)) {
+    const text = clean(x);
+    if (!text) continue;
+    const u = sameSiteUrl(base, text);
+    if (!u) return json({ error: `${text} is not on ${new URL(base).host}.` }, 400);
+    if (!roots.includes(u)) roots.push(u);
+  }
+  const recipe = (() => { try { return JSON.parse(row.recipe || '{}'); } catch { return {}; } })();
+  const manual = new Set(recipe.manual || []);
+  if (roots.length) { recipe.sitemapRoots = roots.slice(0, 5); recipe.sitemaps = roots; manual.add('sitemapRoots'); manual.add('sitemaps'); }
+  else if (manual.has('sitemapRoots')) { delete recipe.sitemapRoots; delete recipe.sitemaps; manual.delete('sitemapRoots'); manual.delete('sitemaps'); }
+  recipe.manual = [...manual];
+  // old half-read queue belongs to the old addresses
+  await ensureSitemapProgress(env);
+  await env.DB.prepare('DELETE FROM sitemap_progress WHERE site_table = ? AND site_id = ?').bind(t, id).run();
+  await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
+  return json({ ok: true, saved: roots });
+}
+
+async function testSitemapRoot(env, table, id, request) {
+  const t = siteTable(table);
+  const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!row) return json({ error: 'not found' }, 404);
+  if (!clean(row.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const until = activeBlock(row);
+  if (until) return json({ blocked: true, until });
+  const b = await request.json().catch(() => ({}));
+  const base = baseOf(row);
+  const url = sameSiteUrl(base, clean(b.url) || '');
+  if (!url) return json({ error: `Address must be on ${new URL(base).host}.` }, 400);
+  row._table = t;
+  try {
+    const robots = await loadRobots(env, row, base);
+    if (!allowed(robots, url)) return json({ ok: false, detail: 'robots.txt does not allow this address.' });
+    const xml = await fetchXml(env, url);
+    const locs = sitemapLocs(xml);
+    if (!locs.length) return json({ ok: false, detail: 'Opened, but no page addresses in it.' });
+    const kids = locs.filter(isChildSitemap).length;
+    return json({ ok: true, urls: locs.length, index: kids > 0, detail: kids ? `Sitemap list with ${kids} sitemaps.` : `${locs.length.toLocaleString()} page addresses.` });
+  } catch (e) {
+    if (e.blocked) return json({ blocked: true, until: await saveBlock(env, id, e, t) });
+    return json({ ok: false, detail: String(e.message || e) });
+  }
+}
+
 async function remapSite(env, table, id, body) {
   const t = siteTable(table);
   const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
@@ -3344,6 +3435,7 @@ const mfrOut = (m) => {
     blockedUntil: activeBlock(m),
     discovered: recipe.discovered || null,
     structure: recipe.structure || null,
+    sitemapRoots: recipe.sitemapRoots || null, sitemapsManual: (recipe.manual || []).includes('sitemapRoots'),
     indexedAt: recipe.indexedAt || null, pageCount: recipe.pageCount ?? null, sitemapIndex: recipe.sitemapIndex || null,
     listsProducts: recipe.listsProducts ?? null, listsProductsNote: recipe.listsProductsNote || null,
   };
@@ -5719,6 +5811,9 @@ export default {
         return json(await refreshPrices(env, +m[1], b.limit));
       }
       if ((m = path.match(/^\/api\/sites\/(\d+)\/unblock$/)) && method === 'POST') return await unblock(env, +m[1]);
+      if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap-suggestions$/)) && method === 'GET') return await sitemapSuggestions(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2]);
+      if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap$/)) && method === 'POST') return await saveSitemapRoots(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
+      if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap\/test$/)) && method === 'POST') return await testSitemapRoot(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'competitors', +m[1], await request.json().catch(() => ({})));
