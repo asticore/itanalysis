@@ -1871,7 +1871,8 @@ async function analyzeSite(env, table, id) {
     const pace = throttle(robots, true);
     const fetchOk = async (url, xml = false) => {
       if (fetches >= ANALYZE_MAX_FETCHES) return null;
-      if (!allowed(robots, url)) { notes.push(`robots.txt disallows ${new URL(url).pathname}; not opened.`); return null; }
+      // sitemaps are published for crawlers to read, so robots.txt rules do not hold them back (pacing and back-off still apply)
+      if (!xml && !allowed(robots, url)) { notes.push(`robots.txt disallows ${new URL(url).pathname}; not opened.`); return null; }
       fetches++;
       await pace();
       try {
@@ -2080,7 +2081,6 @@ async function testSitemapRoot(env, table, id, request) {
   row._table = t;
   try {
     const robots = await loadRobots(env, row, base);
-    if (!allowed(robots, url)) return json({ ok: false, detail: 'robots.txt does not allow this address.' });
     const xml = await fetchXml(env, url);
     const locs = sitemapLocs(xml);
     if (!locs.length) return json({ ok: false, detail: 'Opened, but no page addresses in it.' });
@@ -2149,7 +2149,7 @@ async function remapSite(env, table, id, body) {
     s.robots = { found: true, crawlDelay: robots.crawlDelay, disallowRules: robots.disallow.length };
     const fetchPage = async (url, xml = false) => {
       if (fetches >= REMAP_MAX_FETCHES) return { skipped: 'fetch limit reached' };
-      if (!allowed(robots, url)) return { skipped: `robots.txt disallows ${new URL(url).pathname}` };
+      if (!xml && !allowed(robots, url)) return { skipped: `robots.txt disallows ${new URL(url).pathname}` };
       fetches++;
       await pace();
       try {
