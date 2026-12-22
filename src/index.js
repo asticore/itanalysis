@@ -91,6 +91,7 @@ async function upload(env, body) {
 const DASH_MAX = 20000;
 
 async function dashboard(env, url) {
+  await ensureLifecycle(env);
   const day = url.searchParams.get('day') || feedDay(env);
   const q = url.searchParams.get('q');
   const like = q ? `%${q}%` : null;
@@ -102,7 +103,7 @@ async function dashboard(env, url) {
   const added = url.searchParams.get('added') === '1';
   const prods = await env.DB
     .prepare(
-      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, p.specs, p.added_via, o.price AS own
+      `SELECT p.id, p.ean, p.mpn, p.sku, p.name, p.brand, p.image, p.description, p.specs, p.added_via, p.lifecycle, o.price AS own
        FROM products p ${all || added ? 'LEFT' : ''} JOIN own_prices o ON o.product_id = p.id AND o.day = ?1
        WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2)
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
@@ -226,6 +227,7 @@ const parseSpecs = (s) => {
 const productRow = (p) => ({ ...p, specs: parseSpecs(p.specs) });
 
 async function productDetail(env, id, url) {
+  await ensureLifecycle(env);
   const day = url.searchParams.get('day') || feedDay(env);
   const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
   if (!p) return json({ error: 'not found' }, 404);
@@ -2841,7 +2843,35 @@ async function setManufacturerPage(env, id, request, del) {
   return json({ ok: true, url: u.href });
 }
 
+// product status set by hand (never touched by feeds or sites): null = normal, else one of LIFECYCLES
+const LIFECYCLES = ['made_to_order', 'end_of_life', 'discontinued', 'coming_soon', 'special_order'];
+let lifecycleReady = false;
+async function ensureLifecycle(env) {
+  if (lifecycleReady) return;
+  const pc = (await env.DB.prepare('PRAGMA table_info(products)').all()).results.map((c) => c.name);
+  if (!pc.includes('lifecycle')) await env.DB.prepare('ALTER TABLE products ADD COLUMN lifecycle TEXT').run();
+  lifecycleReady = true;
+}
+const lifecycleOf = (v) => (LIFECYCLES.includes(v) ? v : null);
+
+// POST /api/products/lifecycle { ids: [..], status: '' | made_to_order | end_of_life | ... } sets the status by hand
+async function setLifecycle(env, request) {
+  await ensureLifecycle(env);
+  const b = (await request.json().catch(() => null)) || {};
+  const status = clean(b.status) ? lifecycleOf(b.status) : null;
+  if (clean(b.status) && !status) return json({ error: 'unknown status' }, 400);
+  const ids = Array.isArray(b.ids) ? b.ids.map(Number).filter(Number.isInteger) : [];
+  if (!ids.length) return json({ error: 'no products' }, 400);
+  if (ids.length > 5000) return json({ error: 'too many products at once (max 5000)' }, 400);
+  for (let i = 0; i < ids.length; i += 50) {
+    const part = ids.slice(i, i + 50);
+    await env.DB.prepare(`UPDATE products SET lifecycle = ? WHERE id IN (${part.map(() => '?').join(',')})`).bind(status, ...part).run();
+  }
+  return json({ ok: true, status, updated: ids.length });
+}
+
 async function updateProduct(env, id, request) {
+  await ensureLifecycle(env);
   const b = await request.json().catch(() => ({}));
   const specs = b.specs && typeof b.specs === 'object' && !Array.isArray(b.specs) ? JSON.stringify(b.specs) : null;
   const r = await env.DB
@@ -2852,6 +2882,9 @@ async function updateProduct(env, id, request) {
     .bind(clean(b.name), clean(b.brand), clean(b.description), specs, id)
     .run();
   if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  if (typeof b.lifecycle === 'string') {
+    await env.DB.prepare('UPDATE products SET lifecycle = ? WHERE id = ?').bind(lifecycleOf(b.lifecycle), id).run();
+  }
   if (clean(b.brand)) await afterRetag(env, [id]);
   const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
   return json({ ok: true, product: productRow(p) });
@@ -5690,6 +5723,7 @@ export default {
       if (path === '/api/brands' && method === 'GET') return await brands(env);
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
+      if (path === '/api/products/lifecycle' && method === 'POST') return await setLifecycle(env, request);
       if (path === '/api/products/retag' && method === 'POST') return await retagProducts(env, request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/manufacturer-page$/)) && (method === 'PUT' || method === 'DELETE')) {
         return await setManufacturerPage(env, +m[1], request, method === 'DELETE');

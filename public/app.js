@@ -162,7 +162,19 @@ function notify(kind, text, details) {
    ========================================================================== */
 
 // dashboard filters applied in the browser to the loaded products ('' = any)
+const LIFECYCLES = [
+  ['made_to_order', 'Made to order'],
+  ['special_order', 'Special order'],
+  ['end_of_life', 'End of life'],
+  ['discontinued', 'Discontinued'],
+  ['coming_soon', 'Coming soon'],
+];
+const lifecycleLabel = v => (LIFECYCLES.find(l => l[0] === v) || [])[1] || '';
+const lifecycleChip = p => p.lifecycle && lifecycleLabel(p.lifecycle)
+  ? el('span', { class: 'chip small', title: 'Product status (set by hand)', text: lifecycleLabel(p.lifecycle) }) : null;
+
 const EMPTY_FILTERS = {
+  status: '',     // '' | none | <lifecycle>   product status set by hand
   undercut: '',   // '' | either | web | wholesale | none
   type: '',       // product type word from the description, or '(none)'
   web: '',        // '' | yes | no   website price today
@@ -354,6 +366,7 @@ const DASH_COLS = [
         el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
         el('span', { class: 'sku-desc', text: p.name || '' })),
       p.added_via ? el('span', { class: 'chip small', title: 'Added to the list by ' + p.added_via, text: 'new · ' + p.added_via }) : null,
+      lifecycleChip(p),
       p.brand ? el('button', {
         type: 'button',
         class: 'linkish muted small',
@@ -788,6 +801,7 @@ function viewDashboard() {
       el('h1', { text: 'Dashboard' }),
       el('div', { class: 'actions' },
         el('button', { type: 'button', class: 'btn ghost', onclick: () => openRetagModal() }, 'Retag shown products'),
+        el('button', { type: 'button', class: 'btn ghost', onclick: () => openStatusModal() }, 'Set status on shown products'),
         el('button', { type: 'button', class: 'btn', onclick: () => openAddProduct() }, '+ Add product'))),
     el('div', { class: 'toolbar' },
       el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
@@ -898,6 +912,7 @@ function passesFilters(p) {
   if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
   if (f.mfr === 'nosite' && p.mfrSite) return false;
   if (!yn(f.added, !!p.added_via)) return false;
+  if (f.status === 'none' ? !!p.lifecycle : f.status && p.lifecycle !== f.status) return false;
   if (f.sitepage === 'any') { if ((state.dash.sites || []).every(x => p.sitePages?.[x.id])) return false; }
   else if (f.sitepage && p.sitePages?.[f.sitepage]) return false;
   for (const a of state.dash.attrFilters) {
@@ -969,6 +984,7 @@ function paintFilters() {
       select('pages', `Pages indexed (${sites} site${sites === 1 ? '' : 's'})`, [['', 'Any'], ['none', 'None'], ['some', 'Some sites'], ['all', 'Every site']]),
       select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
       select('added', 'Added from a feed or site', any),
+      select('status', 'Product status', [['', 'Any'], ['none', 'Normal (no status)'], ...LIFECYCLES]),
       select('sitepage', 'Missing website page', [['', 'Any'], ['any', 'Missing on any site'], ...(s.sites || []).map(x => [String(x.id), `Missing on ${x.name}`])]),
       n ? el('button', {
         type: 'button', class: 'btn ghost small clear-filters',
@@ -1154,6 +1170,33 @@ async function openRetagModal() {
   el('div', { class: 'actions' }, btn));
   openRefModal('Retag products', form);
   picker.input.focus();
+}
+
+// set (or clear) the product status on every product the table shows
+function openStatusModal() {
+  const rows = visibleProducts();
+  if (!rows.length) { notify('error', 'No products shown.'); return; }
+  const sel = el('select', { 'aria-label': 'Product status' },
+    el('option', { value: '', text: 'Normal (clear status)' }),
+    LIFECYCLES.map(([v, t]) => el('option', { value: v, text: t })));
+  const btn = el('button', { type: 'submit', class: 'btn' }, `Set on ${rows.length} product${rows.length === 1 ? '' : 's'}`);
+  const form = el('form', {
+    class: 'stack-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      btn.disabled = true;
+      try {
+        const r = await api('/api/products/lifecycle', { method: 'POST', body: { ids: rows.map(p => p.id), status: sel.value } });
+        closeRefModal();
+        notify('ok', `${r.updated} product${r.updated === 1 ? '' : 's'} set to ${sel.value ? lifecycleLabel(sel.value) : 'normal'}.`);
+        loadDashboard();
+      } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
+    },
+  },
+  el('p', { class: 'small', text: `Sets the status on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). Status is only ever changed by you; feeds and sites never touch it.` }),
+  el('label', { class: 'field' }, el('span', { text: 'Status' }), sel),
+  el('div', { class: 'actions' }, btn));
+  openRefModal('Set product status', form);
 }
 
 async function loadBrands() {
@@ -4696,6 +4739,9 @@ function productDetails(id, product, data = {}) {
 
   const nameIn = el('input', { type: 'text', name: 'name', value: product.name || '', 'aria-label': 'Name' });
   const brandPick = manufacturerPicker(product.brand || '');
+  const statusIn = el('select', { name: 'lifecycle', 'aria-label': 'Status' },
+    el('option', { value: '', text: 'Normal (no status)' }),
+    LIFECYCLES.map(([v, t]) => el('option', { value: v, text: t, selected: product.lifecycle === v })));
   const descIn = el('textarea', { rows: 5, name: 'description', 'aria-label': 'Description', text: product.description || '' });
   const saveBtn = el('button', { type: 'submit', class: 'btn' }, 'Save details');
   const editForm = el('form', {
@@ -4710,6 +4756,7 @@ function productDetails(id, product, data = {}) {
             name: nameIn.value.trim(),
             brand: brandPick.get() ? brandPick.get().brand : (brandPick.input.value.trim() ? product.brand || '' : ''),
             description: descIn.value.trim(),
+            lifecycle: statusIn.value,
           },
         });
         notify('ok', 'Saved.');
@@ -4722,6 +4769,7 @@ function productDetails(id, product, data = {}) {
   },
   el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
   el('label', { class: 'field' }, el('span', { text: 'Manufacturer (search and pick; clear the box to remove it)' }), brandPick.node),
+  el('label', { class: 'field' }, el('span', { text: 'Status (set by hand; feeds never change it)' }), statusIn),
   el('label', { class: 'field' }, el('span', { text: 'Description' }), descIn),
   el('div', { class: 'actions' }, saveBtn));
 
@@ -4729,6 +4777,7 @@ function productDetails(id, product, data = {}) {
     el('div', { class: 'product-top' },
       img ? el('img', { class: 'product-img', src: img, alt: product.name || 'Product image', loading: 'lazy' }) : null,
       el('div', { class: 'product-desc' },
+        lifecycleChip(product) ? el('p', {}, lifecycleChip(product)) : null,
         product.description
           ? el('p', { class: 'desc', text: product.description })
           : el('p', { class: 'muted', text: 'No description yet.' }),
