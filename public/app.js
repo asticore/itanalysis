@@ -171,6 +171,7 @@ const EMPTY_FILTERS = {
   equiv: '',      // '' | yes | no   has equivalent products
   pages: '',      // '' | none | some | all   indexed product pages on retail websites
   mfr: '',        // '' | page | nopage | nosite
+  sitepage: '',   // '' | any | <competitor id>   product has NO indexed page on that retail site(s)
   added: '',      // '' | yes | no   product was added to the list by a feed or retail site
   min: '',        // our price from
   max: '',        // our price to
@@ -469,9 +470,39 @@ function attrInfo() {
   return attrCache;
 }
 
+// one column per retail website: link to the product's indexed page there, or "missing"
+const siteCols = () => (state.dash.sites || []).map(x => ({
+  key: `site:${x.id}`, label: `${x.name} page`, num: false,
+  get: p => (p.sitePages?.[x.id] ? 1 : 0),
+  cell: p => {
+    const u = safeUrl(p.sitePages?.[x.id]);
+    return el('td', { class: 'small' }, u
+      ? el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: 'page', title: u })
+      : el('a', { class: 'bad', href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`, text: 'missing', title: `No page indexed on ${x.name}. Open the product to set one.` }));
+  },
+}));
+const MFR_PAGE_COL = {
+  key: 'mfrpg', label: 'Manufacturer page', num: false,
+  get: p => (p.mfrUrl ? 1 : 0),
+  cell: p => {
+    const u = safeUrl(p.mfrUrl);
+    return el('td', { class: 'small' }, u
+      ? el('a', { href: u, target: '_blank', rel: 'noopener noreferrer', text: 'page', title: u })
+      : el('a', { class: 'bad', href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}`, text: p.brand ? 'missing' : 'no brand', title: 'Open the product to set the manufacturer page' }));
+  },
+};
+
+// a saved column choice predates these columns: show them once, the Columns menu can hide them again
+function ensurePageCols() {
+  const s = state.dash;
+  if (!s.visible || s.visible.includes('pgcols')) return;
+  if (!s.visibleLoaded) return;
+  saveVisible([...s.visible, 'pgcols', 'mfrpg', ...siteCols().map(c => c.key)]);
+}
+
 // built-in columns, the user's custom columns (key c:<id>) and product attributes (key s:<name>)
 function allCols() {
-  return DASH_COLS.concat(state.dash.columns.map(c => ({
+  return DASH_COLS.concat([MFR_PAGE_COL], siteCols(), state.dash.columns.map(c => ({
     key: `c:${c.id}`, label: c.label, num: false, custom: c,
     get: p => (p.custom?.[c.id] || '').toLowerCase(),
     cell: p => customCell(p, c),
@@ -494,6 +525,7 @@ async function loadColumnSetting() {
     const r = await api('/api/settings/dash_columns');
     if (Array.isArray(r.value)) s.visible = r.value;
     s.visibleLoaded = true;
+    ensurePageCols();
     if (dashUI) renderDashTable();
   } catch (e) {
     notify('error', `Column settings: ${e.message}`);
@@ -750,6 +782,7 @@ function viewDashboard() {
     el('div', { class: 'header-row' },
       el('h1', { text: 'Dashboard' }),
       el('div', { class: 'actions' },
+        el('button', { type: 'button', class: 'btn ghost', onclick: () => openRetagModal() }, 'Retag shown products'),
         el('button', { type: 'button', class: 'btn', onclick: () => openAddProduct() }, '+ Add product'))),
     el('div', { class: 'toolbar' },
       el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput),
@@ -787,6 +820,7 @@ const FILTER_LABELS = {
   own: { yes: 'has our price', no: 'no our price' },
   equiv: { yes: 'has equivalents', no: 'no equivalents' },
   pages: { none: 'no pages indexed', some: 'some pages indexed', all: 'indexed on every site' },
+  sitepage: {},
   added: { yes: 'added from a feed or site', no: 'not added from a feed or site' },
   mfr: { page: 'manufacturer page found', nopage: 'manufacturer page missing', nosite: 'no manufacturer website' },
 };
@@ -859,6 +893,8 @@ function passesFilters(p) {
   if (f.mfr === 'nopage' && !(p.mfrSite && !p.mfrPage)) return false;
   if (f.mfr === 'nosite' && p.mfrSite) return false;
   if (!yn(f.added, !!p.added_via)) return false;
+  if (f.sitepage === 'any') { if ((state.dash.sites || []).every(x => p.sitePages?.[x.id])) return false; }
+  else if (f.sitepage && p.sitePages?.[f.sitepage]) return false;
   for (const a of state.dash.attrFilters) {
     if (!attrActive(a)) continue;
     if (a.range) {
@@ -928,6 +964,7 @@ function paintFilters() {
       select('pages', `Pages indexed (${sites} site${sites === 1 ? '' : 's'})`, [['', 'Any'], ['none', 'None'], ['some', 'Some sites'], ['all', 'Every site']]),
       select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
       select('added', 'Added from a feed or site', any),
+      select('sitepage', 'Missing website page', [['', 'Any'], ['any', 'Missing on any site'], ...(s.sites || []).map(x => [String(x.id), `Missing on ${x.name}`])]),
       n ? el('button', {
         type: 'button', class: 'btn ghost small clear-filters',
         onclick: () => { s.filters = { ...EMPTY_FILTERS }; s.attrFilters = []; paintFilters(); renderDashSummary(); renderDashTable(); },
@@ -1040,12 +1077,54 @@ async function loadDashboard() {
     s.products = data.products || [];
     s.columns = data.columns || [];
     s.webSites = data.webSites || 0;
+    s.sites = data.sites || [];
+    FILTER_LABELS.sitepage = Object.fromEntries([['any', 'missing a page on some site'], ...s.sites.map(x => [String(x.id), `no page on ${x.name}`])]);
+    ensurePageCols();
     paintFilters();
     renderDashSummary();
     renderDashTable();
   } catch (e) {
     if (seq === s.req) notify('error', e.message, e.details);
   }
+}
+
+
+// set the brand (manufacturer) on every product the table currently shows; optionally create the manufacturer
+async function openRetagModal() {
+  const rows = visibleProducts();
+  if (!rows.length) { notify('error', 'No products shown to retag.'); return; }
+  const brandIn = el('input', { type: 'text', list: 'retag-brands', required: true, placeholder: 'Manufacturer / brand', 'aria-label': 'New brand' });
+  const list = el('datalist', { id: 'retag-brands' });
+  const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com (only needed for a new manufacturer)', 'aria-label': 'Manufacturer website' });
+  const btn = el('button', { type: 'submit', class: 'btn' }, `Retag ${rows.length} product${rows.length === 1 ? '' : 's'}`);
+  const form = el('form', {
+    class: 'stack-form',
+    onsubmit: async e => {
+      e.preventDefault();
+      const brand = brandIn.value.trim();
+      if (!brand) return;
+      btn.disabled = true;
+      try {
+        const r = await api('/api/products/retag', { method: 'POST', body: { ids: rows.map(p => p.id), brand, domain: domainIn.value.trim() || undefined } });
+        closeRefModal();
+        notify('ok', `${r.retagged} product${r.retagged === 1 ? '' : 's'} now tagged ${r.brand}${r.createdManufacturer ? ' (manufacturer added)' : ''}.`);
+        loadBrands();
+        loadDashboard();
+      } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
+    },
+  },
+  el('p', { class: 'small', text: `Sets the brand on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). A manufacturer is created for a new brand. Pages found automatically on the old brand’s site are cleared; pages you set by hand are kept.` }),
+  el('label', { class: 'field' }, el('span', { text: 'New brand' }), brandIn, list),
+  el('label', { class: 'field' }, el('span', { text: 'Manufacturer website (optional)' }), domainIn),
+  el('div', { class: 'actions' }, btn));
+  openRefModal('Retag products', form);
+  try {
+    const r = await api('/api/manufacturers');
+    const names = new Set((r.manufacturers || []).map(m => m.brand));
+    for (const b of (state.dash.brands?.brands || [])) names.add(b.brand);
+    list.replaceChildren(...[...names].sort((a, b) => a.localeCompare(b)).map(n => el('option', { value: n })));
+  } catch {}
+  brandIn.focus();
 }
 
 async function loadBrands() {
@@ -2695,7 +2774,7 @@ function mfrTriedModal(r) {
 // manufacturer websites, one per brand: condensed table, details and edits in a popup
 function manufacturersSection(list) {
   const brandIn = el('input', { type: 'text', placeholder: 'Brand (as on your products)', 'aria-label': 'Brand' });
-  const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com', 'aria-label': 'Manufacturer website' });
+  const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com (optional)', 'aria-label': 'Manufacturer website' });
   const tbody = el('tbody', {});
   const bulk = bulkSiteTools('manufacturer', tbody);
   tbody.replaceChildren(...list.map(m => {
@@ -2735,9 +2814,9 @@ function manufacturersSection(list) {
       onsubmit: async e => {
         e.preventDefault();
         const brand = brandIn.value.trim(), domain = domainIn.value.trim();
-        if (!brand || !domain) { notify('error', 'Enter a brand and a website.'); return; }
+        if (!brand) { notify('error', 'Enter a brand.'); return; }
         try {
-          await api('/api/manufacturers', { method: 'POST', body: { brand, domain } });
+          await api('/api/manufacturers', { method: 'POST', body: { brand, domain: domain || undefined } });
           notify('ok', `Added ${brand}.`);
         } catch (ex) {
           notify('error', ex.message);
@@ -4305,7 +4384,22 @@ function manufacturerBlock(id, product, data) {
           }
           render();
         },
-      }, domainIn, el('button', { type: 'submit', class: 'btn small' }, 'Save website')));
+      }, domainIn, el('button', { type: 'submit', class: 'btn small' }, 'Save website')),
+      (() => {
+        const pageIn = el('input', { type: 'url', placeholder: 'https://… product page link', 'aria-label': 'Manufacturer product page link' });
+        return el('form', {
+          class: 'inline-form',
+          onsubmit: async e => {
+            e.preventDefault();
+            if (!pageIn.value.trim()) return;
+            try {
+              await api(`/api/products/${encodeURIComponent(id)}/manufacturer-page`, { method: 'PUT', body: { url: pageIn.value.trim() } });
+              notify('ok', 'Manufacturer page saved.');
+            } catch (ex) { notify('error', ex.message); }
+            render();
+          },
+        }, el('span', { class: 'muted small', text: 'Or save this product’s page now (the website is taken from it):' }), pageIn, el('button', { type: 'submit', class: 'btn small' }, 'Save page'));
+      })());
     return box;
   }
 
@@ -4329,6 +4423,25 @@ function manufacturerBlock(id, product, data) {
       btn.textContent = label;
     }
   };
+  const saveLinkBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Save link only');
+  saveLinkBtn.addEventListener('click', async () => {
+    const u = urlIn.value.trim();
+    if (!u) { notify('error', 'Paste the product page link first.'); return; }
+    saveLinkBtn.disabled = true;
+    try {
+      await api(`/api/products/${encodeURIComponent(id)}/manufacturer-page`, { method: 'PUT', body: { url: u } });
+      notify('ok', 'Manufacturer page saved (not fetched).');
+      render();
+    } catch (ex) { notify('error', ex.message, ex.details); saveLinkBtn.disabled = false; }
+  });
+  const clearBtn = el('button', { type: 'button', class: 'btn ghost small' }, 'Clear saved page');
+  clearBtn.addEventListener('click', async () => {
+    clearBtn.disabled = true;
+    try {
+      await api(`/api/products/${encodeURIComponent(id)}/manufacturer-page`, { method: 'DELETE' });
+      render();
+    } catch (ex) { notify('error', ex.message); clearBtn.disabled = false; }
+  });
   const searchBtn = el('button', { type: 'button', class: 'btn' }, 'Search manufacturer site');
   searchBtn.addEventListener('click', () => run(searchBtn));
   const readBtn = el('button', { type: 'button', class: 'btn small' }, 'Read this page');
@@ -4351,9 +4464,9 @@ function manufacturerBlock(id, product, data) {
     el('div', { class: 'actions' },
       searchBtn,
       el('label', { class: 'check' }, overwrite, ' Replace existing details')),
-    el('details', { class: 'edit' },
-      el('summary', { text: 'Have the product page link?' }),
-      el('div', { class: 'inline-form' }, urlIn, readBtn)),
+    el('details', { class: 'edit', open: !data.manufacturerPage }, 
+      el('summary', { text: 'Have the product page link? (Read it, or just save it)' }),
+      el('div', { class: 'inline-form' }, urlIn, readBtn, saveLinkBtn, data.manufacturerPage ? clearBtn : null)),
     el('p', { class: 'muted small', text: 'Searches by MPN, then SKU. Follows the site’s robots.txt, waits between requests and stops if the site says to back off. Blank fields are filled; existing details are kept unless you tick Replace.' }),
   ].filter(Boolean));
   return box;
@@ -4390,7 +4503,9 @@ function productDetails(id, product, data = {}) {
   });
 
   const nameIn = el('input', { type: 'text', name: 'name', value: product.name || '', 'aria-label': 'Name' });
-  const brandIn = el('input', { type: 'text', name: 'brand', value: product.brand || '', 'aria-label': 'Brand' });
+  const brandIn = el('input', { type: 'text', name: 'brand', value: product.brand || '', 'aria-label': 'Brand', list: 'product-brands' });
+  const brandList = el('datalist', { id: 'product-brands' });
+  api('/api/manufacturers').then(r => brandList.replaceChildren(...(r.manufacturers || []).map(m => el('option', { value: m.brand })))).catch(() => {});
   const descIn = el('textarea', { rows: 5, name: 'description', 'aria-label': 'Description', text: product.description || '' });
   const saveBtn = el('button', { type: 'submit', class: 'btn' }, 'Save details');
   const editForm = el('form', {
@@ -4416,7 +4531,7 @@ function productDetails(id, product, data = {}) {
     },
   },
   el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
-  el('label', { class: 'field' }, el('span', { text: 'Brand' }), brandIn),
+  el('label', { class: 'field' }, el('span', { text: 'Brand / manufacturer (pick one or type a new one)' }), brandIn, brandList),
   el('label', { class: 'field' }, el('span', { text: 'Description' }), descIn),
   el('div', { class: 'actions' }, saveBtn));
 
