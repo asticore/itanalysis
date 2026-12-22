@@ -2290,6 +2290,7 @@ const REF_TABS = [
   { id: 'feeds', label: 'Competitors / our feed' },
   { id: 'retail', label: 'Retail website feeds' },
   { id: 'discover', label: 'Find new websites' },
+  { id: 'searchapis', label: 'Search APIs' },
 ];
 
 async function viewRetailers() {
@@ -2342,6 +2343,8 @@ async function viewReferences(match, params) {
     ];
   } else if (tab === 'discover') {
     body = discoverView(await api('/api/competitors'));
+  } else if (tab === 'searchapis') {
+    body = [searchApisSection(await api('/api/search-apis'))];
   } else if (tab === 'categories') {
     body = [categoriesSection(await api('/api/categories'))];
   } else if (tab === 'feeds') {
@@ -5623,6 +5626,54 @@ function openPageSearch(productId, comp, indexed, onSaved) {
    Categories and their attributes (References > Categories)
    Pulling specs happens only when the button is pressed: one batch, then it stops.
    ========================================================================== */
+
+/* Search / AI APIs used by "Find page" to look up product links. Keys are stored in the app's database, shown masked,
+   and only used when a search button is pressed. */
+function searchApisSection(data) {
+  const reload = () => render();
+  const rows = data.apis.map(a => {
+    const keyIn = el('input', { type: 'password', autocomplete: 'off', 'aria-label': `${a.label} API key`, placeholder: a.saved ? `Saved ${a.masked}: paste to replace` : 'Paste API key' });
+    const cxIn = a.needsCx ? el('input', { type: 'text', autocomplete: 'off', 'aria-label': 'Search engine ID (cx)', placeholder: a.hasCx ? 'cx saved: paste to replace' : 'Search engine ID (cx)' }) : null;
+    const out = el('span', { class: 'muted small', role: 'status' });
+    const btn = (label, cls, fn) => {
+      const b = el('button', { type: 'button', class: `btn ${cls} small` }, label);
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        try { await fn(); } catch (e) { out.className = 'recipe-msg bad small'; out.textContent = e.message; }
+        b.disabled = false;
+      });
+      return b;
+    };
+    const save = enabled => async () => {
+      await api(`/api/search-apis/${a.id}`, { method: 'PUT', body: { key: keyIn.value.trim() || undefined, cx: cxIn?.value.trim() || undefined, enabled } });
+      notify('ok', `${a.label}: saved.`);
+      reload();
+    };
+    const test = async () => {
+      out.className = 'muted small';
+      out.textContent = 'Testing (one search)…';
+      const r = await api(`/api/search-apis/${a.id}/test`, { method: 'POST', body: {} });
+      out.className = r.ok ? 'small' : 'recipe-msg bad small';
+      out.textContent = r.ok ? `Works: ${r.count} results, first ${r.first}` : (r.error || 'No results came back.');
+    };
+    const status = a.saved ? (a.enabled ? 'On' : 'Off') : a.fromSecret ? 'On (Worker secret)' : 'Not set';
+    return el('div', { class: 'card-block' },
+      el('div', {}, el('strong', { text: a.label }), ' · ', status, ' · ', el('a', { href: a.signup, target: '_blank', rel: 'noopener noreferrer', text: 'get a key' })),
+      el('div', { class: 'muted small', text: a.note }),
+      el('div', { class: 'inline-form' }, keyIn, cxIn),
+      el('div', { class: 'actions' },
+        btn(a.saved ? 'Save changes' : 'Save key', '', save(a.saved ? a.enabled : true)),
+        a.saved ? btn(a.enabled ? 'Switch off' : 'Switch on', 'ghost', save(!a.enabled)) : null,
+        a.saved || a.fromSecret ? btn('Test (1 search)', 'ghost', test) : null,
+        a.saved ? btn('Remove', 'ghost', async () => { await api(`/api/search-apis/${a.id}`, { method: 'DELETE' }); reload(); }) : null,
+        out));
+  });
+  const names = data.order.map(id => id === 'duckduckgo' ? 'DuckDuckGo' : data.apis.find(a => a.id === id)?.label || id);
+  return el('section', { class: 'ref-block' },
+    el('p', { class: 'muted small', text: 'Add search or AI search APIs to find product page links on manufacturer and retail websites. Used by Find page on a product, one search per press, never automatically. Keys stay on the server and are shown masked.' }),
+    el('p', { class: 'small', text: `Order tried: ${names.join(' → ')}. The next one is used only if the first fails or is rate-limited.` }),
+    ...rows);
+}
 
 const catPull = { running: false, after: {} };   // category id -> last product id handled
 
