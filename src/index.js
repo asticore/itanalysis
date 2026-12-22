@@ -1075,6 +1075,12 @@ function parseSitemapXml(xml, fileUrl) {
     }
     if (kids.length) return { index: true, children: kids, entries: [] };
   }
+  // plain-text sitemap: one address per line
+  if (!/<(urlset|loc|url)[\s>]/i.test(xml) && /^\s*https?:\/\//i.test(xml)) {
+    const lines = xml.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^https?:\/\//i.test(l));
+    const all = lines.map((l) => abs(l)).filter(Boolean);
+    return { index: false, children: all.filter(isChildSitemap), entries: all.filter((u) => !isChildSitemap(u)).map((url) => ({ url, title: null })) };
+  }
   const entries = sitemapEntries(xml).map((e) => ({ ...e, url: abs(e.url) })).filter((e) => e.url);
   // some sites list child sitemap files in a plain <url> list: treat .xml / .xml.gz entries as children
   const children = entries.filter((e) => isChildSitemap(e.url)).map((e) => e.url);
@@ -1133,7 +1139,10 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       if (!roots.length) roots = [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`];
     }
     roots = [...new Set(roots)];
-    st = { queue: roots.map((u) => ({ u, d: 0 })), read: [], failed: [], skipped: [], seen: roots.slice(), found: roots.length, stored: 0, productLike: 0, capped: false, startedAt: new Date().toISOString(), rootsTried: roots.slice(0, 20), locales: {}, region: null, regionSkipped: 0 };
+    // usual locations are only tried when nothing named by the site (or typed in) could be read
+    const guesses = [...new Set([...SITEMAP_GUESSES, '/sitemap.xml.gz', '/sitemap.txt', '/media/sitemap.xml', '/pub/sitemap/sitemap.xml'].map((x) => `${base}${x}`))]
+      .filter((u) => !roots.includes(u)).slice(0, 8);
+    st = { queue: [...roots.map((u) => ({ u, d: 0 })), ...guesses.map((u) => ({ u, d: 0, g: true }))], read: [], failed: [], skipped: [], seen: roots.slice(), found: roots.length, stored: 0, productLike: 0, capped: false, startedAt: new Date().toISOString(), rootsTried: roots.slice(0, 20), locales: {}, region: null, regionSkipped: 0 };
   }
   st.locales = st.locales || {};
   const manualRegion = normRegion(recipe0.regionPath);
@@ -1147,7 +1156,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   const seen = new Set(st.seen);
 
   const regionRank = (u) => (st.region && localeOfUrl(u) === st.region ? 1 : 0);
-  const sortQueue = () => { st.queue = st.queue.map((q, i) => [q, i]).sort((a, b) => (sitemapRank(b[0].u) - sitemapRank(a[0].u)) || (regionRank(b[0].u) - regionRank(a[0].u)) || (a[0].d - b[0].d) || (a[1] - b[1])).map((x) => x[0]); };
+  const sortQueue = () => { st.queue = st.queue.map((q, i) => [q, i]).sort((a, b) => ((a[0].g ? 1 : 0) - (b[0].g ? 1 : 0)) || (sitemapRank(b[0].u) - sitemapRank(a[0].u)) || (regionRank(b[0].u) - regionRank(a[0].u)) || (a[0].d - b[0].d) || (a[1] - b[1])).map((x) => x[0]); };
   sortQueue();
   // tag / category / blog sitemaps list no product pages: only read when there is nothing product-named waiting
   const dropNonProduct = () => {
@@ -1177,6 +1186,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
     if (fetches >= perPress || Date.now() - startedAt > SITEMAP_TIME_MS) break;
     if (st.stored >= SITEMAP_CAP) { st.capped = true; break; }
     const item = st.queue.shift();
+    if (item.g && st.read.length) continue;
     if (reads > 0) await sleep(gap);
     reads++;
     let xml;
@@ -1186,8 +1196,10 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       st.failed.push({ u: item.u, why: String(e.message || e).slice(0, 120) });
       continue;
     }
-    st.read.push(item.u);
     const parsed = parseSitemapXml(xml, item.u);
+    // a usual location that answered with something that is not a sitemap (a 200 page) does not count
+    if (item.g && !parsed.children.length && !parsed.entries.length) { st.failed.push({ u: item.u, why: 'no sitemap here' }); continue; }
+    st.read.push(item.u);
     // child sitemaps (any host: sitemaps often sit on a CDN), nested to a few levels
     noteLocales([...parsed.children, ...parsed.entries.map((e) => e.url)]);
     let fresh = parsed.children.filter((u) => !seen.has(u));
@@ -1495,6 +1507,29 @@ async function claimPage(env, productId, competitorId, url, via) {
 const unclaimPage = (env, productId, competitorId) =>
   env.DB.prepare('DELETE FROM product_pages WHERE product_id = ? AND competitor_id = ?').bind(productId, competitorId).run();
 
+const recentWebPrice = (env, productId, competitorId, days) =>
+  env.DB
+    .prepare('SELECT price, url, day FROM web_prices WHERE product_id = ? AND competitor_id = ? AND day >= date(?, ?) ORDER BY day DESC LIMIT 1')
+    .bind(productId, competitorId, feedDay(env), `-${days} days`)
+    .first();
+
+let webMissReady = false;
+async function ensureWebMisses(env) {
+  if (webMissReady) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS web_misses (product_id INTEGER NOT NULL, competitor_id INTEGER NOT NULL, tried_at TEXT NOT NULL, PRIMARY KEY (product_id, competitor_id))').run();
+  webMissReady = true;
+}
+async function recentMiss(env, productId, competitorId) {
+  await ensureWebMisses(env);
+  return !!(await env.DB
+    .prepare("SELECT 1 FROM web_misses WHERE product_id = ? AND competitor_id = ? AND tried_at > datetime('now', '-3 days')")
+    .bind(productId, competitorId).first());
+}
+const noteMiss = async (env, productId, competitorId) => {
+  await ensureWebMisses(env);
+  await env.DB.prepare("INSERT OR REPLACE INTO web_misses (product_id, competitor_id, tried_at) VALUES (?,?,datetime('now'))").bind(productId, competitorId).run();
+};
+
 const todaysWebPrice = (env, productId, competitorId) =>
   env.DB
     .prepare('SELECT price, url FROM web_prices WHERE product_id = ? AND competitor_id = ? AND day = ?')
@@ -1661,10 +1696,13 @@ async function refreshPrices(env, competitorId, limit = 15) {
 
   const due = [];
   let matchTotal = 0;
+  // a page is read again only after the recheck window (3 days, recipe.recheckDays per site), not every day
+  let days = 3;
+  try { const d = Number(JSON.parse(c.recipe || '{}').recheckDays); if (d >= 1 && d <= 30) days = Math.floor(d); } catch {}
   await eachPage(
     env,
     `SELECT id, url, gtin, mpn, sku FROM site_pages WHERE competitor_id = ? AND id > ? AND
-       (fetched_at IS NULL OR date(fetched_at) < date('now')) AND
+       (fetched_at IS NULL OR date(fetched_at) <= date('now', '-${days} days')) AND
        (gtin IS NOT NULL OR mpn IS NOT NULL OR sku IS NOT NULL) ORDER BY id LIMIT 1000`,
     competitorId,
     (r) => {
@@ -2133,6 +2171,62 @@ async function testSitemapRoot(env, table, id, request) {
   }
 }
 
+// POST .../sitemap/import { files: [{ name, text }] }: for sites that block the Worker (bot protection). The user opens the sitemap
+// in their own browser, saves it, and picks the file(s) here; the pages are stored exactly as if the site had been indexed.
+// No request is made to the site. A sitemap list (index) file returns the child sitemap addresses still to be saved and imported.
+async function importSitemapFiles(env, table, id, request) {
+  const t = siteTable(table);
+  const c = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!c) return json({ error: 'not found' }, 404);
+  if (!clean(c.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const pageTable = t === 'manufacturers' ? 'manufacturer_site_pages' : 'site_pages';
+  const idCol = t === 'manufacturers' ? 'manufacturer_id' : 'competitor_id';
+  const b = (await request.json().catch(() => null)) || {};
+  const files = (Array.isArray(b.files) ? b.files : []).slice(0, 60);
+  if (!files.length) return json({ error: 'no files' }, 400);
+  const bare = (h) => h.replace(/^www\./, '');
+  const host = new URL(baseOf(c)).host;
+  const sameHost = (h) => bare(h) === bare(host) || bare(h).endsWith('.' + bare(host));
+  const rows = [], dupe = new Set(), children = [];
+  let off = 0, productLike = 0;
+  for (const f of files) {
+    const text = String(f?.text || '');
+    if (!text.trim()) continue;
+    const parsed = parseSitemapXml(text, clean(f.url) && /^https?:\/\//i.test(f.url) ? f.url : `${baseOf(c)}/sitemap.xml`);
+    children.push(...parsed.children);
+    for (const e of parsed.entries) {
+      if (rows.length >= 150000) break;
+      try {
+        const x = new URL(e.url);
+        if (!sameHost(x.host)) { off++; continue; }
+        if (dupe.has(x.href)) continue;
+        dupe.add(x.href);
+        if (pageKind(x.pathname, true) === 'product') productLike++;
+        rows.push([x.href, e.title]);
+      } catch {}
+    }
+  }
+  const stmts = [];
+  for (let i = 0; i < rows.length; i += 250) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO ${pageTable} (${idCol}, url, name)
+       SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?) WHERE true
+       ON CONFLICT (${idCol}, url) DO UPDATE SET name = COALESCE(${pageTable}.name, excluded.name)`
+    ).bind(id, JSON.stringify(rows.slice(i, i + 250))));
+  }
+  for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${pageTable} WHERE ${idCol} = ?`).bind(id).first())?.n || 0;
+  const verdict = sitemapVerdict(total, productLike, files.length);
+  const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(id).first();
+  const recipe = { ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}), pageCount: total, indexedAt: new Date().toISOString(), importedAt: new Date().toISOString(), listsProducts: verdict.lists, listsProductsNote: verdict.note };
+  try {
+    const sample = (await env.DB.prepare(`SELECT url, name FROM ${pageTable} WHERE ${idCol} = ? LIMIT 20000`).bind(id).all()).results;
+    recipe.urlStyle = buildMatcher(await productsForMatching(env)).profile(sample);
+  } catch {}
+  await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
+  return json({ stored: rows.length, pages: total, otherSite: off, childSitemaps: [...new Set(children)].slice(0, 100), note: verdict.note });
+}
+
 async function remapSite(env, table, id, body) {
   const t = siteTable(table);
   const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
@@ -2502,8 +2596,13 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
   const until = activeBlock(c);
   if (until) return { blocked: true, until };
   if (opts.bulk) {
-    const done = await todaysWebPrice(env, p.id, c.id);
-    if (done) return { price: done.price, url: done.url, method: 'already-today' };
+    // bulk pulls skip a product checked within the recheck window (3 days; recipe.recheckDays sets it per site)
+    // and one that was searched for without success within the last 3 days, so a site is not asked again and again
+    let days = 3;
+    try { const d = Number(JSON.parse(c.recipe || '{}').recheckDays); if (d >= 1 && d <= 30) days = Math.floor(d); } catch {}
+    const done = await recentWebPrice(env, p.id, c.id, days);
+    if (done) return { price: done.price, url: done.url, method: done.day === feedDay(env) ? 'already-today' : 'recent', checkedDay: done.day };
+    if (await recentMiss(env, p.id, c.id)) return { error: 'not found in the last 3 days, skipped (use Check on the product page to try again)', skipped: true };
   }
   const base = baseOf(c);
   const terms = [p.ean, p.mpn, p.sku].filter(Boolean);
@@ -2685,6 +2784,7 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
         }
       }
     }
+    if (opts.bulk) await noteMiss(env, p.id, c.id);
     return {
       error: 'price not found. Set a recipe for this domain.' + (hint ? ` Hint: ${hint}.` : ''),
       tried: tried.slice(0, 6),
@@ -5264,6 +5364,99 @@ async function deleteAttribute(env, attrId) {
   return json({ ok: true });
 }
 
+// ---- spec suggestions: spec names found on our products that no category attribute covers yet, and
+// product types with no category. Reads saved data only; nothing is fetched or changed until Add is pressed. ----
+const SPEC_NOISE = /^(weight|unit of measure|status|stock|price|url|link|links|image|images|manuals?|datasheets?|downloads?|source|sku|mpn|ean|gtin|brand|name|description)$/;
+const SPEC_MIN = 2;
+
+function specKeyStats(rows, skip) {
+  const stats = new Map(); // normKey -> { n, shown: Map(original -> count), sample }
+  for (const r of rows) {
+    const sp = parseSpecs(r.specs) || {};
+    const seen = new Set();
+    for (const [k, v] of Object.entries(sp)) {
+      const nk = normKey(k);
+      if (!nk || nk.length > 40 || nk.startsWith('_') || SPEC_NOISE.test(nk) || skip.has(nk) || seen.has(nk)) continue;
+      if (v == null || typeof v === 'object' || !String(v).trim() || String(v).length > 120) continue;
+      seen.add(nk);
+      const s = stats.get(nk) || stats.set(nk, { n: 0, shown: new Map(), sample: String(v).trim() }).get(nk);
+      s.n++;
+      s.shown.set(k, (s.shown.get(k) || 0) + 1);
+    }
+  }
+  return [...stats].map(([nk, s]) => ({
+    key: nk, count: s.n, sample: s.sample.slice(0, 60),
+    label: [...s.shown].sort((a, b) => b[1] - a[1])[0][0].replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()).slice(0, 60),
+  }));
+}
+
+async function categorySuggestions(env) {
+  const cats = await loadCategories(env);
+  const rows = (await env.DB.prepare('SELECT id, name, description, specs, category_id FROM products').all()).results;
+  const attributes = [];
+  for (const c of cats) {
+    const mine = rows.filter((r) => r.category_id === c.id);
+    if (mine.length < SPEC_MIN) continue;
+    const skip = new Set(c.attributes.flatMap((a) => [a.label, ...splitList(a.aliases)]).map(normKey));
+    for (const s of specKeyStats(mine, skip)) {
+      if (s.count >= SPEC_MIN && s.count / mine.length >= 0.1) {
+        attributes.push({ categoryId: c.id, categoryName: c.name, label: s.label, count: s.count, of: mine.length, sample: s.sample });
+      }
+    }
+  }
+  attributes.sort((a, b) => b.count / b.of - a.count / a.of || b.count - a.count);
+  // product types with no category: one suggestion per type word found in names/descriptions
+  const covered = new Set(cats.flatMap((c) => splitList(c.keywords)).map((k) => stem(normKey(k))));
+  const groups = new Map();
+  for (const r of rows.filter((r) => !r.category_id)) {
+    const t = productType(productText(r));
+    if (!t || covered.has(t) || covered.has(stem(t))) continue;
+    if (!groups.has(t)) groups.set(t, []);
+    groups.get(t).push(r);
+  }
+  const categories = [];
+  for (const [t, list] of groups) {
+    if (list.length < SPEC_MIN) continue;
+    const name = t.replace(/^./, (c) => c.toUpperCase());
+    const attrs = specKeyStats(list, new Set()).filter((s) => s.count >= SPEC_MIN && s.count / list.length >= 0.3).slice(0, 8);
+    categories.push({ name, keywords: t, products: list.length, attributes: attrs.map((s) => s.label) });
+  }
+  categories.sort((a, b) => b.products - a.products);
+  return json({ attributes: attributes.slice(0, 60), categories: categories.slice(0, 30) });
+}
+
+// POST { attributes: [{categoryId, label}], categories: [{name, keywords, attributes: [label]}] }
+async function applySuggestions(env, request) {
+  const b = (await request.json().catch(() => null)) || {};
+  let attrs = 0, cats = 0;
+  const addAttr = async (categoryId, label) => {
+    label = clean(label)?.slice(0, 60);
+    if (!label) return;
+    if (await env.DB.prepare('SELECT id FROM category_attributes WHERE category_id = ? AND label = ? COLLATE NOCASE').bind(categoryId, label).first()) return;
+    const max = await env.DB.prepare('SELECT MAX(sort) AS s FROM category_attributes WHERE category_id = ?').bind(categoryId).first();
+    await env.DB.prepare('INSERT INTO category_attributes (category_id, label, aliases, sort) VALUES (?, ?, ?, ?)').bind(categoryId, label, '', (max?.s ?? -1) + 1).run();
+    attrs++;
+  };
+  for (const a of (Array.isArray(b.attributes) ? b.attributes : []).slice(0, 200)) {
+    if (await env.DB.prepare('SELECT id FROM categories WHERE id = ?').bind(+a.categoryId).first()) await addAttr(+a.categoryId, a.label);
+  }
+  for (const c of (Array.isArray(b.categories) ? b.categories : []).slice(0, 50)) {
+    const name = clean(c.name)?.slice(0, 60);
+    if (!name) continue;
+    let row = await env.DB.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').bind(name).first();
+    if (!row) {
+      await env.DB.prepare('INSERT INTO categories (name, keywords) VALUES (?, ?)').bind(name, splitList(c.keywords).join(', ') || name.toLowerCase()).run();
+      row = await env.DB.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').bind(name).first();
+      cats++;
+    }
+    for (const l of (Array.isArray(c.attributes) ? c.attributes : []).slice(0, 20)) await addAttr(row.id, l);
+  }
+  // products without a category join a new one by its keywords (saved names/descriptions only)
+  let sorted = 0;
+  if (cats) sorted = (await (await sortCategories(env, new Request('https://x.invalid', { method: 'POST', body: '{}' }))).json()).sorted;
+  return json({ ok: true, attributes: attrs, categories: cats, sorted });
+}
+
 // POST /api/categories/sort { all? } -> puts uncategorised products (or all with all:true) into a category by keywords.
 // Uses saved names/descriptions only: nothing is fetched.
 async function sortCategories(env, request) {
@@ -5387,8 +5580,9 @@ const decodeEntities = (s) =>
   });
 
 function detectFormat(body, hint) {
-  if (['csv', 'json', 'xml'].includes(hint)) return hint;
+  if (['csv', 'json', 'xml', 'html'].includes(hint) && !(hint === 'xml' && /^\s*<(!doctype html|html)/i.test(body))) return hint;
   const t = body.trimStart();
+  if (/^<(!doctype html|html)/i.test(t)) return 'html';
   if (t.startsWith('<')) return 'xml';
   if (t.startsWith('[') || t.startsWith('{')) return 'json';
   return 'csv';
@@ -5518,11 +5712,29 @@ function xmlRows(root) {
   return { headers: uniqueHeaders(rows), rows };
 }
 
+// a web page of prices: the table with the most rows, its first row as headers
+function htmlTableRows(html) {
+  const cell = (h) => decodeEntities(h.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+  let best = null;
+  for (const t of html.matchAll(/<table[\s\S]*?<\/table>/gi)) {
+    const trs = [...t[0].matchAll(/<tr[\s\S]*?<\/tr>/gi)].map((m) => [...m[0].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((c) => cell(c[1])));
+    if (trs.length > 1 && (!best || trs.length > best.length)) best = trs;
+  }
+  if (!best) return { headers: [], rows: [] };
+  const head = best[0].map((h, i) => h || `Column ${i + 1}`);
+  const rows = best.slice(1).filter((r) => r.some(Boolean)).map((r) => {
+    const o = Object.create(null);
+    head.forEach((h, i) => { o[h] = r[i] ?? ''; });
+    return o;
+  });
+  return { headers: uniqueHeaders(rows), rows };
+}
+
 function parseFeed(text, formatHint) {
   const body = String(text ?? '').replace(/^﻿/, '');
   const format = detectFormat(body, formatHint);
   const { headers, rows } =
-    format === 'json' ? jsonRows(JSON.parse(body)) : format === 'xml' ? xmlRows(parseXml(body)) : csvRows(body);
+    format === 'json' ? jsonRows(JSON.parse(body)) : format === 'xml' ? xmlRows(parseXml(body)) : format === 'html' ? htmlTableRows(body) : csvRows(body);
   return { format, headers, rows };
 }
 
@@ -6026,6 +6238,8 @@ export default {
       if (path === '/api/categories' && method === 'GET') return await listCategories(env);
       if (path === '/api/categories' && method === 'POST') return await saveCategory(env, null, request);
       if (path === '/api/categories/sort' && method === 'POST') return await sortCategories(env, request);
+      if (path === '/api/categories/suggestions' && method === 'GET') return await categorySuggestions(env);
+      if (path === '/api/categories/suggestions/apply' && method === 'POST') return await applySuggestions(env, request);
       if ((m = path.match(/^\/api\/categories\/(\d+)$/)) && method === 'PUT') return await saveCategory(env, +m[1], request);
       if ((m = path.match(/^\/api\/categories\/(\d+)$/)) && method === 'DELETE') return await deleteCategory(env, +m[1]);
       if ((m = path.match(/^\/api\/categories\/(\d+)\/attributes$/)) && method === 'POST') return await saveAttribute(env, +m[1], null, request);
@@ -6124,6 +6338,7 @@ export default {
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap-suggestions$/)) && method === 'GET') return await sitemapSuggestions(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2]);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap$/)) && method === 'POST') return await saveSitemapRoots(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap\/test$/)) && method === 'POST') return await testSitemapRoot(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
+      if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap\/import$/)) && method === 'POST') return await importSitemapFiles(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'competitors', +m[1], await request.json().catch(() => ({})));
