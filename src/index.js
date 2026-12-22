@@ -195,6 +195,45 @@ async function dashboard(env, url) {
   return json({ day, products: out, truncated: out.length >= DASH_MAX, columns, webSites: webCount?.n || 0, sites: sitesRes.results });
 }
 
+
+// How often each website retailer is below the market (median of all website prices for that product that day)
+// and how often it is the lowest. Only product-days with 2+ website prices count.
+async function retailerOdds(env, url) {
+  const days = Math.max(0, parseInt(url.searchParams.get('days') || '0', 10) || 0);
+  const since = days ? new Date(Date.now() - days * 86400000).toISOString().slice(0, 10) : '';
+  const [rows, comps] = await Promise.all([
+    env.DB.prepare('SELECT product_id, competitor_id, day, price FROM web_prices WHERE day >= ?').bind(since).all(),
+    env.DB.prepare("SELECT id, name, domain FROM competitors WHERE kind = 'web' ORDER BY name").all(),
+  ]);
+  const groups = new Map();
+  for (const r of rows.results) {
+    const k = r.product_id + '|' + r.day;
+    (groups.get(k) || groups.set(k, []).get(k)).push(r);
+  }
+  const t = new Map(comps.results.map((c) => [c.id, { id: c.id, name: c.name, domain: c.domain, priced: 0, compared: 0, below: 0, lowest: 0 }]));
+  let marketPoints = 0;
+  for (const g of groups.values()) {
+    for (const r of g) { const x = t.get(r.competitor_id); if (x) x.priced++; }
+    if (g.length < 2) continue;
+    marketPoints++;
+    const prices = g.map((r) => r.price);
+    const med = median(prices), low = Math.min(...prices);
+    for (const r of g) {
+      const x = t.get(r.competitor_id);
+      if (!x) continue;
+      x.compared++;
+      if (r.price < med) x.below++;
+      if (r.price === low && low < med) x.lowest++;
+    }
+  }
+  const out = [...t.values()].map((x) => ({
+    ...x,
+    belowPct: x.compared ? x.below / x.compared : null,
+    lowestPct: x.compared ? x.lowest / x.compared : null,
+  }));
+  return json({ days, marketPoints, retailers: out });
+}
+
 const NO_BRAND = '(none)';
 // web competitors that have a usable domain (a cleared domain is null or blank)
 const WEB_WITH_DOMAIN = "kind = 'web' AND domain IS NOT NULL AND TRIM(domain) != ''";
@@ -5726,6 +5765,7 @@ export default {
       await ensureProductPages(env);
       if (path === '/api/dashboard') return await dashboard(env, url);
       if (path === '/api/brands' && method === 'GET') return await brands(env);
+      if (path === '/api/retailer-odds' && method === 'GET') return await retailerOdds(env, url);
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
       if (path === '/api/products/lifecycle' && method === 'POST') return await setLifecycle(env, request);
