@@ -190,6 +190,9 @@ const state = {
     filters: { ...EMPTY_FILTERS },
     attrFilters: [],   // dynamic filters built from product data: [{ key, value }]
     sort: { key: 'name', dir: 1 },
+    page: 1,
+    pageSize: 100,     // table rows drawn at once; filters, sorting and bulk pulls still use every product
+    pageSig: '',
     products: [],
     columns: [],       // custom columns: [{ id, label }]
     visible: null,     // visible column keys (saved on the server); null = defaults
@@ -1355,8 +1358,25 @@ function goProduct(p) {
 function renderDashTable() {
   const s = state.dash;
   if (!dashUI) return;
-  const rows = sortRows(visibleProducts());
+  const allRows = sortRows(visibleProducts());
   const cols = visibleCols();
+  // a different filter, sort or product count starts again on page 1
+  const sig = `${filterLabel()}|${s.sort.key}|${s.sort.dir}|${allRows.length}`;
+  if (sig !== s.pageSig) { s.pageSig = sig; s.page = 1; }
+  const pages = Math.max(1, Math.ceil(allRows.length / s.pageSize));
+  s.page = Math.min(Math.max(1, s.page), pages);
+  const rows = allRows.slice((s.page - 1) * s.pageSize, s.page * s.pageSize);
+  const pager = () => {
+    if (allRows.length <= 25) return null;
+    const go = n => { s.page = n; renderDashTable(); };
+    const size = el('select', { 'aria-label': 'Rows per page', onchange: e => { s.pageSize = +e.target.value; s.page = 1; renderDashTable(); } },
+      [50, 100, 250, 500].map(n => el('option', { value: String(n), text: `${n} per page`, selected: n === s.pageSize })));
+    return el('div', { class: 'picker-row pager' },
+      el('button', { type: 'button', class: 'btn ghost small', disabled: s.page <= 1, onclick: () => go(s.page - 1) }, '‹ Prev'),
+      el('span', { class: 'muted small', text: ` Page ${s.page} of ${pages} · ${(s.page - 1) * s.pageSize + 1}–${Math.min(s.page * s.pageSize, allRows.length)} of ${allRows.length} ` }),
+      el('button', { type: 'button', class: 'btn ghost small', disabled: s.page >= pages, onclick: () => go(s.page + 1) }, 'Next ›'),
+      size);
+  };
 
   const head = el('tr', {}, cols.map(c => {
     const active = s.sort.key === c.key;
@@ -1387,8 +1407,8 @@ function renderDashTable() {
   dashUI.picker.replaceChildren(el('div', { class: 'picker-row' }, columnPicker(),
     el('button', { type: 'button', class: 'btn ghost small', title: 'Tidy spec values and read numbers with units', onclick: openCleanup }, 'Clean up data')));
 
-  dashUI.table.replaceChildren(
-    el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)));
+  dashUI.table.replaceChildren(...[pager(),
+    el('table', { class: 'data' }, el('thead', {}, head), el('tbody', {}, body)), pager()].filter(Boolean));
   paintBulk();
 }
 
