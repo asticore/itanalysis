@@ -1311,7 +1311,7 @@ function paintBulk() {
       el('div', { class: 'muted small', text: `${pull.running ? 'Pulling' : 'Last pull'}: ${pull.label}` }),
       el('progress', { class: 'pull-progress', max: pull.total, value: pull.done, 'aria-label': 'Pull progress' }),
       el('div', { class: 'small', text:
-        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced · ${pull.indexed} new pages indexed · ${pull.failed} not found` }),
+        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced (${pull.reused || 0} reused from the last 3 days, no request sent) · ${pull.indexed} new pages indexed · ${pull.failed} not found · ${pull.skipped || 0} skipped (searched without luck recently)` }),
       el('ul', { class: 'lanes small' }, pull.lanes.map(l => el('li', {},
         el('strong', { text: l.name }), ' ',
         l.blocked
@@ -1341,7 +1341,7 @@ async function startBulkPull() {
     return;
   }
   Object.assign(pull, {
-    running: true, stop: false, done: 0, priced: 0, indexed: 0, failed: 0, errors: [],
+    running: true, stop: false, done: 0, priced: 0, indexed: 0, failed: 0, skipped: 0, reused: 0, errors: [],
     key: q.key, remaining: q.ids.slice(),
     total: products.length * comps.length,
     label: `${products.length} of ${q.list.length} products (${filterLabel()}) × ${comps.length} sites`,
@@ -1371,14 +1371,18 @@ async function startBulkPull() {
       if (r && r.blocked) {
         lane.blocked = r.until || true;
         pull.done += lane.total - lane.done; // the rest of this site is skipped
+      } else if (r && r.skipped) {
+        // nothing was asked of the site: not a failure, and no reason to slow down
+        pull.skipped = (pull.skipped || 0) + 1;
       } else if (r && r.price !== null && r.price !== undefined) {
         lane.priced++; pull.priced++;
         if (r.indexed) { lane.indexed++; pull.indexed++; }
+        if (r.method === 'already-today' || r.method === 'recent') pull.reused = (pull.reused || 0) + 1;
       } else {
         lane.failed++; pull.failed++;
         pull.errors.push(`${lane.name} · ${p.name || p.sku || p.id}: ${r?.error || 'no price found'}`);
       }
-      misses = r && r.price !== null && r.price !== undefined ? 0 : misses + 1;
+      if (!(r && (r.skipped || r.method === 'already-today' || r.method === 'recent'))) misses = r && r.price !== null && r.price !== undefined ? 0 : misses + 1;
       finished[i]++;
       paintBulk();
     }
@@ -3240,19 +3244,52 @@ async function addCompetitor(body) {
   render();
 }
 
+// a wholesale competitor with no file but a web address: save the address (and login) and pull it by button, like our own feed.
+// CSV, XML, JSON and web pages with a price table all work. Nothing is fetched until a button is pressed.
+function competitorFeedForm(c) {
+  const urlIn = el('input', { type: 'url', placeholder: 'https://supplier.example.com/prices.csv', 'aria-label': `Feed address for ${c.name}` });
+  const userIn = el('input', { type: 'text', autocomplete: 'off', placeholder: 'username (optional)', 'aria-label': 'Feed username' });
+  const passIn = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'password (optional)', 'aria-label': 'Feed password' });
+  const msg = el('p', { class: 'muted small', role: 'status' });
+  const btn = el('button', { type: 'button', class: 'btn' }, 'Save and pull now');
+  btn.addEventListener('click', async () => {
+    const url = urlIn.value.trim();
+    if (!/^https?:\/\//i.test(url)) { msg.textContent = 'Enter an address starting with http:// or https://'; return; }
+    btn.disabled = true;
+    try {
+      const made = await api('/api/feeds', { method: 'POST', body: {
+        name: c.name, kind: 'wholesale', competitor_id: c.id, url,
+        username: userIn.value.trim() || undefined, password: passIn.value || undefined,
+      } });
+      const r = await api(`/api/feeds/${made.id}/pull`, { method: 'POST' });
+      msg.textContent = r.ok ? `Saved. ${r.status}` : `Saved, but the pull failed: ${r.status}. Open the feed to fix the column mapping.`;
+      notify(r.ok ? 'ok' : 'warn', msg.textContent);
+      feedsState.list = await api('/api/feeds');
+    } catch (e) { msg.textContent = e.message; notify('error', e.message); }
+    btn.disabled = false;
+  });
+  return el('div', { class: 'stack-form' },
+    el('h3', { text: 'Add a feed address' }),
+    el('p', { class: 'muted small', text: 'For a supplier with no file to upload. Press Pull now on the feed each day. The address and login are stored on the server only and shown masked.' }),
+    el('label', { class: 'field' }, el('span', { text: 'Feed address' }), urlIn),
+    el('div', { class: 'row' }, userIn, passIn),
+    el('div', { class: 'actions' }, btn), msg);
+}
+
 function wholesaleSection(list) {
   const nameIn = el('input', { type: 'text', name: 'name', placeholder: 'Competitor name', required: true, 'aria-label': 'New wholesale competitor name' });
   const feedsFor = c => feedsState.list.filter(f => String(f.competitor_id) === String(c.id));
   const open = c => {
     const feeds = feedsFor(c);
     openRefModal(c.name, el('div', {},
-      el('p', { class: 'muted small', text: 'Wholesale competitor. Its prices come from its saved feeds or file uploads.' }),
+      el('p', { class: 'muted small', text: 'Wholesale competitor. Its prices come from its saved feed URLs or file uploads.' }),
       el('h3', { text: 'Feeds' }),
       feeds.length
         ? el('ul', { class: 'list' }, feeds.map(f => el('li', {},
-          el('span', { text: f.name }),
+          el('span', { text: `${f.name} · ${f.url}` }), ' ',
           el('button', { type: 'button', class: 'btn ghost small', onclick: () => openFeedModal(f) }, 'Open feed'))))
         : el('p', { class: 'muted', text: 'No saved feed for this competitor.' }),
+      competitorFeedForm(c),
       el('div', { class: 'actions' },
         el('button', { type: 'button', class: 'btn danger', onclick: () => { closeRefModal(); deleteCompetitor(c); } }, 'Delete competitor'))));
   };
@@ -5690,6 +5727,12 @@ function categoriesSection(data) {
     } catch (e) { notify('error', e.message); }
     reload();
   });
+  const suggestBtn = el('button', { type: 'button', class: 'btn ghost' }, 'Find new specs & categories');
+  suggestBtn.addEventListener('click', async () => {
+    suggestBtn.disabled = true;
+    try { openSuggestionsModal(await api('/api/categories/suggestions'), reload); } catch (e) { notify('error', e.message); }
+    suggestBtn.disabled = false;
+  });
   const nameIn = el('input', { type: 'text', placeholder: 'New category, e.g. Docking station', 'aria-label': 'New category name' });
   const addForm = el('form', { class: 'inline-form', onsubmit: async e => {
     e.preventDefault();
@@ -5707,12 +5750,52 @@ function categoriesSection(data) {
   ], c.name)));
   host.append(
     el('p', { class: 'muted small', text: 'Each category has attribute definitions (laptop: processor, RAM, storage, screen). Values are saved with the product’s specs, so they show on its page and become dashboard attribute filters. Sorting and filling use saved names and descriptions only. Pulling from a manufacturer site happens only when you press Pull, in batches of ' + data.pullBatch + '.' }),
-    el('div', { class: 'actions' }, sortBtn, el('span', { class: 'muted small', text: `${data.uncategorised} product${data.uncategorised === 1 ? '' : 's'} without a category` })),
+    el('div', { class: 'actions' }, sortBtn, suggestBtn, el('span', { class: 'muted small', text: `${data.uncategorised} product${data.uncategorised === 1 ? '' : 's'} without a category` })),
     addForm,
     el('div', { class: 'table-wrap' }, el('table', { class: 'data' },
       el('thead', {}, el('tr', {}, ['Category', 'Products', 'All attributes set', 'Attributes', ''].map((h, i) => el('th', { class: i === 1 || i === 2 ? 'num' : '', text: h })))),
       tbody)));
   return el('section', { class: 'ref-block' }, el('h2', { text: 'Categories' }), host);
+}
+
+// spec names on our products that no category lists, and product types with no category: tick what to add
+function openSuggestionsModal(data, reload) {
+  const body = el('div', { class: 'stack-form' });
+  openRefModal('New specs and categories found', body, { wide: true, onClose: reload });
+  const attrBoxes = data.attributes.map(a => ({ a, box: el('input', { type: 'checkbox', checked: a.count / a.of >= 0.3 }) }));
+  const catBoxes = data.categories.map(c => ({ c, box: el('input', { type: 'checkbox', checked: true }) }));
+  const msg = el('p', { class: 'muted small', role: 'status' });
+  const addBtn = el('button', { type: 'button', class: 'btn' }, 'Add ticked');
+  addBtn.addEventListener('click', async () => {
+    addBtn.disabled = true;
+    try {
+      const r = await api('/api/categories/suggestions/apply', { method: 'POST', body: {
+        attributes: attrBoxes.filter(x => x.box.checked).map(x => ({ categoryId: x.a.categoryId, label: x.a.label })),
+        categories: catBoxes.filter(x => x.box.checked).map(x => x.c),
+      } });
+      msg.textContent = `Added ${r.attributes} attribute${r.attributes === 1 ? '' : 's'} and ${r.categories} categor${r.categories === 1 ? 'y' : 'ies'}; ${r.sorted} product${r.sorted === 1 ? '' : 's'} sorted. Nothing was fetched.`;
+      notify('ok', msg.textContent);
+    } catch (e) { msg.textContent = e.message; notify('error', e.message); }
+    addBtn.disabled = false;
+  });
+  body.append(
+    el('p', { class: 'muted small', text: 'Found in the specs already saved on your products. Nothing is added until you press the button.' }),
+    el('h3', { text: 'Specs not yet listed on a category' }),
+    attrBoxes.length
+      ? el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, ['', 'Category', 'Spec', 'On products', 'Example'].map(h => el('th', { text: h })))),
+        el('tbody', {}, attrBoxes.map(({ a, box }) => el('tr', {}, el('td', {}, box), el('td', { text: a.categoryName }), el('td', { text: a.label }),
+          el('td', { class: 'num', text: `${a.count} of ${a.of}` }), el('td', { class: 'small muted', text: a.sample }))))))
+      : el('p', { class: 'muted', text: 'Every spec found is already covered.' }),
+    el('h3', { text: 'Product types with no category' }),
+    catBoxes.length
+      ? el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+        el('thead', {}, el('tr', {}, ['', 'New category', 'Products', 'Starting specs'].map(h => el('th', { text: h })))),
+        el('tbody', {}, catBoxes.map(({ c, box }) => el('tr', {}, el('td', {}, box), el('td', { text: c.name }),
+          el('td', { class: 'num', text: String(c.products) }), el('td', { class: 'small muted', text: c.attributes.join(', ') || 'none found' }))))))
+      : el('p', { class: 'muted', text: 'No uncategorised product type needs a new category.' }),
+    el('div', { class: 'actions' }, addBtn),
+    msg);
 }
 
 function openCategoryModal(c, reload) {
