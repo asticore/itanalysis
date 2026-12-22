@@ -1078,6 +1078,7 @@ async function loadDashboard() {
     s.columns = data.columns || [];
     s.webSites = data.webSites || 0;
     s.sites = data.sites || [];
+    s.truncated = !!data.truncated;
     FILTER_LABELS.sitepage = Object.fromEntries([['any', 'missing a page on some site'], ...s.sites.map(x => [String(x.id), `no page on ${x.name}`])]);
     ensurePageCols();
     paintFilters();
@@ -1327,7 +1328,7 @@ function renderDashSummary() {
   const webU = list.filter(p => p.webUndercut).length;
   const wlU = list.filter(p => p.wholesaleUndercut).length;
   dashUI.cards.replaceChildren(
-    summaryCard('Products', list.length === state.dash.products.length ? list.length : `${list.length} of ${state.dash.products.length}`),
+    summaryCard('Products', (list.length === state.dash.products.length ? list.length : `${list.length} of ${state.dash.products.length}`) + (state.dash.truncated ? ' (list capped: narrow with brand or search)' : '')),
     summaryCard('Web lowest below median', webU, webU ? 'bad' : ''),
     summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''));
 }
