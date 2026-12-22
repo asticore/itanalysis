@@ -119,7 +119,7 @@ async function dashboard(env, url) {
   };
   const w = group(web.results), h = group(whole.results);
   // equivalents: prices of the other products in each product's group, same day
-  const [eqRows, ownDay, columns, custom, pageRows, mfrPages, mfrBrands, webCount, cleanRows] = await Promise.all([
+  const [eqRows, ownDay, columns, custom, pageRows, mfrPages, mfrBrands, webCount, cleanRows, sitesRes, ppUrls] = await Promise.all([
     env.DB.prepare('SELECT product_id, group_id FROM product_equivalents').all(),
     env.DB.prepare('SELECT product_id, price FROM own_prices WHERE day = ?').bind(day).all(),
     listColumns(env),
@@ -131,11 +131,16 @@ async function dashboard(env, url) {
          WHERE c.kind = 'web' AND c.domain IS NOT NULL AND TRIM(c.domain) != '' GROUP BY pp.product_id`
       )
       .all(),
-    env.DB.prepare('SELECT product_id FROM manufacturer_pages').all(),
+    env.DB.prepare('SELECT product_id, url FROM manufacturer_pages').all(),
     env.DB.prepare("SELECT LOWER(TRIM(brand)) AS b FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != ''").all(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM competitors WHERE ${WEB_WITH_DOMAIN}`).first(),
     env.DB.prepare('SELECT product_id, key, text, num, unit, raw FROM product_spec_clean').all(),
+    env.DB.prepare(`SELECT id, name, domain FROM competitors WHERE ${WEB_WITH_DOMAIN} ORDER BY name`).all(),
+    env.DB.prepare('SELECT product_id, competitor_id, url FROM product_pages').all(),
   ]);
+  const ppBy = new Map();
+  for (const r of ppUrls.results) (ppBy.get(r.product_id) || ppBy.set(r.product_id, {}).get(r.product_id))[r.competitor_id] = r.url;
+  const mfrUrlBy = new Map(mfrPages.results.map((r) => [r.product_id, r.url]));
   const cleanBy = new Map();
   for (const r of cleanRows.results) (cleanBy.get(r.product_id) || cleanBy.set(r.product_id, []).get(r.product_id)).push(r);
   const pagesBy = new Map(pageRows.results.map((r) => [r.product_id, r.n]));
@@ -171,6 +176,8 @@ async function dashboard(env, url) {
       specs: sp,
       pages: pagesBy.get(p.id) || 0,
       mfrPage: mfrPageSet.has(p.id),
+      mfrUrl: mfrUrlBy.get(p.id) || null,
+      sitePages: ppBy.get(p.id) || {},
       mfrSite: !!p.brand && mfrBrandSet.has(p.brand.trim().toLowerCase()),
       web: ws, wholesale: hs,
       equiv: equivOf(p.id),
@@ -181,7 +188,7 @@ async function dashboard(env, url) {
       wholesaleUndercut: p.own != null && hs.low != null && hs.low < p.own,
     };
   });
-  return json({ day, products: out, columns, webSites: webCount?.n || 0 });
+  return json({ day, products: out, columns, webSites: webCount?.n || 0, sites: sitesRes.results });
 }
 
 const NO_BRAND = '(none)';
@@ -2663,6 +2670,92 @@ async function enrichedBody(env, id) {
   return { id, enriched, product: productRow(p) };
 }
 
+// after a brand change: auto-found manufacturer pages of another brand's site are dropped; hand-set pages move to the new brand's manufacturer when it has one
+async function afterRetag(env, ids) {
+  for (let i = 0; i < ids.length; i += 50) {
+    const part = ids.slice(i, i + 50), q = part.map(() => '?').join(',');
+    await env.DB.batch([
+      env.DB.prepare(
+        `DELETE FROM manufacturer_pages WHERE manual = 0 AND product_id IN (${q}) AND manufacturer_id IS NOT (
+           SELECT m.id FROM products p JOIN manufacturers m ON TRIM(m.brand) = TRIM(p.brand) COLLATE NOCASE WHERE p.id = manufacturer_pages.product_id)`
+      ).bind(...part),
+      env.DB.prepare(
+        `UPDATE manufacturer_pages SET manufacturer_id = COALESCE((
+           SELECT m.id FROM products p JOIN manufacturers m ON TRIM(m.brand) = TRIM(p.brand) COLLATE NOCASE WHERE p.id = manufacturer_pages.product_id), manufacturer_id)
+         WHERE manual = 1 AND product_id IN (${q})`
+      ).bind(...part),
+      env.DB.prepare(`DELETE FROM manufacturer_misses WHERE product_id IN (${q})`).bind(...part),
+    ]);
+  }
+}
+
+// POST /api/products/retag { ids: [..] | from_brand, brand, domain? } sets the brand on many products; domain creates the manufacturer when none exists
+async function retagProducts(env, request) {
+  await ensureExtraTables(env);
+  const b = (await request.json().catch(() => null)) || {};
+  const brand = clean(b.brand);
+  if (!brand) return json({ error: 'brand required' }, 400);
+  let ids = Array.isArray(b.ids) ? b.ids.map(Number).filter(Number.isInteger) : [];
+  if (!ids.length && clean(b.from_brand)) {
+    ids = (await env.DB.prepare('SELECT id FROM products WHERE TRIM(brand) = ? COLLATE NOCASE').bind(clean(b.from_brand)).all()).results.map((r) => r.id);
+  }
+  if (!ids.length) return json({ error: 'no products to retag' }, 400);
+  if (ids.length > 5000) return json({ error: 'too many products at once (max 5000)' }, 400);
+  // keep the spelling of an existing brand
+  const known = await env.DB.prepare('SELECT brand FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first()
+    || await env.DB.prepare('SELECT TRIM(brand) AS brand FROM products WHERE TRIM(brand) = ? COLLATE NOCASE LIMIT 1').bind(brand).first();
+  const name = known?.brand || brand;
+  let createdMfr = false;
+  if (!(await env.DB.prepare('SELECT id FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(name).first())) {
+    if (b.create_manufacturer !== false) {
+      await env.DB.prepare('INSERT INTO manufacturers (brand, domain) VALUES (?, ?)').bind(name, clean(b.domain)).run();
+      createdMfr = true;
+    }
+  } else if (clean(b.domain)) {
+    await env.DB.prepare("UPDATE manufacturers SET domain = ? WHERE brand = ? COLLATE NOCASE AND (domain IS NULL OR TRIM(domain) = '')").bind(clean(b.domain), name).run();
+  }
+  for (let i = 0; i < ids.length; i += 50) {
+    const part = ids.slice(i, i + 50);
+    await env.DB.prepare(`UPDATE products SET brand = ? WHERE id IN (${part.map(() => '?').join(',')})`).bind(name, ...part).run();
+  }
+  await afterRetag(env, ids);
+  return json({ ok: true, brand: name, retagged: ids.length, createdManufacturer: createdMfr });
+}
+
+// PUT /api/products/:id/manufacturer-page { url } saves a hand-picked page without fetching it; DELETE clears it
+async function setManufacturerPage(env, id, request, del) {
+  await ensureExtraTables(env);
+  const p = await env.DB.prepare('SELECT id, brand, source_url FROM products WHERE id = ?').bind(id).first();
+  if (!p) return json({ error: 'not found' }, 404);
+  if (del) {
+    await env.DB.prepare('DELETE FROM manufacturer_pages WHERE product_id = ?').bind(id).run();
+    return json({ ok: true, cleared: true });
+  }
+  const b = (await request.json().catch(() => null)) || {};
+  const raw = clean(b.url);
+  let u;
+  try { u = new URL(raw); } catch { return json({ error: 'not a valid URL' }, 400); }
+  if (!/^https?:$/.test(u.protocol)) return json({ error: 'URL must start with http:// or https://' }, 400);
+  const brand = clean(p.brand);
+  if (!brand) return json({ error: 'Set the product brand first: the page belongs to the brand’s manufacturer.' }, 400);
+  let m = await env.DB.prepare('SELECT id, domain FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first();
+  if (!m) {
+    const r = await env.DB.prepare('INSERT INTO manufacturers (brand, domain) VALUES (?, ?)').bind(brand, u.hostname.replace(/^www\./, '')).run();
+    m = { id: r.meta.last_row_id };
+  } else if (!clean(m.domain)) {
+    await env.DB.prepare('UPDATE manufacturers SET domain = ? WHERE id = ?').bind(u.hostname.replace(/^www\./, ''), m.id).run();
+  }
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO manufacturer_pages (product_id, manufacturer_id, url, checked_at, manual) VALUES (?1, ?2, ?3, NULL, 1)
+       ON CONFLICT (product_id) DO UPDATE SET manufacturer_id = ?2, url = ?3, manual = 1`
+    ).bind(id, m.id, u.href),
+    env.DB.prepare('UPDATE products SET source_url = COALESCE(source_url, ?) WHERE id = ?').bind(u.href, id),
+    env.DB.prepare('DELETE FROM manufacturer_misses WHERE product_id = ?').bind(id),
+  ]);
+  return json({ ok: true, url: u.href });
+}
+
 async function updateProduct(env, id, request) {
   const b = await request.json().catch(() => ({}));
   const specs = b.specs && typeof b.specs === 'object' && !Array.isArray(b.specs) ? JSON.stringify(b.specs) : null;
@@ -2674,6 +2767,7 @@ async function updateProduct(env, id, request) {
     .bind(clean(b.name), clean(b.brand), clean(b.description), specs, id)
     .run();
   if (!r.meta.changes) return json({ error: 'not found' }, 404);
+  if (clean(b.brand)) await afterRetag(env, [id]);
   const p = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(id).first();
   return json({ ok: true, product: productRow(p) });
 }
@@ -3293,7 +3387,7 @@ function recipePatch(recipe, b) {
 async function createManufacturer(env, request) {
   const b = await request.json().catch(() => ({}));
   const brand = clean(b.brand), domain = clean(b.domain);
-  if (!brand || !domain) return json({ error: 'brand and domain required' }, 400);
+  if (!brand) return json({ error: 'brand required' }, 400);
   if (await env.DB.prepare('SELECT id FROM manufacturers WHERE brand = ? COLLATE NOCASE').bind(brand).first()) {
     return json({ error: `${brand} already has a manufacturer website` }, 409);
   }
@@ -5503,6 +5597,10 @@ export default {
       if (path === '/api/brands' && method === 'GET') return await brands(env);
       if (path === '/api/upload' && method === 'POST') return await upload(env, await request.json());
       let m;
+      if (path === '/api/products/retag' && method === 'POST') return await retagProducts(env, request);
+      if ((m = path.match(/^\/api\/products\/(\d+)\/manufacturer-page$/)) && (method === 'PUT' || method === 'DELETE')) {
+        return await setManufacturerPage(env, +m[1], request, method === 'DELETE');
+      }
       if (path === '/api/products/add-from-sites' && method === 'POST') return await addProductsFromSites(env, request);
       if ((m = path.match(/^\/api\/products\/(\d+)\/suggestions$/)) && method === 'GET') return await productSuggestions(env, +m[1]);
       if (path === '/api/products' && method === 'POST') return await addProduct(env, request);
