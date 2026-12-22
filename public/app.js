@@ -276,6 +276,7 @@ const moveTo = (hash, then) => () => {
 const ROUTES = [
   { test: /^\/?$/, nav: 'dashboard', view: viewDashboard },
   { test: /^\/product\/([^/]+)$/, nav: 'dashboard', view: viewProduct },
+  { test: /^\/retailers$/, nav: 'retailers', view: viewRetailers },
   { test: /^\/references$/, nav: 'references', view: viewReferences },
   { test: /^\/upload$/, nav: 'references', view: moveTo('#/references?tab=feeds') },
   { test: /^\/feeds$/, nav: 'references', view: moveTo('#/references?tab=feeds') },
@@ -2290,6 +2291,34 @@ const REF_TABS = [
   { id: 'retail', label: 'Retail website feeds' },
   { id: 'discover', label: 'Find new websites' },
 ];
+
+async function viewRetailers() {
+  const sel = el('select', { 'aria-label': 'Period' },
+    el('option', { value: '0', text: 'All time' }), el('option', { value: '30', text: 'Last 30 days' }),
+    el('option', { value: '90', text: 'Last 90 days' }));
+  const box = el('div', { class: 'table-wrap' });
+  const note = el('p', { class: 'muted' });
+  let sortKey = 'belowPct', data = null;
+  const pct = v => v == null ? '—' : (v * 100).toFixed(1) + '%';
+  const draw = () => {
+    if (!data) return;
+    const rs = [...data.retailers].sort((a, b) => (b[sortKey] ?? -1) - (a[sortKey] ?? -1) || a.name.localeCompare(b.name));
+    const th = (label, key) => el('th', { class: 'num' }, el('button', { type: 'button', class: 'linkish', onclick: () => { sortKey = key; draw(); } }, label + (sortKey === key ? ' ▼' : '')));
+    box.replaceChildren(el('table', { class: 'data' },
+      el('thead', {}, el('tr', {}, el('th', { text: 'Retailer' }), th('Likely below market', 'belowPct'), th('Likely lowest in market', 'lowestPct'), th('Compared', 'compared'))),
+      el('tbody', {}, rs.map(r => el('tr', {}, el('td', { text: r.name }), el('td', { class: 'num', text: pct(r.belowPct) }),
+        el('td', { class: 'num', text: pct(r.lowestPct) }), el('td', { class: 'num', text: r.compared })))))); 
+    note.textContent = `Market = median of all website prices for a product on a day. Only product-days with 2+ website prices count (${data.marketPoints} so far). Compared = how many of the retailer's prices were checked against a market.`;
+  };
+  const load = async () => {
+    box.replaceChildren(el('p', { class: 'muted', text: 'Loading…' }));
+    data = await api('/api/retailer-odds?days=' + sel.value);
+    draw();
+  };
+  sel.addEventListener('change', load);
+  await load();
+  return el('section', {}, el('h1', { text: 'Retailers' }), el('p', {}, 'Period ', sel), box, note);
+}
 
 async function viewReferences(match, params) {
   const tab = REF_TABS.some(t => t.id === params.get('tab')) ? params.get('tab') : 'manufacturers';
