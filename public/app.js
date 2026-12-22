@@ -1095,42 +1095,65 @@ async function loadDashboard() {
 }
 
 
-// set the brand (manufacturer) on every product the table currently shows; optionally create the manufacturer
+// search the saved manufacturers and pick one; the manufacturer's website comes with it, so no address is typed.
+// returns { node, get() } where get() is the picked manufacturer (or null)
+function manufacturerPicker(initialBrand, onChange) {
+  let all = [], picked = null;
+  const input = el('input', { type: 'search', placeholder: 'Search manufacturers…', 'aria-label': 'Search manufacturers', autocomplete: 'off' });
+  const status = el('p', { class: 'small muted', role: 'status', text: 'Loading manufacturers…' });
+  const results = el('div', { class: 'stack-form', role: 'listbox', 'aria-label': 'Manufacturers', style: 'max-height:14rem;overflow:auto;gap:.25rem' });
+  const choose = m => {
+    picked = m;
+    input.value = m.brand;
+    status.textContent = m.domain ? `Selected ${m.brand} (${m.domain}).` : `Selected ${m.brand}. It has no website saved yet; add one on the References tab.`;
+    draw();
+    if (onChange) onChange(m);
+  };
+  function draw() {
+    const q = input.value.trim().toLowerCase();
+    const hits = all.filter(m => !q || m.brand.toLowerCase().includes(q) || (m.domain || '').toLowerCase().includes(q)).slice(0, 50);
+    results.replaceChildren(...(hits.length ? hits.map(m => el('button', {
+      type: 'button', role: 'option', class: 'btn ghost', 'aria-selected': picked && picked.id === m.id ? 'true' : 'false',
+      style: 'text-align:left;justify-content:flex-start',
+      onclick: () => choose(m),
+    }, picked && picked.id === m.id ? '✓ ' : '', m.brand, m.domain ? ` · ${m.domain}` : ' · no website')) : [el('p', { class: 'small muted', text: all.length ? 'No manufacturer matches. Add it on the References tab first.' : 'No manufacturers saved yet. Add one on the References tab first.' })]));
+  }
+  input.addEventListener('input', () => { if (picked && input.value.trim() !== picked.brand) { picked = null; if (onChange) onChange(null); status.textContent = 'Pick a manufacturer from the list.'; } draw(); });
+  api('/api/manufacturers').then(r => {
+    all = r.manufacturers || [];
+    const cur = initialBrand && all.find(m => m.brand.toLowerCase() === initialBrand.trim().toLowerCase());
+    if (cur) choose(cur); else { status.textContent = 'Pick a manufacturer from the list.'; draw(); }
+  }).catch(e => { status.textContent = `Could not load manufacturers: ${e.message}`; });
+  return { node: el('div', { class: 'stack-form' }, input, status, results), input, get: () => picked };
+}
+
+// set the brand (manufacturer) on every product the table currently shows, picked from the saved manufacturers
 async function openRetagModal() {
   const rows = visibleProducts();
   if (!rows.length) { notify('error', 'No products shown to retag.'); return; }
-  const brandIn = el('input', { type: 'text', list: 'retag-brands', required: true, placeholder: 'Manufacturer / brand', 'aria-label': 'New brand' });
-  const list = el('datalist', { id: 'retag-brands' });
-  const domainIn = el('input', { type: 'text', placeholder: 'manufacturer.com (only needed for a new manufacturer)', 'aria-label': 'Manufacturer website' });
-  const btn = el('button', { type: 'submit', class: 'btn' }, `Retag ${rows.length} product${rows.length === 1 ? '' : 's'}`);
+  const btn = el('button', { type: 'submit', class: 'btn', disabled: true }, `Retag ${rows.length} product${rows.length === 1 ? '' : 's'}`);
+  const picker = manufacturerPicker('', m => { btn.disabled = !m; });
   const form = el('form', {
     class: 'stack-form',
     onsubmit: async e => {
       e.preventDefault();
-      const brand = brandIn.value.trim();
-      if (!brand) return;
+      const m = picker.get();
+      if (!m) return;
       btn.disabled = true;
       try {
-        const r = await api('/api/products/retag', { method: 'POST', body: { ids: rows.map(p => p.id), brand, domain: domainIn.value.trim() || undefined } });
+        const r = await api('/api/products/retag', { method: 'POST', body: { ids: rows.map(p => p.id), brand: m.brand } });
         closeRefModal();
-        notify('ok', `${r.retagged} product${r.retagged === 1 ? '' : 's'} now tagged ${r.brand}${r.createdManufacturer ? ' (manufacturer added)' : ''}.`);
+        notify('ok', `${r.retagged} product${r.retagged === 1 ? '' : 's'} now tagged ${r.brand}.`);
         loadBrands();
         loadDashboard();
       } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
     },
   },
-  el('p', { class: 'small', text: `Sets the brand on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). A manufacturer is created for a new brand. Pages found automatically on the old brand’s site are cleared; pages you set by hand are kept.` }),
-  el('label', { class: 'field' }, el('span', { text: 'New brand' }), brandIn, list),
-  el('label', { class: 'field' }, el('span', { text: 'Manufacturer website (optional)' }), domainIn),
+  el('p', { class: 'small', text: `Sets the manufacturer on the ${rows.length} product${rows.length === 1 ? '' : 's'} the table shows now (${filterLabel() || 'no filters'}). Search and pick one; its website is used automatically. Pages found automatically on the old brand’s site are cleared; pages you set by hand are kept.` }),
+  picker.node,
   el('div', { class: 'actions' }, btn));
   openRefModal('Retag products', form);
-  try {
-    const r = await api('/api/manufacturers');
-    const names = new Set((r.manufacturers || []).map(m => m.brand));
-    for (const b of (state.dash.brands?.brands || [])) names.add(b.brand);
-    list.replaceChildren(...[...names].sort((a, b) => a.localeCompare(b)).map(n => el('option', { value: n })));
-  } catch {}
-  brandIn.focus();
+  picker.input.focus();
 }
 
 async function loadBrands() {
@@ -4672,9 +4695,7 @@ function productDetails(id, product, data = {}) {
   });
 
   const nameIn = el('input', { type: 'text', name: 'name', value: product.name || '', 'aria-label': 'Name' });
-  const brandIn = el('input', { type: 'text', name: 'brand', value: product.brand || '', 'aria-label': 'Brand', list: 'product-brands' });
-  const brandList = el('datalist', { id: 'product-brands' });
-  api('/api/manufacturers').then(r => brandList.replaceChildren(...(r.manufacturers || []).map(m => el('option', { value: m.brand })))).catch(() => {});
+  const brandPick = manufacturerPicker(product.brand || '');
   const descIn = el('textarea', { rows: 5, name: 'description', 'aria-label': 'Description', text: product.description || '' });
   const saveBtn = el('button', { type: 'submit', class: 'btn' }, 'Save details');
   const editForm = el('form', {
@@ -4687,7 +4708,7 @@ function productDetails(id, product, data = {}) {
           method: 'PUT',
           body: {
             name: nameIn.value.trim(),
-            brand: brandIn.value.trim(),
+            brand: brandPick.get() ? brandPick.get().brand : (brandPick.input.value.trim() ? product.brand || '' : ''),
             description: descIn.value.trim(),
           },
         });
@@ -4700,7 +4721,7 @@ function productDetails(id, product, data = {}) {
     },
   },
   el('label', { class: 'field' }, el('span', { text: 'Name' }), nameIn),
-  el('label', { class: 'field' }, el('span', { text: 'Brand / manufacturer (pick one or type a new one)' }), brandIn, brandList),
+  el('label', { class: 'field' }, el('span', { text: 'Manufacturer (search and pick; clear the box to remove it)' }), brandPick.node),
   el('label', { class: 'field' }, el('span', { text: 'Description' }), descIn),
   el('div', { class: 'actions' }, saveBtn));
 
