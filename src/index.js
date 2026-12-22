@@ -3077,7 +3077,14 @@ async function enrichProduct(env, productId) {
 
 // ---------- equivalents, manufacturer sites, custom columns, settings ----------
 // Created on first API call (like product_pages); listed in schema.sql for reference.
+// once per isolate: every call used to repeat ~10 schema round trips to D1
+let extraTablesReady = false;
 async function ensureExtraTables(env) {
+  if (extraTablesReady) return;
+  await ensureExtraTablesOnce(env);
+  extraTablesReady = true;
+}
+async function ensureExtraTablesOnce(env) {
   await env.DB.batch(
     [
       `CREATE TABLE IF NOT EXISTS product_equivalents (
