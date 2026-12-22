@@ -2171,6 +2171,62 @@ async function testSitemapRoot(env, table, id, request) {
   }
 }
 
+// POST .../sitemap/import { files: [{ name, text }] }: for sites that block the Worker (bot protection). The user opens the sitemap
+// in their own browser, saves it, and picks the file(s) here; the pages are stored exactly as if the site had been indexed.
+// No request is made to the site. A sitemap list (index) file returns the child sitemap addresses still to be saved and imported.
+async function importSitemapFiles(env, table, id, request) {
+  const t = siteTable(table);
+  const c = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
+  if (!c) return json({ error: 'not found' }, 404);
+  if (!clean(c.domain)) return json({ error: 'Save a website address first.' }, 400);
+  const pageTable = t === 'manufacturers' ? 'manufacturer_site_pages' : 'site_pages';
+  const idCol = t === 'manufacturers' ? 'manufacturer_id' : 'competitor_id';
+  const b = (await request.json().catch(() => null)) || {};
+  const files = (Array.isArray(b.files) ? b.files : []).slice(0, 60);
+  if (!files.length) return json({ error: 'no files' }, 400);
+  const bare = (h) => h.replace(/^www\./, '');
+  const host = new URL(baseOf(c)).host;
+  const sameHost = (h) => bare(h) === bare(host) || bare(h).endsWith('.' + bare(host));
+  const rows = [], dupe = new Set(), children = [];
+  let off = 0, productLike = 0;
+  for (const f of files) {
+    const text = String(f?.text || '');
+    if (!text.trim()) continue;
+    const parsed = parseSitemapXml(text, clean(f.url) && /^https?:\/\//i.test(f.url) ? f.url : `${baseOf(c)}/sitemap.xml`);
+    children.push(...parsed.children);
+    for (const e of parsed.entries) {
+      if (rows.length >= 150000) break;
+      try {
+        const x = new URL(e.url);
+        if (!sameHost(x.host)) { off++; continue; }
+        if (dupe.has(x.href)) continue;
+        dupe.add(x.href);
+        if (pageKind(x.pathname, true) === 'product') productLike++;
+        rows.push([x.href, e.title]);
+      } catch {}
+    }
+  }
+  const stmts = [];
+  for (let i = 0; i < rows.length; i += 250) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO ${pageTable} (${idCol}, url, name)
+       SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?) WHERE true
+       ON CONFLICT (${idCol}, url) DO UPDATE SET name = COALESCE(${pageTable}.name, excluded.name)`
+    ).bind(id, JSON.stringify(rows.slice(i, i + 250))));
+  }
+  for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
+  const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${pageTable} WHERE ${idCol} = ?`).bind(id).first())?.n || 0;
+  const verdict = sitemapVerdict(total, productLike, files.length);
+  const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(id).first();
+  const recipe = { ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}), pageCount: total, indexedAt: new Date().toISOString(), importedAt: new Date().toISOString(), listsProducts: verdict.lists, listsProductsNote: verdict.note };
+  try {
+    const sample = (await env.DB.prepare(`SELECT url, name FROM ${pageTable} WHERE ${idCol} = ? LIMIT 20000`).bind(id).all()).results;
+    recipe.urlStyle = buildMatcher(await productsForMatching(env)).profile(sample);
+  } catch {}
+  await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
+  return json({ stored: rows.length, pages: total, otherSite: off, childSitemaps: [...new Set(children)].slice(0, 100), note: verdict.note });
+}
+
 async function remapSite(env, table, id, body) {
   const t = siteTable(table);
   const row = await env.DB.prepare(`SELECT * FROM ${t} WHERE id = ?`).bind(id).first();
@@ -6282,6 +6338,7 @@ export default {
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap-suggestions$/)) && method === 'GET') return await sitemapSuggestions(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2]);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap$/)) && method === 'POST') return await saveSitemapRoots(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap\/test$/)) && method === 'POST') return await testSitemapRoot(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
+      if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap\/import$/)) && method === 'POST') return await importSitemapFiles(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'competitors', +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/analyze$/)) && method === 'POST') return await analyzeSite(env, 'manufacturers', +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'competitors', +m[1], await request.json().catch(() => ({})));
