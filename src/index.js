@@ -274,8 +274,8 @@ const uaHeaders = (env) => ({
 
 // thrown when a site signals it does not want us right now
 class Blocked extends Error {
-  constructor(status, ms) {
-    super(`blocked: HTTP ${status}`);
+  constructor(status, ms, why) {
+    super(`blocked: ${why || `HTTP ${status}`}`);
     this.blocked = true;
     this.ms = ms;
   }
@@ -293,15 +293,80 @@ function checkBlock(r) {
   }
 }
 
+// ---------- shared per-site pacing ----------
+// One row per host in D1. Every page fetch reserves the next free slot there, so two tabs, a double click or
+// Check-all during a bulk pull still reach a site one request at a time, spaced by at least its Crawl-delay.
+// errs counts consecutive 5xx answers; three in a row pause the site for an hour.
+const MAX_SLOT_WAIT_MS = 25000;
+const SERVER_ERR_PAUSE_MS = 3600 * 1000;
+let throttleReady = false;
+async function ensureThrottle(env) {
+  if (throttleReady) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0)').run();
+  throttleReady = true;
+}
+const hostOf = (url) => { try { return new URL(url).hostname.toLowerCase(); } catch { return null; } };
+
+// remember a site's robots.txt Crawl-delay so every later request waits that long
+async function setSiteGap(env, host, crawlDelaySec) {
+  if (!host) return;
+  await ensureThrottle(env);
+  const ms = Math.min(60000, Math.round((crawlDelaySec || 0) * 1000));
+  await env.DB.prepare('INSERT INTO site_throttle (host, gap_ms) VALUES (?1, ?2) ON CONFLICT(host) DO UPDATE SET gap_ms = ?2').bind(host, ms).run();
+}
+
+// wait for this host's next free slot (min gap minMs + 0-1.5s jitter, or its Crawl-delay if longer)
+async function paceHost(env, url, minMs = 2000) {
+  const host = hostOf(url);
+  if (!host) return;
+  await ensureThrottle(env);
+  const now = Date.now();
+  const base = Math.round(minMs + Math.random() * 1500);
+  const row = await env.DB.prepare(
+    'INSERT INTO site_throttle (host, next_at) VALUES (?1, ?2 + ?3) ON CONFLICT(host) DO UPDATE SET next_at = MAX(next_at, ?2) + MAX(gap_ms, ?3) RETURNING next_at, gap_ms'
+  ).bind(host, now, base).first();
+  const slot = row.next_at - Math.max(row.gap_ms || 0, base);
+  const wait = slot - now;
+  if (wait > 0) await sleep(Math.min(wait, MAX_SLOT_WAIT_MS));
+}
+
+// after an answer: a run of server errors slows the site, then pauses it; a good answer resets the count
+async function noteResponse(env, url, status) {
+  const host = hostOf(url);
+  if (!host) return;
+  await ensureThrottle(env);
+  if (status >= 500 && status !== 503) {
+    const row = await env.DB.prepare('UPDATE site_throttle SET errs = errs + 1, next_at = MAX(next_at, ?2) + 30000 WHERE host = ?1 RETURNING errs').bind(host, Date.now()).first();
+    if (row && row.errs >= 3) {
+      await env.DB.prepare('UPDATE site_throttle SET errs = 0 WHERE host = ?').bind(host).run();
+      throw new Blocked(status, SERVER_ERR_PAUSE_MS, `HTTP ${status} three times in a row`);
+    }
+  } else if (status < 400) {
+    await env.DB.prepare('UPDATE site_throttle SET errs = 0 WHERE host = ?1 AND errs > 0').bind(host).run();
+  }
+}
+
+// a "200 OK" that is really a bot wall (Cloudflare, Incapsula, PerimeterX, DataDome, captcha pages)
+const CHALLENGE_TITLE = /<title[^>]*>\s*(just a moment|attention required|access denied|pardon our interruption|are you a (human|robot)|security check|verify you are (a )?human|request blocked|you have been blocked|checking your browser|robot check|human verification)/i;
+const CHALLENGE_MARK = /cf-browser-verification|challenge-platform|_Incapsula_Resource|px-captcha|captcha-delivery\.com|id="challenge-form"|cf-turnstile/i;
+function looksChallenged(html) {
+  if (CHALLENGE_TITLE.test(html.slice(0, 6000))) return true;
+  return html.length < 40000 && CHALLENGE_MARK.test(html) && !/ld\+json|itemprop=["']price/i.test(html);
+}
+
 async function get(env, url) {
+  await paceHost(env, url);
   const r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
   checkBlock(r);
+  await noteResponse(env, url, r.status);
   if (!r.ok) {
     const e = new Error(`${r.status} ${url}`);
     e.status = r.status;
     throw e;
   }
-  return { html: await r.text(), url: r.url };
+  const html = await r.text();
+  if (looksChallenged(html)) throw new Blocked(200, DEFAULT_BLOCK_MS, 'bot check page instead of the product page');
+  return { html, url: r.url };
 }
 
 // the active back-off until (ISO) for a competitor, or null
@@ -364,7 +429,10 @@ function parseRobots(txt) {
 
 async function loadRobots(env, comp, base) {
   const recipe = comp.recipe ? JSON.parse(comp.recipe) : {};
-  if (recipe.robots && Date.now() - Date.parse(recipe.robots.fetchedAt) < ROBOTS_TTL_MS) return recipe.robots;
+  if (recipe.robots && Date.now() - Date.parse(recipe.robots.fetchedAt) < ROBOTS_TTL_MS) {
+    await setSiteGap(env, hostOf(base), recipe.robots.crawlDelay);
+    return recipe.robots;
+  }
   let robots;
   try {
     const r = await fetch(`${base}/robots.txt`, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
@@ -379,6 +447,7 @@ async function loadRobots(env, comp, base) {
   }
   robots = { fetchedAt: new Date().toISOString(), ...robots };
   recipe.robots = robots;
+  await setSiteGap(env, hostOf(base), robots.crawlDelay);
   comp.recipe = JSON.stringify(recipe); // keep the in-memory row in step with the saved one
   await env.DB.prepare(`UPDATE ${siteTable(comp._table)} SET recipe = ? WHERE id = ?`).bind(comp.recipe, comp.id).run();
   return robots;
@@ -680,12 +749,16 @@ const normGtin = (v) => clean(v)?.replace(/\D/g, '').replace(/^0+/, '') || null;
 const normText = (v) => clean(v)?.toLowerCase() || null;
 
 async function fetchXml(env, url) {
+  await paceHost(env, url, 1000);
   const r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', cf: { cacheTtl: 0 } });
   checkBlock(r);
+  await noteResponse(env, url, r.status);
   if (!r.ok) throw new Error(`${r.status} ${url}`);
   let body = r.body;
   if (new URL(url).pathname.toLowerCase().endsWith('.gz')) body = body.pipeThrough(new DecompressionStream('gzip'));
-  return new Response(body).text();
+  const text = await new Response(body).text();
+  if (/^\s*<(!doctype html|html)/i.test(text) && looksChallenged(text)) throw new Blocked(200, DEFAULT_BLOCK_MS, 'bot check page instead of the sitemap');
+  return text;
 }
 
 const sitemapLocs = (xml) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => m[1].replace(/&amp;/g, '&'));

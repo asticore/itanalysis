@@ -216,6 +216,20 @@ let dashUI = null;
 // Each click pulls one batch (PULL_BATCH products); nothing continues on its own. The next click picks up
 // where the last batch stopped, as long as the table still shows the same products.
 const PULL_BATCH = 20;
+// Lanes (one per site) start staggered and walk products in a random order, so no site sees a fixed rhythm
+// and all sites are not hit in the same instant. Consecutive misses slow a lane down.
+const LANE_STAGGER_MS = 1500;
+const MISS_SLOW_AFTER = 3;
+const MISS_SLOW_STEP_MS = 3000;
+const MISS_SLOW_MAX_MS = 20000;
+const idleMs = (ms) => new Promise(res => setTimeout(res, ms));
+const laneStart = (i) => idleMs(i * LANE_STAGGER_MS + Math.random() * 3000);
+const shuffled = (n) => {
+  const a = Array.from({ length: n }, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+};
+const missPause = (misses) => misses >= MISS_SLOW_AFTER ? idleMs(Math.min(MISS_SLOW_MAX_MS, MISS_SLOW_STEP_MS * (misses - MISS_SLOW_AFTER + 1))) : null;
 const pull = {
   running: false,
   key: '',        // which products the remaining list belongs to (the ids the table showed)
@@ -1168,9 +1182,14 @@ async function startBulkPull() {
 
   // one lane per site, run side by side; each lane checks one product at a time so a site sees one request at a time
   const finished = products.map(() => 0);   // lanes done per product; a product leaves the queue once every lane has done it
-  await Promise.all(pull.lanes.map(async lane => {
-    for (const [i, p] of products.entries()) {
+  await Promise.all(pull.lanes.map(async (lane, li) => {
+    await laneStart(li);
+    let misses = 0;
+    for (const i of shuffled(products.length)) {
+      const p = products[i];
       if (pull.stop || lane.blocked) break;
+      await missPause(misses);
+      if (pull.stop) break;
       let r;
       try {
         r = await api('/api/check', { method: 'POST', body: { product_id: p.id, competitor_id: lane.id, bulk: true } });
@@ -1190,6 +1209,7 @@ async function startBulkPull() {
         lane.failed++; pull.failed++;
         pull.errors.push(`${lane.name} · ${p.name || p.sku || p.id}: ${r?.error || 'no price found'}`);
       }
+      misses = r && r.price !== null && r.price !== undefined ? 0 : misses + 1;
       finished[i]++;
       paintBulk();
     }
@@ -2362,13 +2382,19 @@ async function startMfrIndex() {
     total: lanes.reduce((n, l) => n + l.total, 0),
   });
   paintMfrIndex();
-  await Promise.all(lanes.map(async lane => {
-    for (const id of lane.ids) {
+  await Promise.all(lanes.map(async (lane, li) => {
+    await laneStart(li);
+    let misses = 0;
+    for (const k of shuffled(lane.ids.length)) {
+      const id = lane.ids[k];
       if (mfrIndex.stop || lane.blocked) break;
+      await missPause(misses);
+      if (mfrIndex.stop) break;
       try {
         await api(`/api/products/${encodeURIComponent(id)}/manufacturer`, { method: 'POST', body: { bulk: true } });
-        lane.found++; mfrIndex.found++;
+        lane.found++; mfrIndex.found++; misses = 0;
       } catch (e) {
+        misses++;
         if (e.status === 401) mfrIndex.stop = true;
         if (e.status === 409) lane.blocked = true;
         else { mfrIndex.missed++; mfrIndex.errors.push(`${lane.brand} · product ${id}: ${e.message}`); }
@@ -2787,16 +2813,22 @@ function openMatchModal(mfrs) {
       .filter(l => l.rows.length);
     Object.assign(S, { running: true, stop: false, done: 0, found: 0, missed: 0, errors: [], lanes, total: lanes.reduce((n, l) => n + l.rows.length, 0) });
     paint();
-    await Promise.all(lanes.map(async lane => {
-      for (const r of lane.rows) {
+    await Promise.all(lanes.map(async (lane, li) => {
+      await laneStart(li);
+      let misses = 0;
+      for (const k of shuffled(lane.rows.length)) {
+        const r = lane.rows[k];
         if (S.stop || lane.blocked) break;
+        await missPause(misses);
+        if (S.stop) break;
         r.status = 'Reading page…'; paint();
         try {
           const res = await api(`/api/products/${encodeURIComponent(r.p.id)}/manufacturer`, { method: 'POST', body: { bulk: true, storedOnly: true } });
           r.status = res.filled && res.filled.length ? `Filled: ${res.filled.join(', ')}` : 'Read; nothing new to fill';
           r.p.pulled = true; r.tick = false; r.p.current = { url: res.url, manual: r.sel === 'link' || !!r.p.current?.manual };
-          r.sel = 'current'; lane.found++; S.found++;
+          r.sel = 'current'; lane.found++; S.found++; misses = 0;
         } catch (e) {
+          misses++;
           if (e.status === 401) S.stop = true;
           if (e.status === 409) { lane.blocked = true; r.status = 'Site asked us to back off'; }
           else { r.status = `Failed: ${e.message}`; S.missed++; S.errors.push(`${lane.m.brand} · ${r.p.sku || r.p.id}: ${e.message}`); }

@@ -1,8 +1,8 @@
 name: Deploy
 
+# Manual only: no run starts on push or pull request, so nothing here bills anyone.
+# The site is deployed from a local machine with `npx wrangler@4 deploy`.
 on:
-  push:
-    branches: [main, claude/dreamy-bohr-ld0j1a]
   workflow_dispatch:
 
 jobs:

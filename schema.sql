@@ -177,3 +177,6 @@ CREATE TABLE IF NOT EXISTS manufacturer_discovery (
   tried_at TEXT NOT NULL,
   found TEXT
 );
+
+-- one row per website host: next free request slot, robots Crawl-delay and consecutive 5xx count (created on first use too)
+CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0);
