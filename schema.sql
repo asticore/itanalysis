@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS products (
   name TEXT,
   brand TEXT,
   lifecycle TEXT,
+  extras TEXT,
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_products_ean ON products(ean);
