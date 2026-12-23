@@ -1063,6 +1063,17 @@ const AU_LOCALES = ['en-au', 'au', 'au-en'];
 const pickAuLocale = (counts) => AU_LOCALES.find((l) => counts[l]) || null;
 const normRegion = (v) => { const t = clean(v)?.toLowerCase().replace(/^\/+|\/+$/g, '').replace(/_/g, '-'); return t && /^[a-z]{2}(-[a-z]{2,4})?$|^all$/.test(t) ? t : null; };
 
+// sites that publish one sitemap per region and name it in the file (www_cisco_com_en_au_index.xml): keep the Australian
+// one, else US English, plus any file with no region. Needs 5+ regions so an ordinary file name is never mistaken for one.
+function pickRegionRoots(urls, wanted) {
+  if (wanted === 'all') return urls;
+  const fileRegion = (u) => (String(u).split('/').pop().match(/[_-]([a-z]{2})[_-]([a-z]{2})(?=[_.-])/i) || []).slice(1).join('-').toLowerCase() || null;
+  const found = new Set(urls.map(fileRegion).filter(Boolean));
+  if (found.size < 5) return urls;
+  const pick = [wanted, 'en-au', 'au-en', 'en-us'].find((l) => l && found.has(l));
+  return pick ? urls.filter((u) => { const l = fileRegion(u); return !l || l === pick; }) : urls;
+}
+
 // one sitemap file: an index lists child sitemaps, a urlset lists pages. Relative addresses resolve against the file.
 function parseSitemapXml(xml, fileUrl) {
   const abs = (u) => { try { return new URL(u.replace(/&amp;/g, '&'), fileUrl).href; } catch { return null; } };
@@ -1138,7 +1149,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       }
       if (!roots.length) roots = [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`];
     }
-    roots = [...new Set(roots)];
+    roots = pickRegionRoots([...new Set(roots)], normRegion(recipe0.regionPath));
     // usual locations are only tried when nothing named by the site (or typed in) could be read
     const guesses = [...new Set([...SITEMAP_GUESSES, '/sitemap.xml.gz', '/sitemap.txt', '/media/sitemap.xml', '/pub/sitemap/sitemap.xml'].map((x) => `${base}${x}`))]
       .filter((u) => !roots.includes(u)).slice(0, 8);
@@ -2188,7 +2199,7 @@ async function importSitemapFiles(env, table, id, request) {
   const host = new URL(baseOf(c)).host;
   const sameHost = (h) => bare(h) === bare(host) || bare(h).endsWith('.' + bare(host));
   const rows = [], dupe = new Set(), children = [];
-  let off = 0, productLike = 0;
+  let off = 0;
   for (const f of files) {
     const text = String(f?.text || '');
     if (!text.trim()) continue;
@@ -2201,7 +2212,6 @@ async function importSitemapFiles(env, table, id, request) {
         if (!sameHost(x.host)) { off++; continue; }
         if (dupe.has(x.href)) continue;
         dupe.add(x.href);
-        if (pageKind(x.pathname, true) === 'product') productLike++;
         rows.push([x.href, e.title]);
       } catch {}
     }
@@ -2216,11 +2226,12 @@ async function importSitemapFiles(env, table, id, request) {
   }
   for (let i = 0; i < stmts.length; i += 40) await env.DB.batch(stmts.slice(i, i + 40));
   const total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${pageTable} WHERE ${idCol} = ?`).bind(id).first())?.n || 0;
-  const verdict = sitemapVerdict(total, productLike, files.length);
+  const sample = (await env.DB.prepare(`SELECT url, name FROM ${pageTable} WHERE ${idCol} = ? LIMIT 20000`).bind(id).all()).results;
+  const likely = sample.filter((r) => { try { return pageKind(new URL(r.url).pathname, true) === 'product'; } catch { return false; } }).length;
+  const verdict = sitemapVerdict(total, sample.length ? Math.round((likely / sample.length) * total) : 0, files.length);
   const fresh = await env.DB.prepare(`SELECT recipe FROM ${t} WHERE id = ?`).bind(id).first();
   const recipe = { ...(fresh?.recipe ? JSON.parse(fresh.recipe) : {}), pageCount: total, indexedAt: new Date().toISOString(), importedAt: new Date().toISOString(), listsProducts: verdict.lists, listsProductsNote: verdict.note };
   try {
-    const sample = (await env.DB.prepare(`SELECT url, name FROM ${pageTable} WHERE ${idCol} = ? LIMIT 20000`).bind(id).all()).results;
     recipe.urlStyle = buildMatcher(await productsForMatching(env)).profile(sample);
   } catch {}
   await env.DB.prepare(`UPDATE ${t} SET recipe = ? WHERE id = ?`).bind(JSON.stringify(recipe), id).run();
@@ -2685,12 +2696,21 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       }
     }
 
-    // 1. product pages discovered from the sitemap, if any are stored for this competitor
+    // 1. product pages discovered from the sitemap. A site never indexed has its sitemap read first (bulk pulls only:
+    // one site per request there), so pages come from the list the site publishes rather than from guessed searches
     let hint = null;
-    const counts = await env.DB
+    const countPages = () => env.DB
       .prepare('SELECT COUNT(*) AS total, COUNT(fetched_at) AS crawled FROM site_pages WHERE competitor_id = ?')
       .bind(c.id)
       .first();
+    let counts = await countPages();
+    let justIndexed = false;
+    if (opts.bulk && !counts.total && !recipe?.indexedAt) {
+      const idx = await indexSitemap(env, c.id, 'competitors');
+      if (idx.blocked) return { blocked: true, until: idx.until };
+      counts = await countPages();
+      justIndexed = true;
+    }
     if (counts.total) {
       let sp = await findSitePage(env, c.id, p);
       if (sp && isListingUrl(sp.url)) sp = null;
@@ -2722,6 +2742,9 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       }
     }
 
+    // reading the sitemap used up this request's fetches: searching waits for the next pull, and no miss is recorded
+    if (justIndexed) return { error: 'sitemap read first, no page matched in it yet; pull again to search', skipped: true };
+
     // 2. guess search urls; result links another product already owns are skipped, not fetched,
     // and only links whose url looks like this product (identifier, or brand/type as the site uses them) are opened
     const { match: linkMatch } = buildMatcher([p], recipe?.urlStyle || {});
@@ -2732,7 +2755,8 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       if (!recipe?.urlStyle?.brands && !recipe?.urlStyle?.categories) return links;
       return scored.filter((x) => x.m).sort((a, b) => b.m.score - a.m.score).map((x) => x.l);
     };
-    const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
+    // with a sitemap stored, only two guessed search addresses are tried: every miss is a request that can get us blocked
+    const searches = recipe?.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.slice(0, counts.total ? 2 : undefined).map((s) => base + s);
     for (const term of terms) {
       for (const tpl of searches) {
         const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
@@ -2793,6 +2817,41 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     if (!e.blocked) throw e;
     return { blocked: true, until: await saveBlock(env, competitorId, e) };
   }
+}
+
+// POST /api/sites/:id/match: links products to pages already stored from the sitemap, by address alone. Nothing is
+// requested from the site, so it works while the site blocks us. A product that has a page (typed or found) is left
+// alone, and the next price check still verifies each page before trusting it.
+async function matchStoredPages(env, competitorId) {
+  const c = await env.DB.prepare("SELECT * FROM competitors WHERE id = ? AND kind = 'web'").bind(competitorId).first();
+  if (!c) return json({ error: 'not found' }, 404);
+  await ensureProductPages(env);
+  const have = (await env.DB.prepare('SELECT product_id, url FROM product_pages WHERE competitor_id = ?').bind(c.id).all()).results;
+  const linked = new Set(have.map((r) => r.product_id)), taken = new Set(have.map((r) => r.url));
+  const style = (() => { try { return JSON.parse(c.recipe || '{}').urlStyle || {}; } catch { return {}; } })();
+  const { match } = buildMatcher(await productsForMatching(env), style);
+  const pages = (await env.DB.prepare(`SELECT url, name FROM site_pages WHERE competitor_id = ? ORDER BY ${AU_FIRST}, id`).bind(c.id).all()).results;
+  const best = new Map();   // product id -> { url, score, tie }
+  for (const r of pages) {
+    const url = pageKey(r.url);
+    if (taken.has(url) || isListingUrl(url) || NON_PRODUCT_URL.test(url)) continue;
+    const m = match(url, r.name);
+    if (!m || m.score < STRICT_SCORE || linked.has(m.pid)) continue;
+    const cur = best.get(m.pid);
+    if (!cur || m.score > cur.score) best.set(m.pid, { url, score: m.score, tie: false });
+    // two different pages fitting equally well on brand and words alone (colours, sizes): too unsure to pick one
+    else if (m.score === cur.score && m.score < ID_SCORE && url !== cur.url) cur.tie = true;
+  }
+  const rows = [...best].filter(([, v]) => !v.tie).map(([pid, v]) => [pid, v.url]);
+  let added = 0;
+  for (let i = 0; i < rows.length; i += 250) {
+    const r = await env.DB.prepare(
+      `INSERT OR IGNORE INTO product_pages (product_id, competitor_id, url, found_via)
+       SELECT json_extract(value, '$[0]'), ?, json_extract(value, '$[1]'), 'sitemap' FROM json_each(?) WHERE true`
+    ).bind(c.id, JSON.stringify(rows.slice(i, i + 250))).run();
+    added += r.meta.changes;
+  }
+  return json({ pages: pages.length, matched: added, unsure: best.size - rows.length, already: linked.size });
 }
 
 // ---------- login and session ----------
@@ -6338,6 +6397,7 @@ export default {
         const b = await request.json().catch(() => ({}));
         return json(await refreshPrices(env, +m[1], b.limit));
       }
+      if ((m = path.match(/^\/api\/sites\/(\d+)\/match$/)) && method === 'POST') return await matchStoredPages(env, +m[1]);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/unblock$/)) && method === 'POST') return await unblock(env, +m[1]);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap-suggestions$/)) && method === 'GET') return await sitemapSuggestions(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2]);
       if ((m = path.match(/^\/api\/(sites|manufacturers)\/(\d+)\/sitemap$/)) && method === 'POST') return await saveSitemapRoots(env, m[1] === 'sites' ? 'competitors' : 'manufacturers', +m[2], request);
