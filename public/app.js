@@ -3537,6 +3537,61 @@ function siteIndexBlock(c, kind = 'retail') {
     } catch (e) { importMsg.textContent = e.message; notify('error', e.message); }
     matchBtn.disabled = false;
   });
+  // brands: says how this brand's details can be pulled, and reads a data sheet that covers several products
+  const howBox = el('div', { class: 'muted small', role: 'status' });
+  const howBtn = el('button', { type: 'button', class: 'btn small', title: 'Looks at the pages already stored. Nothing is requested from the site.' }, 'How to index this brand');
+  const pageUrl = el('input', { type: 'url', placeholder: 'Data sheet or series page link', 'aria-label': `Data page link for ${c.name || c.brand}` });
+  const pageFile = el('input', { type: 'file', accept: '.html,.htm,text/html', hidden: true, 'aria-label': 'Saved page file' });
+  const readBtn = el('button', { type: 'button', class: 'btn small ghost' }, 'Read page');
+  const fileBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'For pages the app cannot open: save the page in your browser, then pick it here.' }, 'Pick saved page');
+  const pageOut = el('div', { class: 'muted small', role: 'status' });
+  howBtn.addEventListener('click', async () => {
+    howBtn.disabled = true;
+    howBox.textContent = 'Checking…';
+    try {
+      const r = await api(`${base}/match`, { method: 'POST' });
+      const total = r.products.length;
+      const linked = r.products.filter(p => p.current).length;
+      const found = r.products.filter(p => !p.current && p.candidates.some(x => x.confidence !== 'low')).length;
+      let next;
+      if (!total) next = 'You have no products with this brand yet.';
+      else if (!r.indexed) next = 'Next: press Index sitemap.';
+      else if (found) next = 'Next: press "Match products and pull data" on this brand, check the ticks, then pull.';
+      else if (linked === total) next = 'Every product already has its page.';
+      else next = 'Its page addresses do not name your part numbers. Next: paste the link of a data sheet or series page below and press Read page. If the sitemap looks wrong, press Index sitemap again.';
+      howBox.textContent = `${Number(r.indexed).toLocaleString()} pages stored. Of ${total} products, ${linked} already have a page and ${found} more were found by address. ${next}`;
+    } catch (e) { howBox.textContent = e.message; }
+    howBtn.disabled = false;
+  });
+  async function readPage(body) {
+    readBtn.disabled = fileBtn.disabled = true;
+    pageOut.textContent = 'Reading…';
+    try {
+      const r = await api(`${base}/page`, { method: 'POST', body });
+      if (!r.items.length) pageOut.textContent = `None of this brand's ${r.total} part numbers are in a table on that page.`;
+      else {
+        const save = el('button', { type: 'button', class: 'btn small' }, `Save details for ${r.items.length}`);
+        save.addEventListener('click', async () => {
+          save.disabled = true;
+          try {
+            const done = await api(`${base}/page`, { method: 'POST', body: { apply: true, items: r.items, url: body.url || '' } });
+            pageOut.textContent = `Saved details for ${done.saved} products. Fields you already had are unchanged.`;
+          } catch (e) { notify('error', e.message); save.disabled = false; }
+        });
+        pageOut.textContent = '';
+        pageOut.append(el('div', {}, `Found ${r.items.length} of ${r.total} products:`),
+          ...r.items.map(i => el('div', {}, `${i.sku}: ${i.description || Object.entries(i.specs).map(([k, v]) => `${k} ${v}`).join(', ')}`)), save);
+      }
+    } catch (e) { pageOut.textContent = e.message; }
+    readBtn.disabled = fileBtn.disabled = false;
+  }
+  readBtn.addEventListener('click', () => readPage({ url: pageUrl.value.trim() }));
+  fileBtn.addEventListener('click', () => pageFile.click());
+  pageFile.addEventListener('change', async () => {
+    const f = pageFile.files[0];
+    pageFile.value = '';
+    if (f) readPage({ html: await f.text(), url: pageUrl.value.trim() });
+  });
   const BATCH = 15;
   const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts, sitemapIndex: c.sitemapIndex };   // manufacturers have no status endpoint
 
@@ -3721,6 +3776,8 @@ function siteIndexBlock(c, kind = 'retail') {
     sitemapEl,
     pauseEl,
     el('div', { class: 'actions' }, indexBtn, importBtn, importIn, mfr ? null : matchBtn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn), importMsg,
+    mfr ? el('div', { class: 'actions' }, howBtn) : null, mfr ? howBox : null,
+    mfr ? el('div', { class: 'actions' }, pageUrl, readBtn, fileBtn, pageFile) : null, mfr ? pageOut : null,
     mfr ? null : el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
     mfr ? null : allLabel,
     resultEl,

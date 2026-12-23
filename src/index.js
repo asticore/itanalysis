@@ -797,7 +797,9 @@ function productPageVerdict(html, url, p) {
 const SITEMAP_CAP = 100000;   // stored pages per site
 const PRODUCT_PATH = /product|\/p\/|\/item|\.html$/i;
 const isChildSitemap = (u) => /\.xml(\.gz)?$/i.test(new URL(u).pathname);
-const isProductSitemap = (u) => /product/i.test(new URL(u).pathname);
+const isProductSitemap = (u) => { const x = new URL(u); return /product/i.test(x.pathname + x.search); };
+const isNonProductSitemap = (u) => { const x = new URL(u); return NON_PRODUCT_SITEMAP.test(x.pathname) || /[?&]type=(categor|brand|page|news|blog|tag)/i.test(x.search); };
+const childSitemaps = (xml, locs) => (/<sitemapindex/i.test(xml) ? locs : locs.filter(isChildSitemap));
 // identifiers are stored normalized: gtin digits only without leading zeros, mpn/sku lowercase
 const normGtin = (v) => clean(v)?.replace(/\D/g, '').replace(/^0+/, '') || null;
 const normText = (v) => clean(v)?.toLowerCase() || null;
@@ -1141,8 +1143,9 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   if (!st) {
     // sitemap addresses typed in or found by Re-map win over robots.txt
     let roots = [];
-    const own = recipe0.sitemapRoots;
-    if (Array.isArray(own) && own.length) roots = own.slice(0, 5);
+    const own = Array.isArray(recipe0.sitemapRoots) ? recipe0.sitemapRoots.slice(0, 5) : [];
+    // typed in by hand: exactly those. Found by the app: kept, but never instead of what robots.txt lists
+    if (own.length && (recipe0.manual || []).includes('sitemapRoots')) roots = own;
     else {
       try {
         fetches++;
@@ -1152,6 +1155,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       } catch (e) {
         if (e.blocked) throw e;
       }
+      roots.push(...own);
       if (!roots.length) roots = [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`];
     }
     roots = pickRegionRoots([...new Set(roots)], normRegion(recipe0.regionPath));
@@ -1999,10 +2003,11 @@ async function analyzeSite(env, table, id) {
         sm.url = roots[0];
         const locs = sitemapLocs(x.html);
         if (/<sitemapindex/i.test(x.html) || locs.some(isChildSitemap)) {
+          // inside a <sitemapindex> every address is a child sitemap, whatever its extension
           sm.index = true;
-          const kids = locs.filter(isChildSitemap);
+          const kids = childSitemaps(x.html, locs);
           sm.children = kids.length;
-          const wanted = kids.filter((u) => !NON_PRODUCT_SITEMAP.test(new URL(u).pathname));
+          const wanted = kids.filter((u) => !isNonProductSitemap(u));
           sm.productSitemaps = wanted.filter(isProductSitemap).slice(0, 20);
           const pick = sm.productSitemaps[0] || wanted[0];
           if (pick) {
@@ -2344,9 +2349,9 @@ async function remapSite(env, table, id, body) {
       let got = locs;
       if (/<sitemapindex/i.test(x.text) || locs.some(isChildSitemap)) {
         sm.index = true;
-        const kids = locs.filter(isChildSitemap);
+        const kids = childSitemaps(x.text, locs);
         sm.children = kids.length;
-        const wanted = kids.filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } });
+        const wanted = kids.filter((u) => { try { return !isNonProductSitemap(u); } catch { return false; } });
         sm.productSitemaps = wanted.filter(isProductSitemap).slice(0, 20);
         got = [];
         for (const k of [...sm.productSitemaps, ...wanted.filter((u) => !isProductSitemap(u))].slice(0, 2)) {
@@ -2857,6 +2862,79 @@ async function matchStoredPages(env, competitorId) {
     added += r.meta.changes;
   }
   return json({ pages: pages.length, matched: added, unsure: best.size - rows.length, already: linked.size });
+}
+
+// ---------- one manufacturer page covering several products (a series data sheet) ----------
+// Each table row naming one of the brand's part numbers becomes that product's details, keyed by the table's headings.
+function rowsForProducts(html, products) {
+  const text = (c) => decodeEntities(c.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const want = new Map();
+  for (const p of products) for (const v of [p.sku, p.mpn]) { const a = alnum(v); if (a.length >= 4) want.set(a, p.id); }
+  const out = new Map();   // product id -> { description, specs }
+  for (const t of html.matchAll(/<table[\s\S]*?<\/table>/gi)) {
+    const rows = [...t[0].matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)].map((r) => [...r[1].matchAll(/<(th|td)[^>]*>([\s\S]*?)<\/\1>/gi)].map((c) => text(c[2])));
+    rows.forEach((cells, i) => {
+      // the part number sits in the first or second cell ("Model | Product ID | ...")
+      const pid = want.get(alnum(cells[0])) ?? want.get(alnum(cells[1]));
+      if (pid == null || cells.length < 2) return;
+      // heading: the nearest row above with as many cells whose first cell is words only ("Model")
+      let head = null;
+      for (let j = i - 1; j >= 0 && !head; j--) if (rows[j].length === cells.length && rows[j][0] && !/\d/.test(rows[j][0])) head = rows[j];
+      if (!head) return;
+      const got = out.get(pid) || { description: null, specs: {} };
+      cells.forEach((v, k) => {
+        const key = (head[k] || '').slice(0, 60);
+        if (!key || !v || want.has(alnum(v)) || /^(model|product id|sku|part (number|no))/i.test(key)) return;
+        if (/^description$/i.test(key)) got.description = got.description || v.slice(0, 600);
+        else if (!got.specs[key] && Object.keys(got.specs).length < 40) got.specs[key] = v.slice(0, 200);
+      });
+      out.set(pid, got);
+    });
+  }
+  return out;
+}
+
+// POST /api/manufacturers/:id/page { url } reads that one page (or { html } from a saved copy, which requests nothing),
+// and { apply: true, items } saves what was shown. Only empty fields and new attributes are filled.
+async function manufacturerDataPage(env, id, request) {
+  const m = await env.DB.prepare('SELECT * FROM manufacturers WHERE id = ?').bind(id).first();
+  if (!m) return json({ error: 'not found' }, 404);
+  const b = (await request.json().catch(() => null)) || {};
+  const url = clean(b.url);
+  if (url && !(clean(m.domain) && sameSite(url, baseOf(m)))) return json({ error: `The link must be a page on ${m.domain}.` }, 400);
+  const products = (await env.DB.prepare('SELECT id, sku, mpn, description, specs FROM products WHERE TRIM(brand) = ? COLLATE NOCASE').bind(m.brand).all()).results;
+
+  if (b.apply) {
+    const byId = new Map(products.map((p) => [p.id, p]));
+    let saved = 0;
+    for (const it of (Array.isArray(b.items) ? b.items : []).slice(0, 200)) {
+      const p = byId.get(Number(it.id));
+      if (!p) continue;
+      const specs = { ...(it.specs || {}), ...(parseSpecs(p.specs) || {}) };
+      await env.DB.prepare(
+        `UPDATE products SET description = COALESCE(NULLIF(description, ''), ?), specs = ?, source_url = COALESCE(?, source_url), enriched_at = ? WHERE id = ?`
+      ).bind(clean(it.description), Object.keys(specs).length ? JSON.stringify(specs) : null, url, new Date().toISOString(), p.id).run();
+      saved++;
+    }
+    return json({ saved });
+  }
+
+  let html = typeof b.html === 'string' ? b.html : '';
+  if (!html) {
+    if (!url) return json({ error: 'Paste a page link or pick a saved page.' }, 400);
+    const paused = activeBlock(m);
+    if (paused) return json({ error: `${m.brand} site is paused until ${paused}. Save the page from your browser and pick the file instead.` }, 409);
+    m._table = 'manufacturers';
+    const fetchPage = await fetcherFor(env, m);
+    if (fetchPage && !allowed(fetchPage.robots, url)) return json({ error: 'robots.txt does not allow the app to read that page. Save it from your browser and pick the file instead.' }, 409);
+    html = fetchPage ? await fetchPage(url) : null;
+    if (!html) return json({ error: `The app could not read that page${fetchPage?.blockedUntil ? ' (the site asked us to back off)' : ''}. Save it from your browser and pick the file instead.` }, 409);
+  }
+  const found = rowsForProducts(html, products);
+  return json({
+    total: products.length,
+    items: products.filter((p) => found.has(p.id)).map((p) => ({ id: p.id, sku: p.sku || p.mpn, ...found.get(p.id) })),
+  });
 }
 
 // ---------- login and session ----------
@@ -4531,6 +4609,9 @@ async function matchManufacturer(env, id) {
   if (count.n && products.length) {
     const { match } = buildMatcher(products, {});
     const byId = new Map(products.map((p) => [p.id, p]));
+    // on the maker's own site a page named exactly after the part number is that product, even a short one (atdec.com/awm-hn)
+    const bySlug = new Map();
+    for (const p of products) for (const v of [p.sku, p.mpn]) { const a = alnum(v); if (a.length >= 4) bySlug.set(a, p.id); }
     let last = 0;
     while (out.scanned < MATCH_MAX_PAGES) {
       const rows = (await env.DB
@@ -4542,7 +4623,9 @@ async function matchManufacturer(env, id) {
         out.scanned++;
         if (isListingUrl(r.url) || NON_PRODUCT_URL.test(r.url)) continue;
         // the brand is the site itself, so it counts as present in every url
-        const hit = match(r.url, `${m.brand} ${r.name || ''}`);
+        let slug = '';
+        try { slug = alnum(new URL(r.url).pathname.split('/').filter(Boolean).pop()?.replace(/\.[a-z]+$/i, '')); } catch {}
+        const hit = bySlug.has(slug) ? { pid: bySlug.get(slug), via: 'id', score: ID_SCORE } : match(r.url, `${m.brand} ${r.name || ''}`);
         if (!hit || hit.pid == null || !byId.has(hit.pid)) continue;
         if (hit.via !== 'id' && hit.score < 70) continue; // brand + product type alone is a category, not a product
         const au = /\/(en-au|au|au-en)\//i.test(r.url) ? 5 : 0;
@@ -6414,6 +6497,7 @@ export default {
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/remap$/)) && method === 'POST') return await remapSite(env, 'manufacturers', +m[1], await request.json().catch(() => ({})));
       if (path === '/api/structure' && method === 'GET') return await structureSummary(env);
       if ((m = path.match(/^\/api\/sites\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url));
+      if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/page$/)) && method === 'POST') return await manufacturerDataPage(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/match$/)) && method === 'POST') return await matchManufacturer(env, +m[1]);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/matches$/)) && method === 'POST') return await saveMatches(env, +m[1], request);
       if ((m = path.match(/^\/api\/manufacturers\/(\d+)\/pages$/)) && method === 'GET') return await sitePages(env, +m[1], new URL(request.url), 'manufacturers');
