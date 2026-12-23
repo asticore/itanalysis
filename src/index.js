@@ -2704,10 +2704,12 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
       .bind(c.id)
       .first();
     let counts = await countPages();
+    let justIndexed = false;
     if (opts.bulk && !counts.total && !recipe?.indexedAt) {
       const idx = await indexSitemap(env, c.id, 'competitors');
       if (idx.blocked) return { blocked: true, until: idx.until };
       counts = await countPages();
+      justIndexed = true;
     }
     if (counts.total) {
       let sp = await findSitePage(env, c.id, p);
@@ -2739,6 +2741,9 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
         hint = `not found in ${counts.crawled} crawled pages; ${counts.total - counts.crawled} pages not crawled yet, run Crawl`;
       }
     }
+
+    // reading the sitemap used up this request's fetches: searching waits for the next pull, and no miss is recorded
+    if (justIndexed) return { error: 'sitemap read first, no page matched in it yet; pull again to search', skipped: true };
 
     // 2. guess search urls; result links another product already owns are skipped, not fetched,
     // and only links whose url looks like this product (identifier, or brand/type as the site uses them) are opened
