@@ -3524,6 +3524,19 @@ function siteIndexBlock(c, kind = 'retail') {
     } catch (e) { importMsg.textContent = e.message; notify('error', e.message); }
     importBtn.disabled = false;
   });
+  // links products to stored sitemap pages by address; works even while the site blocks us
+  const matchBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'Links your products to pages already stored from the sitemap, by their address. Nothing is requested from the site.' }, 'Match from sitemap');
+  matchBtn.addEventListener('click', async () => {
+    matchBtn.disabled = true;
+    importMsg.textContent = 'Matching…';
+    try {
+      const r = await api(`${base}/match`, { method: 'POST' });
+      importMsg.textContent = r.pages
+        ? `Linked ${Number(r.matched).toLocaleString()} products to pages. ${Number(r.already).toLocaleString()} already had a page${r.unsure ? `, ${Number(r.unsure).toLocaleString()} had more than one equally good page and were left` : ''}.`
+        : 'No pages stored yet: press Index sitemap or Import sitemap file first.';
+    } catch (e) { importMsg.textContent = e.message; notify('error', e.message); }
+    matchBtn.disabled = false;
+  });
   const BATCH = 15;
   const mfrState = { pages: c.pageCount, note: c.listsProductsNote, lists: c.listsProducts, sitemapIndex: c.sitemapIndex };   // manufacturers have no status endpoint
 
@@ -3707,7 +3720,7 @@ function siteIndexBlock(c, kind = 'retail') {
     mfr ? null : styleEl,
     sitemapEl,
     pauseEl,
-    el('div', { class: 'actions' }, indexBtn, importBtn, importIn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn), importMsg,
+    el('div', { class: 'actions' }, indexBtn, importBtn, importIn, mfr ? null : matchBtn, pagesBtn, mfr ? null : crawlBtn, mfr ? null : refreshBtn), importMsg,
     mfr ? null : el('p', { class: 'muted small', text: 'Refresh re-reads only pages for products you carry, once a day. Slow on purpose to stay polite.' }),
     mfr ? null : allLabel,
     resultEl,
