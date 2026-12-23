@@ -6307,10 +6307,14 @@ export default {
       }
       if ((m = path.match(/^\/api\/competitors\/(\d+)$/)) && method === 'DELETE') {
         const id = +m[1];
+        await ensureSitemapProgress(env);
         await env.DB.batch([
           env.DB.prepare('DELETE FROM web_prices WHERE competitor_id = ?').bind(id),
           env.DB.prepare('DELETE FROM wholesale_prices WHERE competitor_id = ?').bind(id),
           env.DB.prepare('DELETE FROM product_pages WHERE competitor_id = ?').bind(id),
+          env.DB.prepare('DELETE FROM site_pages WHERE competitor_id = ?').bind(id),
+          env.DB.prepare("DELETE FROM sitemap_progress WHERE site_table = 'competitors' AND site_id = ?").bind(id),
+          env.DB.prepare('UPDATE feed_sources SET competitor_id = NULL WHERE competitor_id = ?').bind(id),
           env.DB.prepare('DELETE FROM competitors WHERE id = ?').bind(id),
         ]);
         return json({ ok: true });
