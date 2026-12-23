@@ -2867,7 +2867,7 @@ async function matchStoredPages(env, competitorId) {
 // ---------- one manufacturer page covering several products (a series data sheet) ----------
 // Each table row naming one of the brand's part numbers becomes that product's details, keyed by the table's headings.
 function rowsForProducts(html, products) {
-  const text = (c) => decodeEntities(c.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const text = (c) => decodeEntities(c.replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/g, ' ')).replace(/\s*●\s*/g, '; ').replace(/\s+/g, ' ').replace(/^; /, '').trim();
   const want = new Map();
   for (const p of products) for (const v of [p.sku, p.mpn]) { const a = alnum(v); if (a.length >= 4) want.set(a, p.id); }
   const out = new Map();   // product id -> { description, specs }
@@ -2877,10 +2877,10 @@ function rowsForProducts(html, products) {
       // the part number sits in the first or second cell ("Model | Product ID | ...")
       const pid = want.get(alnum(cells[0])) ?? want.get(alnum(cells[1]));
       if (pid == null || cells.length < 2) return;
-      // heading: the nearest row above with as many cells whose first cell is words only ("Model")
+      // heading: the nearest "Model / Product / SKU" row above. If its cells don't line up, the columns can't be trusted
       let head = null;
-      for (let j = i - 1; j >= 0 && !head; j--) if (rows[j].length === cells.length && rows[j][0] && !/\d/.test(rows[j][0])) head = rows[j];
-      if (!head) return;
+      for (let j = i - 1; j >= 0 && !head; j--) if (rows[j].length > 1 && /^(model|product|sku|part|switch)\b/i.test(rows[j][0])) head = rows[j];
+      if (!head || head.length !== cells.length) return;
       const got = out.get(pid) || { description: null, specs: {} };
       cells.forEach((v, k) => {
         const key = (head[k] || '').slice(0, 60);
