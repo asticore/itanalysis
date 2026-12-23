@@ -1067,7 +1067,7 @@ const normRegion = (v) => { const t = clean(v)?.toLowerCase().replace(/^\/+|\/+$
 // one, else US English, plus any file with no region. Needs 5+ regions so an ordinary file name is never mistaken for one.
 function pickRegionRoots(urls, wanted) {
   if (wanted === 'all') return urls;
-  const fileRegion = (u) => (String(u).split('/').pop().match(/[_-]([a-z]{2})[_-]([a-z]{2})(?=[_.-])/i) || []).slice(1).join('-').toLowerCase() || null;
+  const fileRegion = (u) => (String(u).split('/').pop().match(/[_-]([a-z]{2})[_-]([a-z]{2})(?=[_.\d-])/i) || []).slice(1).join('-').toLowerCase() || null;
   const found = new Set(urls.map(fileRegion).filter(Boolean));
   if (found.size < 5) return urls;
   const pick = [wanted, 'en-au', 'au-en', 'en-us'].find((l) => l && found.has(l));
@@ -1131,6 +1131,11 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   let st = opts.restart ? null : await readSitemapProgress(env, t, competitorId);
   if (st && st.done) st = null;
   const resumed = !!st;
+  // a run saved before region-named files were picked out still has every region queued
+  if (st) {
+    const keep = new Set(pickRegionRoots(st.queue.map((q) => q.u), normRegion(recipe0.regionPath)));
+    st.queue = st.queue.filter((q) => keep.has(q.u));
+  }
   let fetches = 0;
   let reads = 0;
   if (!st) {
