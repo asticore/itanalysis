@@ -62,6 +62,11 @@ const qs = obj =>
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
     .join('&');
 
+// many products came from the feed with a description and no name
+const nameOfProduct = p => p.name || p.description || '';
+
+const dayText = d => new Date(`${String(d).slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+
 const numOrStr = v => (/^\d+$/.test(String(v)) ? Number(v) : v);
 
 const debounce = (fn, ms) => {
@@ -349,6 +354,10 @@ window.addEventListener('hashchange', () => {
    Dashboard
    ========================================================================== */
 
+// prices are the newest we have; one that is not from the day shown says which day it is from
+const ageNote = (price, from, day) => (price === null || price === undefined || !from || sameDay(from, day) ? null
+  : el('div', { class: 'muted small', text: dayText(from) }));
+
 const DASH_COLS = [
   {
     key: 'image', label: 'Image', num: false,
@@ -356,16 +365,16 @@ const DASH_COLS = [
     cell: p => {
       const src = safeUrl(p.image);
       return el('td', { class: 'thumb-cell' },
-        src ? el('img', { class: 'thumb', src, alt: p.name || '', loading: 'lazy', width: 40, height: 40 }) : null);
+        src ? el('img', { class: 'thumb', src, alt: nameOfProduct(p), loading: 'lazy', width: 40, height: 40 }) : null);
     },
   },
   {
     key: 'name', label: 'SKU / Description', num: false,
-    get: p => `${p.sku || '\uffff'} ${p.name || ''}`.toLowerCase(),
+    get: p => `${p.sku || '\uffff'} ${nameOfProduct(p)}`.toLowerCase(),
     cell: p => el('td', {},
       el('a', { class: 'sku-line', href: `#/product/${encodeURIComponent(p.id)}?day=${state.dash.day}` },
         el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
-        el('span', { class: 'sku-desc', text: p.name || '' })),
+        el('span', { class: 'sku-desc', text: nameOfProduct(p) })),
       p.added_via ? el('span', { class: 'chip small', title: 'Added to the list by ' + p.added_via, text: 'new · ' + p.added_via }) : null,
       lifecycleChip(p),
       p.brand ? el('button', {
@@ -393,12 +402,18 @@ const DASH_COLS = [
   {
     key: 'own', label: 'Our price', num: true,
     get: p => p.own,
-    cell: p => el('td', { class: 'num', text: money(p.own) }),
+    cell: p => el('td', { class: 'num' }, money(p.own), ageNote(p.own, p.ownDay, state.dash.day)),
   },
   {
     key: 'webLow', label: 'Web lowest', num: true,
     get: p => p.web?.low,
-    cell: p => priceCell(p.web, p.web?.median, p.webUndercut, 'Lowest website price vs median of all website prices', true),
+    cell: p => {
+      const td = priceCell(p.web, p.web?.median, p.webUndercut, 'Lowest website price vs median of all website prices', true);
+      const age = ageNote(p.web?.low, p.webDay, state.dash.day);
+      if (age) td.append(age);
+      if (p.doubts) td.append(el('button', { type: 'button', class: 'linkish small check-link', title: 'Prices left out because the page may be a different product', onclick: () => openReview(p.id) }, `${p.doubts} to check`));
+      return td;
+    },
   },
   {
     key: 'webMed', label: 'Web median (rest)', num: true,
@@ -424,7 +439,7 @@ const DASH_COLS = [
       const best = [e.ownLow, e.webLow, e.wholesaleLow].filter(v => v !== null && v !== undefined);
       const low = best.length ? Math.min(...best) : null;
       const cheaper = low !== null && p.own !== null && p.own !== undefined && low < p.own;
-      return el('td', { class: 'num', title: 'Lowest price on any linked equivalent today (ours, web or wholesale)' },
+      return el('td', { class: 'num', title: 'Lowest recent price on any linked equivalent (ours, web or wholesale)' },
         el('span', { class: 'small', text: `${e.count} linked` }),
         low !== null ? el('div', { class: `price ${cheaper ? 'bad' : ''}`, text: `from ${money(low)}` }) : null);
     },
@@ -792,7 +807,8 @@ function viewDashboard() {
   const bulk = el('section', { class: 'card-block bulk', 'aria-label': 'Bulk website price pull' });
   const picker = el('div', { class: 'col-picker-wrap' });
   const filters = el('div', { class: 'filters', role: 'group', 'aria-label': 'Filters' });
-  dashUI = { cards, table, brandSelect, bulk, picker, filters, pickerOpen: false };
+  const note = el('p', { class: 'muted small', role: 'status' });
+  dashUI = { note, cards, table, brandSelect, bulk, picker, filters, pickerOpen: false };
   paintBrandSelect();
   loadBrands();
   loadColumnSetting();
@@ -818,6 +834,7 @@ function viewDashboard() {
           },
         }),
         ' Include products without our price')),
+    note,
     filters,
     cards,
     bulk,
@@ -971,11 +988,20 @@ function paintFilters() {
   const sites = s.webSites || 0;
   const facets = buildFacets(s.products);
 
+  // everyday filters are always shown; the rest open on request, and stay open while one of them is in use
+  const rare = ['wholesale', 'own', 'min', 'max', 'equiv', 'pages', 'mfr', 'added', 'status', 'sitepage'].filter(k => f[k] !== '' && f[k] !== null).length + s.attrFilters.length;
   dashUI.filters.replaceChildren(
     el('div', { class: 'toolbar filter-bar' },
       select('undercut', 'Undercut', [['', 'Any'], ['either', 'Undercut (web or wholesale)'], ['web', 'Web lowest below median'], ['wholesale', 'Wholesale cheaper than us'], ['none', 'Not undercut']]),
       select('type', 'Product type', typeOpts),
       select('web', 'Website price', any),
+      n ? el('button', {
+        type: 'button', class: 'btn ghost small clear-filters',
+        onclick: () => { s.filters = { ...EMPTY_FILTERS }; s.attrFilters = []; paintFilters(); renderDashSummary(); renderDashTable(); },
+      }, `Clear ${n} filter${n === 1 ? '' : 's'}`) : null),
+    el('details', { class: 'more-filters', open: dashUI.moreOpen || rare > 0, ontoggle: e => { if (dashUI) dashUI.moreOpen = e.currentTarget.open; } },
+      el('summary', { text: `More filters${rare ? ` (${rare} on)` : ''}` }),
+      el('div', { class: 'toolbar filter-bar' },
       select('wholesale', 'Wholesale price', any),
       select('own', 'Our price', any),
       el('div', { class: 'field' },
@@ -986,12 +1012,8 @@ function paintFilters() {
       select('mfr', 'Manufacturer page', [['', 'Any'], ['page', 'Found'], ['nopage', 'Missing (site saved)'], ['nosite', 'No manufacturer website']]),
       select('added', 'Added from a feed or site', any),
       select('status', 'Product status', [['', 'Any'], ['none', 'Normal (no status)'], ...LIFECYCLES]),
-      select('sitepage', 'Missing website page', [['', 'Any'], ['any', 'Missing on any site'], ...(s.sites || []).map(x => [String(x.id), `Missing on ${x.name}`])]),
-      n ? el('button', {
-        type: 'button', class: 'btn ghost small clear-filters',
-        onclick: () => { s.filters = { ...EMPTY_FILTERS }; s.attrFilters = []; paintFilters(); renderDashSummary(); renderDashTable(); },
-      }, `Clear ${n} filter${n === 1 ? '' : 's'}`) : null),
-    attrFilterBar(facets));
+      select('sitepage', 'Missing website page', [['', 'Any'], ['any', 'Missing on any site'], ...(s.sites || []).map(x => [String(x.id), `Missing on ${x.name}`])])),
+      attrFilterBar(facets)));
 }
 
 // filters made from the products' own attributes: pick an attribute, then one of the values the products have
@@ -1101,6 +1123,7 @@ async function loadDashboard() {
     s.webSites = data.webSites || 0;
     s.sites = data.sites || [];
     s.truncated = !!data.truncated;
+    s.priceDay = data.priceDay || null;
     FILTER_LABELS.sitepage = Object.fromEntries([['any', 'missing a page on some site'], ...s.sites.map(x => [String(x.id), `no page on ${x.name}`])]);
     ensurePageCols();
     paintFilters();
@@ -1289,9 +1312,14 @@ function paintBulk() {
     el('div', {},
       el('h2', { text: 'Website prices' }),
       el('p', { class: 'muted small', text:
-        'Pulls each competitor website for the products in the table. The first pull of a product finds and saves ' +
-        'its page on each site; later pulls go straight to that page. Pages already saved to another product are skipped. ' +
-        `Each press pulls the next ${PULL_BATCH} products and then stops; press again for the next ${PULL_BATCH}.` })),
+        `Checks every competitor website for the products in the table, ${PULL_BATCH} products per press.` }),
+      el('details', { class: 'how small muted' },
+        el('summary', { text: 'How it avoids blocks' }),
+        el('ul', {},
+          el('li', { text: 'One request at a time per site, with a pause between them.' }),
+          el('li', { text: 'A site gets a limited number of requests a day, and fewer after it has pushed back.' }),
+          el('li', { text: 'A price from the last 3 days is reused, and a product not found recently is not looked for again.' }),
+          el('li', { text: 'A site that says stop is left alone until its pause ends.' })))),
     pull.running
       ? el('button', { type: 'button', class: 'btn danger', disabled: pull.stop, onclick: () => { pull.stop = true; paintBulk(); } },
         pull.stop ? 'Stopping…' : 'Stop')
@@ -1311,16 +1339,19 @@ function paintBulk() {
       el('div', { class: 'muted small', text: `${pull.running ? 'Pulling' : 'Last pull'}: ${pull.label}` }),
       el('progress', { class: 'pull-progress', max: pull.total, value: pull.done, 'aria-label': 'Pull progress' }),
       el('div', { class: 'small', text:
-        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced (${pull.reused || 0} reused from the last 3 days, no request sent) · ${pull.indexed} new pages indexed · ${pull.failed} not found · ${pull.skipped || 0} skipped (nothing sent: not found recently, or the site's search never finds our products)` }),
+        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced (${pull.reused || 0} from the last 3 days) · ${pull.failed} not found · ${pull.skipped || 0} skipped without asking the site` }),
       el('ul', { class: 'lanes small' }, pull.lanes.map(l => el('li', {},
         el('strong', { text: l.name }), ' ',
         l.blocked
-          ? el('span', { class: 'bad', text: `paused by the site until ${fmtWhen(l.blocked)}; skipped the rest` })
+          ? el('span', { class: 'bad', text: `${stopText(l)}; skipped the rest` })
           : el('span', { class: 'muted', text: `${l.done}/${l.total} · ${l.priced} priced · ${l.indexed} new pages` })))));
     if (pull.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs. Sites are paced politely, so this takes a few seconds per product per site.' }));
   }
   dashUI.bulk.replaceChildren(head, ...body);
 }
+
+const stopText = l => (l.limit ? 'today’s limit for this site is reached, carry on tomorrow'
+  : `paused by the site${l.blocked === true ? '' : ` until ${fmtWhen(l.blocked)}`}`);
 
 async function startBulkPull() {
   if (pull.running) return;
@@ -1370,6 +1401,7 @@ async function startBulkPull() {
       pull.done++;
       if (r && r.blocked) {
         lane.blocked = r.until || true;
+        lane.limit = !!r.limit;
         pull.done += lane.total - lane.done; // the rest of this site is skipped
       } else if (r && r.skipped) {
         // nothing was asked of the site: not a failure, and no reason to slow down
@@ -1380,7 +1412,7 @@ async function startBulkPull() {
         if (r.method === 'already-today' || r.method === 'recent') pull.reused = (pull.reused || 0) + 1;
       } else {
         lane.failed++; pull.failed++;
-        pull.errors.push(`${lane.name} · ${p.name || p.sku || p.id}: ${r?.error || 'no price found'}`);
+        pull.errors.push(`${lane.name} · ${p.sku || nameOfProduct(p) || p.id}: ${r?.error || 'no price found'}`);
       }
       if (!(r && (r.skipped || r.method === 'already-today' || r.method === 'recent'))) misses = r && r.price !== null && r.price !== undefined ? 0 : misses + 1;
       finished[i]++;
@@ -1397,14 +1429,14 @@ async function startBulkPull() {
   pull.stop = false;
   paintBulk();
   notify(pull.failed ? 'warn' : 'ok',
-    `${stopped ? 'Stopped' : 'Batch done'}: ${pull.priced} prices pulled, ${pull.indexed} new product pages indexed, ${pull.failed} not found.` +
+    `${stopped ? 'Stopped' : 'Batch done'}: ${pull.priced} prices, ${pull.indexed} new product pages, ${pull.failed} not found.` +
       (pull.remaining.length ? ` ${pull.remaining.length} products left: press the button again for the next batch.` : ''),
     pull.errors.slice(0, 50));
   if (dashUI) loadDashboard();
 }
 
-function summaryCard(label, value, tone) {
-  return el('div', { class: `card ${tone || ''}` },
+function summaryCard(label, value, tone, onclick) {
+  return el(onclick ? 'button' : 'div', { class: `card ${tone || ''}`, ...(onclick ? { type: 'button', onclick } : {}) },
     el('div', { class: 'card-label', text: label }),
     el('div', { class: 'card-value', text: String(value) }));
 }
@@ -1414,10 +1446,15 @@ function renderDashSummary() {
   const list = visibleProducts();
   const webU = list.filter(p => p.webUndercut).length;
   const wlU = list.filter(p => p.wholesaleUndercut).length;
+  const doubts = list.reduce((n, p) => n + (p.doubts || 0), 0);
+  const from = state.dash.priceDay;
+  dashUI.note.textContent = from && !sameDay(from, state.dash.day)
+    ? `Our feed has no prices for ${dayText(state.dash.day)}. Showing the newest: ${dayText(from)}.` : '';
   dashUI.cards.replaceChildren(
     summaryCard('Products', (list.length === state.dash.products.length ? list.length : `${list.length} of ${state.dash.products.length}`) + (state.dash.truncated ? ' (list capped: narrow with brand or search)' : '')),
     summaryCard('Web lowest below median', webU, webU ? 'bad' : ''),
-    summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''));
+    summaryCard('Undercut on wholesale', wlU, wlU ? 'bad' : ''),
+    summaryCard('Matches to check', doubts, doubts ? 'warn' : '', () => openReview()));
 }
 
 function sortRows(rows) {
@@ -1497,6 +1534,63 @@ function renderDashTable() {
   paintBulk();
 }
 
+// ---------- matches to check: pages that may be a different product ----------
+async function answerMatch(item, right) {
+  await api('/api/matches/review', { method: 'POST', body: { product_id: numOrStr(item.product_id), competitor_id: numOrStr(item.competitor_id), url: item.url, right } });
+}
+
+// one match at a time is quick to judge from its reason, price and link; nothing is requested from any shop
+async function openReview(productId = null) {
+  let changed = false;
+  const body = el('div', {}, el('p', { class: 'muted', text: 'Loading…' }));
+  openRefModal('Matches to check', body, { wide: true, onClose: () => { if (changed) { if (dashUI && parseHash().path === '/') loadDashboard(); else render(); } } });
+  let items;
+  try {
+    items = (await api('/api/matches/review')).items.filter(i => productId === null || String(i.product_id) === String(productId));
+  } catch (e) {
+    body.replaceChildren(el('p', { class: 'recipe-msg bad', text: e.message }));
+    return;
+  }
+  const count = el('p', { class: 'small', role: 'status' });
+  const paint = () => { count.textContent = items.length ? `${items.length} to check. Their prices are left out of the dashboard until you answer.` : 'Nothing to check.'; };
+  paint();
+  const rows = items.map(i => {
+    const buttons = [true, false].map(right => el('button', {
+      type: 'button', class: `btn small ${right ? 'ghost' : 'danger'}`,
+      onclick: async () => {
+        buttons.forEach(b => { b.disabled = true; });
+        try {
+          await answerMatch(i, right);
+          changed = true;
+          items = items.filter(x => x !== i);
+          tr.remove();
+          paint();
+        } catch (e) {
+          count.textContent = e.message;
+          buttons.forEach(b => { b.disabled = false; });
+        }
+      },
+    }, right ? 'Same product' : 'Wrong'));
+    let path = i.url;
+    try { path = decodeURIComponent(new URL(i.url).pathname); } catch {}
+    const link = safeUrl(i.url);
+    const tr = el('tr', {},
+      el('td', {}, el('strong', { text: i.sku || '' }), el('div', { class: 'small muted', text: i.label || '' })),
+      el('td', {}, el('div', { text: i.site }), link ? el('a', { class: 'small', href: link, target: '_blank', rel: 'noopener noreferrer', text: path }) : null),
+      el('td', { class: 'num', text: money(i.own) }),
+      el('td', { class: 'num', text: money(i.price) }),
+      el('td', { class: 'small', text: i.reason }),
+      el('td', {}, el('div', { class: 'actions nowrap' }, buttons)));
+    return tr;
+  });
+  body.replaceChildren(...[
+    el('p', { class: 'muted small', text: 'These pages were matched automatically but may be an accessory, another model or a used item. Open the link if you are not sure. “Same product” keeps the page for good. “Wrong” removes it with its price and never uses it for this product again.' }),
+    count,
+    rows.length ? el('div', { class: 'table-wrap' }, el('table', { class: 'data compact' },
+      el('thead', {}, el('tr', {}, ['Our product', 'Page', 'Our price', 'Their price', 'Why', ''].map((h, k) => el('th', { class: k === 2 || k === 3 ? 'num' : '', text: h })))),
+      el('tbody', {}, rows))) : null].filter(Boolean));
+}
+
 /* ==========================================================================
    Product page
    ========================================================================== */
@@ -1505,7 +1599,7 @@ function dataTable(headers, rows) {
   return el('div', { class: 'table-wrap' },
     el('table', { class: 'data' },
       el('thead', {}, el('tr', {}, headers.map((h, i) =>
-        el('th', { class: i > 0 && h !== 'Competitor' && h !== 'Link' && h !== 'Checked' ? 'num' : '', text: h })))),
+        el('th', { class: i > 0 && h !== 'Competitor' && h !== 'Link' && h !== 'Page' && h !== 'Checked' ? 'num' : '', text: h })))),
       el('tbody', {}, rows)));
 }
 
@@ -1596,23 +1690,31 @@ async function viewProduct(match, params) {
   const product = data.product || {};
   const comps = data.competitors || [];
 
-  // Today's rows only; if several, the last one wins.
-  const latestBy = rows => {
+  // the newest row per competitor up to the day shown, if it is not too old (the dashboard uses the same limits)
+  const fresh = (r, maxDays) => {
+    const age = (Date.parse(day) - Date.parse(String(r.day).slice(0, 10))) / 86400000;
+    return age >= 0 && age <= maxDays;
+  };
+  const latestBy = (rows, maxDays) => {
     const m = new Map();
     for (const r of rows || []) {
-      if (r.day && !sameDay(r.day, day)) continue;
-      m.set(String(r.competitor_id), r);
+      if (!fresh(r, maxDays)) continue;
+      const cur = m.get(String(r.competitor_id));
+      if (!cur || String(r.day) >= String(cur.day)) m.set(String(r.competitor_id), r);
     }
     return m;
   };
-  const ownToday = (data.own || []).filter(r => !r.day || sameDay(r.day, day));
-  const ownPrice = ownToday.length ? ownToday[ownToday.length - 1].price : null;
+  const ownRow = (data.own || []).filter(r => fresh(r, 30)).sort((a, b) => String(b.day).localeCompare(String(a.day)))[0];
+  const ownPrice = ownRow ? ownRow.price : null;
   const hasOwn = ownPrice !== null && ownPrice !== undefined;
 
   const indexedBy = new Map((data.pages || []).map(pg => [String(pg.competitor_id), pg]));
-  const webRows = competitorRows(comps, 'web', latestBy(data.web))
-    .filter(r => r.entry || r.domain);
-  const wlRows = competitorRows(comps, 'wholesale', latestBy(data.wholesale));
+  const rank = r => (r.entry?.price == null ? 2e12 : r.entry.doubt ? 1e12 : Number(r.entry.price));
+  const webRows = competitorRows(comps, 'web', latestBy(data.web, 14))
+    .filter(r => r.entry || r.domain)
+    // cheapest first, then matches to check, then the sites without a price
+    .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const wlRows = competitorRows(comps, 'wholesale', latestBy(data.wholesale, 30));
 
   // ref: our price for wholesale, the median of today's website prices for websites
   const diffCell = (price, ref, title) => {
@@ -1623,9 +1725,28 @@ async function viewProduct(match, params) {
       el('span', { class: `badge ${tone}`, title, text: pctText(d) }));
   };
 
-  // websites are compared with the median of all website prices today (needs two or more)
-  const webPrices = webRows.map(r => r.entry?.price).filter(v => v !== null && v !== undefined).map(Number);
+  // websites are compared with the median of the recent website prices (needs two or more), leaving out matches to check
+  const webPrices = webRows.filter(r => !r.entry?.doubt).map(r => r.entry?.price).filter(v => v !== null && v !== undefined).map(Number);
   const webMedian = webPrices.length > 1 ? medianOf(webPrices) : null;
+
+  // a page that may be another product: say why, and let one press settle it
+  const withDoubt = (td, e, comp) => {
+    if (!e?.doubt) return td;
+    const box = el('div', { class: 'doubt small' }, el('div', { text: `Check this match: ${e.doubt}` }));
+    const buttons = [true, false].map(right => el('button', {
+      type: 'button', class: 'btn ghost small',
+      onclick: async () => {
+        buttons.forEach(b => { b.disabled = true; });
+        try {
+          await answerMatch({ product_id: id, competitor_id: comp.id, url: e.url }, right);
+          notify('ok', `${comp.name}: ${right ? 'match kept' : 'page and price removed'}.`);
+          render();
+        } catch (ex) { notify('error', ex.message); buttons.forEach(b => { b.disabled = false; }); }
+      },
+    }, right ? 'Same product' : 'Wrong'));
+    box.append(el('div', { class: 'page-edit-actions' }, buttons));
+    return el('td', {}, ...td.childNodes, box);
+  };
 
   const webTr = r => {
     const e = r.entry;
@@ -1637,10 +1758,10 @@ async function viewProduct(match, params) {
     return el('tr', {},
       el('td', {}, el('div', { text: r.name }), r.domain ? el('div', { class: 'muted small', text: r.domain }) : null),
       el('td', { class: 'num' }, el('span', { class: 'price', text: money(price) })),
-      e && price !== null && price !== undefined
+      e && price !== null && price !== undefined && !e.doubt
         ? diffCell(price, webMedian, 'Website price vs median of website prices')
         : el('td', { class: 'num muted', text: '—' }),
-      pageCell(id, r, url, indexed),
+      withDoubt(pageCell(id, r, url, indexed), e, r),
       el('td', {}, el('span', { class: 'muted small', text: e?.checked_at ? fmtWhen(e.checked_at) : 'never' })),
       el('td', { class: 'num' }, btn));
   };
@@ -1685,7 +1806,7 @@ async function viewProduct(match, params) {
     el('section', { class: 'card-block' },
       el('div', { class: 'header-row' },
         el('div', {},
-          el('h1', { text: product.name || `Product #${id}` }),
+          el('h1', { text: nameOfProduct(product) || product.sku || `Product #${id}` }),
           el('dl', { class: 'meta' },
             meta('Brand', product.brand),
             meta('EAN', product.ean),
@@ -1694,28 +1815,19 @@ async function viewProduct(match, params) {
         el('div', {},
           el('label', { class: 'field' }, el('span', { text: 'Day' }), dayInput))),
       el('div', { class: 'ours' },
-        el('div', { class: 'muted small', text: `Our price on ${day}` }),
+        el('div', { class: 'muted small', text: ownRow && !sameDay(ownRow.day, day) ? `Our price (newest, ${dayText(ownRow.day)})` : `Our price on ${day}` }),
         el('div', { class: 'big', text: hasOwn ? money(ownPrice) : 'No price' }))),
-
-    productDetails(id, product, data),
-
-    equivalentsSection(id, product, data, {
-      own: hasOwn ? ownPrice : null,
-      webLow: lowestOf(webRows.map(r => r.entry?.price)),
-      wholesaleLow: lowestOf(wlRows.map(r => r.entry?.price)),
-    }),
-
-    customFieldsSection(id, data),
 
     el('section', { class: 'card-block' },
       el('div', { class: 'section-head' },
         el('h2', { text: 'Websites' }),
         checkAllBtn),
+      el('p', { class: 'muted small', text: '“Check all” is gentle: it reuses recent prices and skips sites that never find our products. “Check” on one row always asks that site.' }),
       webRows.length
         ? el('div', {},
           el('p', { class: 'muted small', text: webMedian !== null
             ? `Median of ${webPrices.length} website prices: ${money(webMedian)}. Each website is compared with this median.`
-            : 'Website prices are compared with their median once two or more websites have a price for this day.' }),
+            : 'Website prices are compared with their median once two or more websites have a price.' }),
           dataTable(['Competitor', 'Price', 'vs median', 'Page', 'Checked', ''], webRows.map(webTr)))
         : el('p', { class: 'muted', text: 'No web competitors with a domain yet. Add them on the References page (Retail website feeds tab).' })),
 
@@ -1724,6 +1836,16 @@ async function viewProduct(match, params) {
       wlRows.length
         ? dataTable(['Competitor', 'Price', 'vs ours'], wlRows.map(wlTr))
         : el('p', { class: 'muted', text: 'No wholesale competitors yet.' })),
+
+    productDetails(id, product, data),
+
+    equivalentsSection(id, product, data, {
+      own: hasOwn ? ownPrice : null,
+      webLow: lowestOf(webRows.filter(r => !r.entry?.doubt).map(r => r.entry?.price)),
+      wholesaleLow: lowestOf(wlRows.map(r => r.entry?.price)),
+    }),
+
+    customFieldsSection(id, data),
 
     el('section', { class: 'card-block' },
       el('h2', { text: 'Our price history' }),
@@ -1768,19 +1890,21 @@ async function checkAll(productId, btn) {
         const c = sites[next++];
         let r;
         try {
-          r = await api('/api/check', { method: 'POST', body: { product_id: numOrStr(productId), competitor_id: c.id } });
+          r = await api('/api/check', { method: 'POST', body: { product_id: numOrStr(productId), competitor_id: c.id, bulk: true } });
         } catch (e) {
           if (e.status === 401) throw e;
           r = { error: e.message };
         }
-        results.push({ name: c.name, ...r, error: r.blocked ? `paused by the site until ${fmtWhen(r.until)}` : r.error });
+        results.push({ name: c.name, ...r, error: r.blocked ? stopText({ blocked: r.until || true, limit: r.limit }) : r.error });
         btn.replaceChildren(spinner(), ` Checking ${results.length}/${sites.length}…`);
       }
     }));
     results.sort((a, b) => a.name.localeCompare(b.name));
-    const failed = results.filter(x => x.error || x.price === null || x.price === undefined);
-    notify(failed.length ? 'warn' : 'ok',
-      `Checked ${results.length} websites: ${results.length - failed.length} priced, ${failed.length} failed.`,
+    const priced = results.filter(x => !x.error && x.price !== null && x.price !== undefined).length;
+    const left = results.filter(x => x.skipped).length;
+    const failed = results.length - priced - left;
+    notify(failed ? 'warn' : 'ok',
+      `Checked ${results.length} websites: ${priced} priced, ${failed} without a price${left ? `, ${left} skipped without asking the site` : ''}.`,
       results.map(x => `${x.name}: ${x.price !== null && x.price !== undefined
         ? money(x.price)
         : [x.error || 'no price found', ...(x.tried || [])].join(' | ')}`));
@@ -3550,7 +3674,7 @@ function siteIndexBlock(c, kind = 'retail') {
     try {
       const r = await api(`${base}/match`, { method: 'POST' });
       importMsg.textContent = r.pages
-        ? `Linked ${Number(r.matched).toLocaleString()} products to pages. ${Number(r.already).toLocaleString()} already had a page${r.unsure ? `, ${Number(r.unsure).toLocaleString()} had more than one equally good page and were left` : ''}.`
+        ? `Linked ${Number(r.matched).toLocaleString()} products to pages. ${Number(r.already).toLocaleString()} already had a page${r.dropped ? `, ${Number(r.dropped).toLocaleString()} old doubtful links were removed` : ''}${r.unsure ? `, ${Number(r.unsure).toLocaleString()} had more than one equally good page and were left` : ''}.`
         : 'No pages stored yet: press Index sitemap or Import sitemap file first.';
     } catch (e) { importMsg.textContent = e.message; notify('error', e.message); }
     matchBtn.disabled = false;
@@ -3727,7 +3851,7 @@ function siteIndexBlock(c, kind = 'retail') {
       resultEl.textContent = `${head} ${fmt(done)} ${verb}${skipped ? `, ${fmt(skipped)} skipped (robots.txt)` : ''}` +
         `${redirected ? `, ${fmt(redirected)} moved to a new URL` : ''}.` +
         (isCrawl && ignored ? ` ${fmt(ignored)} URLs not opened (don't look like your products).` : '') +
-        (!blockedHit && remaining[kind] ? ` ${fmt(remaining[kind])} left: press again for the next ${BATCH}.` : '');
+        (!blockedHit && r.note ? ` ${r.note}` : !blockedHit && remaining[kind] ? ` ${fmt(remaining[kind])} left: press again for the next ${BATCH}.` : '');
     } catch (e) {
       showError(e);
     } finally {
@@ -3787,7 +3911,7 @@ function siteIndexBlock(c, kind = 'retail') {
 
   return el('div', { class: 'site-index' },
     el('h4', { text: 'Site index' }),
-    el('p', { class: 'muted small', text: 'Index reads only the site\'s sitemap (robots.txt and the sitemap files, nothing else) and stores every page URL. Price lookups search these stored URLs first, before the live site. Crawl only opens pages whose URL looks like one of your products (code, or brand and type such as "hp" + "mouse"), so price checks can go straight to the right page.' }),
+    el('p', { class: 'muted small', text: '1. Index sitemap stores the site\'s page addresses (it reads only the sitemap). 2. Match from sitemap links your products to those pages without asking the site anything. 3. Refresh reads the prices of linked pages, a few at a time. Crawl is only needed when page addresses do not name the product.' }),
     statusEl,
     verdictEl,
     mfr ? null : styleEl,
@@ -3973,8 +4097,9 @@ function bulkSiteTools(kind, tbody) {
   const stopBtn = el('button', { type: 'button', class: 'btn small danger', hidden: true }, 'Stop');
   const matchBtn = kind === 'manufacturer'
     ? el('button', { type: 'button', class: 'btn small', title: 'Match the products of the ticked brands to their website pages, then pull data' }, 'Match products and pull data')
-    : null;
-  if (matchBtn) matchBtn.addEventListener('click', () => { const t = targets(); if (t.length) openMatchModal(t.map(r => r.x)); });
+    : el('button', { type: 'button', class: 'btn small primary', title: 'Links your products to the pages stored from each site’s sitemap. No shop is contacted.' }, 'Match products to stored pages');
+  if (kind !== 'manufacturer') matchBtn.addEventListener('click', runMatch);
+  else matchBtn.addEventListener('click', () => { const t = targets(); if (t.length) openMatchModal(t.map(r => r.x)); });
   let stopping = false;
   const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
   let busy = false;
@@ -4010,6 +4135,7 @@ function bulkSiteTools(kind, tbody) {
     recipeBtn.disabled = !idle || !left('recipe');
     indexBtn.disabled = !idle || !left('index');
     remapBtn.disabled = !idle || !left('remap');
+    matchBtn.disabled = !idle;
     stopBtn.hidden = idle;
     forceBox.disabled = !idle;
   }
@@ -4078,6 +4204,33 @@ function bulkSiteTools(kind, tbody) {
     stopping = false;
   }
 
+
+  // links products to stored pages for every ticked (or shown) site; works on saved data only, so paused sites are fine too
+  async function runMatch() {
+    if (busy) return;
+    const batch = targets().filter(r => r.st.pages);
+    if (!batch.length) { outEl.replaceChildren(el('p', { class: 'muted', text: 'No stored pages yet: press Set up sites first.' })); return; }
+    busy = true; stopping = false; paintCount();
+    const idle = matchBtn.textContent;
+    let linked = 0, dropped = 0, done = 0;
+    const lines = [];
+    for (const r of batch) {
+      if (stopping) break;
+      matchBtn.replaceChildren(spinner(), ` ${++done}/${batch.length}`);
+      try {
+        const m = await api(`/api/sites/${encodeURIComponent(r.x.id)}/match`, { method: 'POST' });
+        linked += m.matched; dropped += m.dropped || 0;
+        if (m.matched || m.dropped) lines.push(`${nameOf(r.x)}: ${m.matched} linked${m.dropped ? `, ${m.dropped} doubtful removed` : ''}`);
+      } catch (e) { lines.push(`${nameOf(r.x)}: ${e.message}`); }
+    }
+    busy = false;
+    matchBtn.textContent = idle;
+    paintCount();
+    outEl.replaceChildren(
+      el('p', { class: 'ok', text: `${stopping ? 'Stopped' : 'Done'}: ${linked.toLocaleString()} product pages linked on ${done} ${label}${dropped ? `, ${dropped} doubtful links removed` : ''}. No shop was contacted. Next: pull prices from the dashboard.` }),
+      ...lines.map(m => el('p', { class: 'muted small', text: m })));
+    stopping = false;
+  }
 
   // one button: for each site in turn (random order, jittered pause between sites) work out the recipe, then read one
   // batch of its sitemap. A site with no sitemap is not guessed at: it goes on the review list with suggested
@@ -4226,8 +4379,10 @@ function bulkSiteTools(kind, tbody) {
   const bar = () => {
     paintCount();
     return el('div', { class: 'bulk-bar' },
-      el('p', { class: 'muted small', text: `Tick ${label} (or filter the list) and press a button. It goes through every site you ticked (or the whole filtered list), one site at a time with a pause between sites; each site is paced and capped on its own. Press Stop to end it. Keep this tab open while it runs. Sites already done are skipped. Values you set by hand are kept. Nothing runs by itself.` }),
-      el('div', { class: 'actions' }, setupBtn, recipeBtn, indexBtn, remapBtn, reviewBtn, matchBtn, stopBtn,
+      el('p', { class: 'muted small', text: kind === 'manufacturer'
+        ? 'Set up sites first, then match products. Works on the ticked rows, or on all rows shown when none is ticked. Keep this tab open while it runs.'
+        : '1. Set up sites reads each site’s sitemap. 2. Match products to stored pages links your products without contacting any shop. 3. Pull prices from the dashboard. Works on the ticked rows, or on all rows shown when none is ticked. Keep this tab open while it runs.' }),
+      el('div', { class: 'actions' }, setupBtn, matchBtn, reviewBtn, recipeBtn, indexBtn, remapBtn, stopBtn,
         el('label', { class: 'muted small' }, forceBox, ' Do again for sites already done')),
       countEl, outEl);
   };
@@ -4271,9 +4426,9 @@ function websiteSection(list) {
   const domainIn = el('input', { type: 'text', name: 'domain', placeholder: 'example.com', 'aria-label': 'New website domain' });
   return el('section', { class: 'card-block' },
     el('h2', { text: `Websites (${list.length})` }),
-    el('p', { class: 'muted small', text: 'Click a row to edit the domain and recipe, index its sitemap, crawl pages or refresh prices.' }),
-    el('div', { class: 'help' },
-      el('p', { text: 'Recipe fields (all optional):' }),
+    el('p', { class: 'muted small', text: 'Click a row to open one site.' }),
+    el('details', { class: 'help' },
+      el('summary', { text: 'Recipe fields (all optional)' }),
       el('ul', {},
         el('li', {}, el('code', { text: 'searchUrl' }), ' — search page URL with a ', el('code', { text: '{q}' }), ' placeholder.'),
         el('li', {}, el('code', { text: 'linkPattern' }), ' — path substring that identifies product URLs, e.g. ', el('code', { text: '/product/' }), '.'),
@@ -4588,7 +4743,7 @@ const lowestOf = arr => {
 // "SKU  description" line used in product lists
 const skuLine = p => el('span', { class: 'sku-line' },
   el('span', { class: 'sku', text: p.sku || p.mpn || p.ean || `#${p.id}` }),
-  el('span', { class: 'sku-desc', text: p.name || '' }),
+  el('span', { class: 'sku-desc', text: nameOfProduct(p) }),
   p.added_via ? el('span', { class: 'chip small', title: 'Added to the list by ' + p.added_via, text: 'new · ' + p.added_via }) : null);
 
 /* ==========================================================================
