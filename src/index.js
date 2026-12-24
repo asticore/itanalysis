@@ -25,6 +25,11 @@ const stats = (prices) => {
   return { low: s[0], median: s.length > 1 ? median(s) : null, medianRest: median(s.slice(1)), count: s.length };
 };
 
+// text searches use instr(lower(column), text): D1 refuses LIKE patterns over 50 bytes, which a pasted product name reaches.
+// SQLite's lower() only changes A-Z, so this does too
+const lowerAscii = (v) => String(v).replace(/[A-Z]/g, (c) => c.toLowerCase());
+const has = (cols, param) => `(${cols.map((c) => `instr(lower(${c}), ${param}) > 0`).join(' OR ')})`;
+
 const clean = (v) => (v == null ? null : String(v).trim() || null);
 const num = (v) => {
   const n = parseFloat(String(v ?? '').replace(/[^0-9.,-]/g, '').replace(/,(\d{2})$/, '.$1').replace(/,/g, ''));
@@ -42,11 +47,15 @@ function productIndex(products, own) {
   };
   const find = (r) => {
     const k = keys(r);
-    for (const key of own ? [k.s, k.m, k.e] : [k.e, k.m, k.x, k.s]) if (key && idx.has(key)) return idx.get(key);
+    for (const key of own ? [k.s, k.m, k.e] : [k.e, k.m, k.x, k.s]) {
+      const ref = key && idx.get(key);
+      // our feed lists this product under another SKU of ours: it is a different product that shares a code
+      if (ref && !(own && ref.ours && k.s && ref.s && ref.s !== k.s)) return ref;
+    }
     return null;
   };
-  const register = (ref, r) => { const k = keys(r); for (const key of [k.e, k.m, k.s]) if (key && !idx.has(key)) idx.set(key, ref); };
-  for (const p of products) register({ id: p.id }, p);
+  const register = (ref, r) => { const k = keys(r); if (!ref.s) ref.s = k.s; for (const key of [k.e, k.m, k.s]) if (key && !idx.has(key)) idx.set(key, ref); };
+  for (const p of products) register({ id: p.id, ours: !p.added_via }, p);
   return { find, register };
 }
 
@@ -58,7 +67,7 @@ async function upload(env, body) {
   if (kind === 'wholesale' && !competitor_id) return json({ error: 'competitor_id required' }, 400);
   let ok = 0, skipped = 0, unmatched = 0;
   // find() gives a product ref { id }; id stays null until a new product is inserted
-  const { find, register } = productIndex((await env.DB.prepare('SELECT id, ean, mpn, sku FROM products ORDER BY id').all()).results, kind === 'own');
+  const { find, register } = productIndex((await env.DB.prepare('SELECT id, ean, mpn, sku, added_via FROM products ORDER BY id').all()).results, kind === 'own');
   const fills = [], created = [], priced = [];
   for (const raw of rows || []) {
     const r = {
@@ -70,7 +79,7 @@ async function upload(env, body) {
     let ref = find(r);
     // own feed creates products; competitor feeds only attach to known ones
     if (!ref && kind !== 'own') { unmatched++; continue; }
-    if (!ref) { ref = { id: null, ins: r }; created.push(ref); }
+    if (!ref) { ref = { id: null, ours: true, ins: r }; created.push(ref); }
     else if (ref.id != null) {
       // fill in blanks only
       fills.push(env.DB
@@ -106,8 +115,8 @@ const DASH_MAX = 20000;
 async function dashboard(env, url) {
   await ensureLifecycle(env);
   const day = url.searchParams.get('day') || feedDay(env);
-  const q = url.searchParams.get('q');
-  const like = q ? `%${q}%` : null;
+  const q = clean(url.searchParams.get('q'));
+  const text = q && lowerAscii(q);
   // all=1 also lists manual products that have no own price for this day (own = null)
   const all = url.searchParams.get('all') === '1';
   // brand: exact (case-insensitive) brand name; NO_BRAND lists products without one
@@ -120,12 +129,12 @@ async function dashboard(env, url) {
        FROM products p ${all || added ? 'LEFT' : ''} JOIN (
          SELECT product_id, price, MAX(day) AS day FROM own_prices WHERE day <= ?1 AND day >= date(?1, '-${OWN_DAYS} days') GROUP BY product_id
        ) o ON o.product_id = p.id
-       WHERE (?2 IS NULL OR p.name LIKE ?2 OR p.ean LIKE ?2 OR p.mpn LIKE ?2 OR p.sku LIKE ?2 OR p.brand LIKE ?2 OR p.description LIKE ?2)
+       WHERE (?2 IS NULL OR ${has(['p.name', 'p.ean', 'p.mpn', 'p.sku', 'p.brand', 'p.description'], '?2')})
          AND (?3 IS NULL OR (?3 = ?4 AND (p.brand IS NULL OR TRIM(p.brand) = '')) OR TRIM(p.brand) = ?3 COLLATE NOCASE)
          AND (?5 = 0 OR p.added_via IS NOT NULL)
        ORDER BY COALESCE(p.name, p.description) LIMIT ${DASH_MAX}`
     )
-    .bind(day, like, brand, NO_BRAND, added ? 1 : 0);
+    .bind(day, text, brand, NO_BRAND, added ? 1 : 0);
   const group = (rows) => {
     const m = new Map();
     for (const r of rows) (m.get(r.product_id) || m.set(r.product_id, []).get(r.product_id)).push(r.price);
@@ -413,6 +422,8 @@ const retryMs = (ra, strikes = 1) => {
 //   on_day, used  requests sent today; a site gets at most DAY_LIMIT a day, fewer while it has recently blocked us
 const DAY_LIMIT = 600, DAY_LIMIT_CAREFUL = 150;
 const MAX_SLOT_WAIT_MS = 65000; // above the largest gap (60s), so a slot is never used early
+// every request waits: 1-4s before the first one to a site that was left alone, then 5-10s (random) between requests to it
+const GAP_MIN_MS = 5000, GAP_SPREAD_MS = 5000, LEAD_MIN_MS = 1000, LEAD_SPREAD_MS = 3000;
 const SERVER_ERR_PAUSE_MS = 3600 * 1000;
 const SLOW_FIRST_MS = 3000, SLOW_MAX_MS = 15000, SLOW_DECAY_MS = 150;
 const FETCH_TIMEOUT_MS = 20000;
@@ -441,21 +452,22 @@ async function setSiteGap(env, host, crawlDelaySec) {
   savedGaps.set(host, ms);
 }
 
-// wait for this site's next free slot (min gap minMs + 0-1.5s jitter + any slow-down, or its Crawl-delay if longer)
-async function paceHost(env, url, minMs = 2000) {
+// wait for this site's next free slot (the random gap above + any slow-down, or its Crawl-delay if longer)
+async function paceHost(env, url) {
   const host = throttleHost(url);
   if (!host) return;
   await ensureThrottle(env);
   const now = Date.now();
-  const base = Math.round(minMs + Math.random() * 1500);
+  const base = Math.round(GAP_MIN_MS + Math.random() * GAP_SPREAD_MS);
+  const lead = now + Math.round(LEAD_MIN_MS + Math.random() * LEAD_SPREAD_MS);
   const row = await env.DB.prepare(
-    `INSERT INTO site_throttle (host, next_at, on_day, used) VALUES (?1, ?2 + ?3, ?5, 1)
-     ON CONFLICT(host) DO UPDATE SET next_at = MAX(next_at, ?2) + MAX(gap_ms, ?3 + slow),
+    `INSERT INTO site_throttle (host, next_at, on_day, used) VALUES (?1, ?8 + ?3, ?5, 1)
+     ON CONFLICT(host) DO UPDATE SET next_at = MAX(next_at, ?8) + MAX(gap_ms, ?3 + slow),
        used = CASE WHEN on_day = ?5 THEN used + 1 ELSE 1 END, on_day = ?5
      WHERE next_at <= ?2 + ?4 AND paused_until <= ?2
        AND (on_day IS NOT ?5 OR used < CASE WHEN strikes > 0 THEN ?6 ELSE ?7 END)
      RETURNING next_at, gap_ms, slow`
-  ).bind(host, now, base, MAX_SLOT_WAIT_MS, feedDay(env), DAY_LIMIT_CAREFUL, DAY_LIMIT).first();
+  ).bind(host, now, base, MAX_SLOT_WAIT_MS, feedDay(env), DAY_LIMIT_CAREFUL, DAY_LIMIT, lead).first();
   if (!row) {
     const why = await env.DB.prepare('SELECT paused_until, next_at FROM site_throttle WHERE host = ?').bind(host).first();
     if (why?.paused_until > now) throw new Blocked(0, why.paused_until - now, 'the site asked us to back off');
@@ -474,7 +486,7 @@ async function noteResponse(env, url, status) {
     const row = await env.DB.prepare('UPDATE site_throttle SET errs = errs + 1, next_at = MAX(next_at, ?2) + 30000 WHERE host = ?1 RETURNING errs').bind(host, Date.now()).first();
     if (row && row.errs >= 3) {
       await env.DB.prepare('UPDATE site_throttle SET errs = 0, paused_until = ? WHERE host = ?').bind(Date.now() + SERVER_ERR_PAUSE_MS, host).run();
-      throw new Blocked(status, SERVER_ERR_PAUSE_MS, `HTTP ${status} three times in a row`);
+      throw new Blocked(status, SERVER_ERR_PAUSE_MS, status === 504 ? 'no answer three times in a row' : `HTTP ${status} three times in a row`);
     }
   } else if (status < 400) {
     await env.DB.prepare(
@@ -496,20 +508,23 @@ async function blockedBy(env, url, status, retryAfter, why) {
 
 // a "200 OK" that is really a bot wall (Cloudflare, Incapsula, PerimeterX, DataDome, captcha pages)
 const CHALLENGE_TITLE = /<title[^>]*>\s*(just a moment|attention required|access denied|pardon our interruption|are you a (human|robot)|security check|verify you are (a )?human|request blocked|you have been blocked|checking your browser|robot check|human verification)/i;
-const CHALLENGE_MARK = /cf-browser-verification|challenge-platform|_Incapsula_Resource|px-captcha|captcha-delivery\.com|id="challenge-form"|cf-turnstile/i;
+// not listed: "challenge-platform" and "cf-turnstile", which Cloudflare also puts in ordinary pages (contact forms, bot scoring)
+const CHALLENGE_MARK = /cf-browser-verification|_Incapsula_Resource|px-captcha|captcha-delivery\.com|id="challenge-form"/i;
 function looksChallenged(html) {
   if (CHALLENGE_TITLE.test(html.slice(0, 6000))) return true;
   return html.length < 40000 && CHALLENGE_MARK.test(html) && !/ld\+json|itemprop=["']price/i.test(html);
 }
 
 // the one way a retail or manufacturer site is asked for anything: paced, honest user agent, time limit, back-off honoured
-async function siteFetch(env, url, minMs, timeoutMs = FETCH_TIMEOUT_MS) {
-  await paceHost(env, url, minMs);
+async function siteFetch(env, url, timeoutMs = FETCH_TIMEOUT_MS) {
+  await paceHost(env, url);
   let r;
   try {
     r = await fetch(url, { headers: uaHeaders(env), redirect: 'follow', signal: AbortSignal.timeout(timeoutMs), cf: { cacheTtl: 0 } });
   } catch (e) {
-    throw e.name === 'TimeoutError' ? new Error(`no answer within ${timeoutMs / 1000}s ${url}`) : e;
+    if (e.name !== 'TimeoutError') throw e;
+    await noteResponse(env, url, 504); // some sites block by never answering: three in a row pause the site
+    throw new Error(`no answer within ${timeoutMs / 1000}s ${url}`);
   }
   if (BLOCK_STATUS.includes(r.status) || r.headers.has('retry-after')) {
     throw await blockedBy(env, url, r.status, r.headers.get('retry-after'));
@@ -600,12 +615,12 @@ function parseRobots(txt) {
 
 // one paced request for robots.txt. No robots.txt (4xx) allows everything; one that cannot be read (server error,
 // no answer) allows nothing until it is tried again an hour later.
-async function fetchRobots(env, base) {
+async function fetchRobots(env, base, timeoutMs) {
   const url = `${base}/robots.txt`;
   let rules = { disallow: ['/'], allow: [], crawlDelay: 0, sitemaps: [], failed: true };
   let found = false;
   try {
-    const r = await siteFetch(env, url, 500);
+    const r = await siteFetch(env, url, timeoutMs);
     const text = r.ok ? await r.text() : '';
     await noteResponse(env, url, r.status);
     found = r.ok;
@@ -740,10 +755,10 @@ function jsonLdPrice(html, p) {
   }
   const own = all.filter((x) => x.ctx === 'top' || x.ctx === 'variant').map((x) => ({ ...x, price: offerPrice(x.node.offers) || offerPrice({ ...x.node, offers: null }) }));
   if (p) {
+    // one Product whose offers are its sizes or colours (listed directly, or inside an AggregateOffer)
+    for (const x of own) for (const o of [].concat(x.node.offers || []).flatMap((q) => [q, ...[].concat(q?.offers || [])])) if (o && ldIds(o).concat(o.itemOffered ? ldIds(o.itemOffered) : []).some((v) => isOurCode(p, v))) { const n = offerPrice(o); if (n) return n; }
     const mine = own.find((x) => x.price && ldIds(x.node).some((v) => isOurCode(p, v)));
     if (mine) return mine.price;
-    // one Product whose offers are its sizes or colours
-    for (const x of own) for (const o of [].concat(x.node.offers || [])) if (o && ldIds(o).concat(o.itemOffered ? ldIds(o.itemOffered) : []).some((v) => isOurCode(p, v))) { const n = offerPrice(o); if (n) return n; }
   }
   const top = own.find((x) => x.ctx === 'top' && x.price);
   if (top) return top.price;
@@ -841,7 +856,7 @@ async function rememberPriceSpot(env, competitorId, spot, known) {
   const row = await env.DB.prepare('SELECT recipe FROM competitors WHERE id = ?').bind(competitorId).first();
   if (!row) return;
   const recipe = row.recipe ? JSON.parse(row.recipe) : {};
-  if (sameSpot(recipe.priceSpot, spot)) return;
+  if (sameSpot(recipe.priceSpot, spot) || (recipe.manual || []).some((k) => k === 'priceSpot' || k === 'priceRegex')) return;
   recipe.priceSpot = { ...spot, label: spotLabel(spot), learnedAt: new Date().toISOString() };
   if (recipe.method !== 'regex') recipe.method = spot.type;
   await env.DB.prepare('UPDATE competitors SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), competitorId).run();
@@ -1005,7 +1020,7 @@ const childSitemaps = (xml, locs) => (/<sitemapindex/i.test(xml) ? locs : locs.f
 const normText = (v) => clean(v)?.toLowerCase() || null;
 
 async function fetchXml(env, url) {
-  const r = await siteFetch(env, url, 1000, 30000);
+  const r = await siteFetch(env, url, 30000);
   if (!r.ok) {
     await noteResponse(env, url, r.status);
     throw new Error(`${r.status} ${url}`);
@@ -1073,7 +1088,7 @@ function sitemapVerdict(total, productLike, sitemapCount) {
 // next press carries on. Nothing continues by itself.
 const SITEMAP_DEPTH_MAX = 4;
 const SITEMAP_FAIL_KEEP = 40;
-const SITEMAP_TIME_MS = 40000;
+const SITEMAP_TIME_MS = 90000;
 // product-style names win: product-sitemap.xml, sitemap_products_1.xml, sitemap-items, catalog, shop, Woo/Shopify/Magento/BigCommerce (?type=products)
 const PRODUCT_SITEMAP_HINT = /product|(^|[^a-z])items?([^a-z]|$)|catalog|merch|goods|(^|[^a-z])(shop|store)([^a-z]|$)|(^|[^a-z])sku([^a-z]|$)|variant|listing/i;
 let sitemapProgressReady = false;
@@ -1101,11 +1116,13 @@ function sitemapRank(u) {
 
 // ---- region paths: benq.com/en-au/... instead of au.benq.com ----
 const COUNTRY_SEG = new Set('au nz uk gb us ca sg hk jp kr cn de fr it es in my ph id th tw vn br mx ae za ie nl se no dk fi pl cz at ch be pt ru tr sa il ar cl co pe'.split(' '));
+const LANG_SEG = new Set('en fr de es it pt nl sv da no nb fi pl cs sk sl hu ro bg hr sr el ru uk tr ar he fa ja ko zh th vi id ms hi et lv lt'.split(' '));
 function localeOf(pathname) {
   const m = String(pathname || '').match(/^\/([a-z]{2})(?:[-_]([a-z]{2,4}))?(?=\/|$)/i);
   if (!m) return null;
   const a = m[1].toLowerCase(), b = m[2] && m[2].toLowerCase();
-  if (b) return `${a}-${b}`;
+  // en-au, au-en, zh-hant are regions; tp-link, pc-case, tv-box are not
+  if (b) return (LANG_SEG.has(a) && (b.length === 2 || /^(hant|hans|latn)$/.test(b))) || (COUNTRY_SEG.has(a) && LANG_SEG.has(b)) ? `${a}-${b}` : null;
   return COUNTRY_SEG.has(a) ? a : null;
 }
 const localeOfUrl = (u) => { try { return localeOf(new URL(u).pathname); } catch { return null; } };
@@ -1191,7 +1208,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
   if (!st) {
     // sitemap addresses typed in or found by Re-map win over robots.txt
     let roots = [];
-    const own = Array.isArray(recipe0.sitemapRoots) ? recipe0.sitemapRoots.slice(0, 5) : [];
+    const own = Array.isArray(recipe0.sitemapRoots) ? recipe0.sitemapRoots.slice(0, 20) : [];
     // typed in by hand: exactly those. Found by the app: kept, but never instead of what robots.txt lists
     if (own.length && (recipe0.manual || []).includes('sitemapRoots')) roots = own;
     else {
@@ -1233,7 +1250,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
     st.queue = keep;
   };
 
-  let blocked = null;
+  let blocked = null, busy = null;
   const flush = async (rows, product) => {
     // one statement per chunk: rows travel as a single JSON parameter (D1 allows 100 bound values per statement)
     const stmts = [];
@@ -1258,7 +1275,7 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
     try { fetches++; xml = await fetchXml(env, item.u); }
     catch (e) {
       if (e.blocked) { blocked = e; st.queue.unshift(item); break; }
-      if (e.busy) { st.queue.unshift(item); break; } // carries on with the next press
+      if (e.busy) { busy = e; st.queue.unshift(item); break; } // carries on with the next press
       st.failed.push({ u: item.u, why: String(e.message || e).slice(0, 120) });
       continue;
     }
@@ -1294,6 +1311,12 @@ async function indexSitemap(env, competitorId, table, opts = {}) {
       } catch {}
     }
     if (rows.length) { await flush(rows, inProduct); st.stored += rows.length; }
+  }
+  // turned away before anything could be read: only the place in line is saved, the site does not count as indexed
+  if (!st.read.length && (blocked || busy)) {
+    await env.DB.prepare('INSERT OR REPLACE INTO sitemap_progress (site_table, site_id, state, updated_at) VALUES (?,?,?,?)').bind(t, competitorId, JSON.stringify({ ...st, seen: [...seen].slice(-6000), done: false }), new Date().toISOString()).run();
+    if (blocked) return { blocked: true, until: await saveBlock(env, competitorId, blocked, table) };
+    return busy.limit ? { blocked: true, limit: true, until: busy.until, error: busy.message } : { error: busy.message, later: true };
   }
   if (st.failed.length > SITEMAP_FAIL_KEEP) st.failed = st.failed.slice(-SITEMAP_FAIL_KEEP);
   st.seen = [...seen].slice(-6000);
@@ -1529,7 +1552,7 @@ const pageKey = (u) => {
 
 const mappedPage = (env, productId, competitorId) =>
   env.DB
-    .prepare('SELECT url, manual FROM product_pages WHERE product_id = ? AND competitor_id = ?')
+    .prepare('SELECT url, manual, found_at FROM product_pages WHERE product_id = ? AND competitor_id = ?')
     .bind(productId, competitorId)
     .first();
 
@@ -1634,9 +1657,9 @@ async function ensureWebMisses(env) {
 }
 async function recentMiss(env, productId, competitorId) {
   await ensureWebMisses(env);
-  return !!(await env.DB
-    .prepare("SELECT 1 FROM web_misses WHERE product_id = ? AND competitor_id = ? AND tried_at > datetime('now', '-3 days')")
-    .bind(productId, competitorId).first());
+  return (await env.DB
+    .prepare("SELECT tried_at FROM web_misses WHERE product_id = ? AND competitor_id = ? AND tried_at > datetime('now', '-3 days')")
+    .bind(productId, competitorId).first())?.tried_at || null;
 }
 const noteMiss = async (env, productId, competitorId) => {
   await ensureWebMisses(env);
@@ -1822,7 +1845,7 @@ async function refreshPrices(env, competitorId, limit = 15) {
   ]);
   const hasPage = new Set(linkedRows.results.map((r) => r.product_id));
   const rejected = new Set(no.results.map((r) => `${r.product_id}|${r.url}`));
-  const due = [];
+  const due = [], queued = new Set();
   let matchTotal = 0;
   // a page is read again only after the recheck window (3 days, recipe.recheckDays per site), not every day
   let days = 3;
@@ -1838,8 +1861,10 @@ async function refreshPrices(env, competitorId, limit = 15) {
     (r) => {
       // a page linked to a product belongs to that product; a product with a page of its own is read from that page only
       const pid = r.linked || (r.gtin && byGtin.get(r.gtin)) || (r.mpn && byText.get(r.mpn)) || (r.sku && byText.get(r.sku)) || null;
+      if (!r.linked && queued.has(pid)) return; // one page per product
       if (!products.has(pid) || (!r.linked && (hasPage.has(pid) || rejected.has(`${pid}|${pageKey(r.url)}`)))) return;
       matchTotal++;
+      queued.add(pid);
       if (due.length < lim) due.push({ ...r, pid });
     }
   );
@@ -2187,7 +2212,7 @@ async function analyzeSite(env, table, id) {
 // recipe.auto lists what automatic runs filled in, recipe.manual what the user entered here), then tries, in order:
 //   1 sitemap: typed address, robots.txt, common locations, index children
 //   2 category pages from the home page (product links)
-//   3 a DuckDuckGo "site:" search for product urls
+//   3 a search engine "site:" search for product urls
 //   4 price on one product page: typed selector, JSON-LD, meta tags, microdata, data attributes, CSS class
 // and reports which way worked or why each failed. One request per site, at most REMAP_MAX_FETCHES paced fetches.
 const REMAP_MAX_FETCHES = 14;
@@ -2265,7 +2290,7 @@ async function saveSitemapRoots(env, table, id, request) {
   }
   const recipe = (() => { try { return JSON.parse(row.recipe || '{}'); } catch { return {}; } })();
   const manual = new Set(recipe.manual || []);
-  if (roots.length) { recipe.sitemapRoots = roots.slice(0, 5); recipe.sitemaps = roots; manual.add('sitemapRoots'); manual.add('sitemaps'); }
+  if (roots.length) { recipe.sitemapRoots = roots; recipe.sitemaps = roots; manual.add('sitemapRoots'); manual.add('sitemaps'); }
   else if (manual.has('sitemapRoots')) { delete recipe.sitemapRoots; delete recipe.sitemaps; manual.delete('sitemapRoots'); manual.delete('sitemaps'); }
   recipe.manual = [...manual];
   // old half-read queue belongs to the old addresses
@@ -2373,7 +2398,7 @@ async function remapSite(env, table, id, body) {
     try { const u = new URL(/^https?:\/\//i.test(manualSitemap) ? manualSitemap : `https://${manualSitemap}`); if (u.host === host || u.host === `www.${host}` || `www.${u.host}` === host) manualSitemapUrl = u.href; } catch {}
     if (!manualSitemapUrl) return json({ error: `The sitemap address must be a URL on ${host}.` }, 400);
   }
-  // a sitemap address typed on an earlier re-map is tried first again (and dropped if it no longer works)
+  // a sitemap address typed earlier is tried first again, and stays saved whatever this run finds
   const savedManualRoot = (() => { try { const r = JSON.parse(row.recipe || '{}'); return (r.manual || []).includes('sitemapRoots') ? r.sitemapRoots?.[0] || null : null; } catch { return null; } })();
   if (!manualSitemapUrl && savedManualRoot) manualSitemapUrl = savedManualRoot;
   const manualSpot = manualPrice ? parsePriceSelector(manualPrice) : null;
@@ -2399,7 +2424,7 @@ async function remapSite(env, table, id, body) {
   // a half-read sitemap queue belongs to the old sitemap addresses: start over on the next Index
   await ensureSitemapProgress(env);
   await env.DB.prepare('DELETE FROM sitemap_progress WHERE site_table = ? AND site_id = ?').bind(t, id).run();
-  const handPrice = recipe.priceSpot && !auto.has('priceSpot') ? recipe.priceSpot : null;
+  const handPrice = recipe.priceSpot && (manual.has('priceSpot') || !auto.has('priceSpot')) ? recipe.priceSpot : null;
 
   const strategies = [];
   const strat = (id, label, ok, detail) => strategies.push({ id, label, ok, detail });
@@ -2508,12 +2533,13 @@ async function remapSite(env, table, id, body) {
     // 4. web search of the site
     if (!find) {
       try {
-        const res = await webSearch(env, `site:${bareHost(row.domain)} buy`, 'duckduckgo');
+        const res = await searchWeb(await withSearchKeys(env), `site:${bareHost(row.domain)} buy`);
+        if (!res.used) throw new Error(res.failures.join(' '));
         const hits = res.results.map((x) => x.url).filter((u) => { try { return new URL(u).host.replace(/^www\./, '') === host.replace(/^www\./, '') && !isListingUrl(u); } catch { return false; } });
-        if (hits.length >= 2) { found = hits; listUrls = hits; find = 'websearch'; strat('websearch', 'DuckDuckGo site: search', true, `${hits.length} product-like pages found, e.g. ${hits[0]}`); }
-        else strat('websearch', 'DuckDuckGo site: search', false, `${res.results.length} results, ${hits.length} usable product pages.`);
+        if (hits.length >= 2) { found = hits; listUrls = hits; find = 'websearch'; strat('websearch', 'Search engine', true, `${hits.length} product-like pages found, e.g. ${hits[0]}`); }
+        else strat('websearch', 'Search engine', false, `${res.results.length} results, ${hits.length} usable product pages.`);
       } catch (e) {
-        strat('websearch', 'DuckDuckGo site: search', false, String(e.message || e));
+        strat('websearch', 'Search engine', false, String(e.message || e));
       }
     }
     if (!find && s.search) { find = 'search'; strat('search', 'Site search', true, `Will use the site's own search: ${s.search.url}`); }
@@ -2578,7 +2604,8 @@ async function remapSite(env, table, id, body) {
       if (!manualSpot) { if (out.method !== 'regex') out.method = type; filled.push('priceSpot'); }
     }
     if (manualSpot && spot && sameSpot(spot, manualSpot)) manual.add(manualSpot.type === 'regex' ? 'priceRegex' : 'priceSpot');
-    if (sitemapRoots.length) {
+    const keepRoots = manual.has('sitemapRoots') && !manualSitemap;
+    if (sitemapRoots.length && !keepRoots) {
       out.sitemaps = [sm.url, ...(sm.productSitemaps || [])].slice(0, 16);
       out.sitemapRoots = sitemapRoots;
       if (manualSitemapUrl && sitemapRoots[0] === manualSitemapUrl) { manual.add('sitemaps'); manual.add('sitemapRoots'); }
@@ -2663,10 +2690,10 @@ async function sitePages(env, id, url, table) {
   const q = clean(url.searchParams.get('q'));
   const limit = Math.min(200, Math.max(1, +url.searchParams.get('limit') || 100));
   const offset = Math.max(0, +url.searchParams.get('offset') || 0);
-  const like = q ? `%${q.replace(/[\\%_]/g, '\\$&')}%` : null;
-  const where = `sp.${mfr ? 'manufacturer_id' : 'competitor_id'} = ?1 AND (?2 IS NULL OR sp.url LIKE ?2 ESCAPE '\\' OR sp.name LIKE ?2 ESCAPE '\\' OR sp.sku LIKE ?2 ESCAPE '\\' OR sp.mpn LIKE ?2 ESCAPE '\\')`;
+  const text = q && lowerAscii(q);
+  const where = `sp.${mfr ? 'manufacturer_id' : 'competitor_id'} = ?1 AND (?2 IS NULL OR ${has(['sp.url', 'sp.name', 'sp.sku', 'sp.mpn'], '?2')})`;
   const [total, rows] = await Promise.all([
-    env.DB.prepare(`SELECT COUNT(*) AS n FROM ${mfr ? 'manufacturer_site_pages' : 'site_pages'} sp WHERE ${where}`).bind(id, like).first(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM ${mfr ? 'manufacturer_site_pages' : 'site_pages'} sp WHERE ${where}`).bind(id, text).first(),
     env.DB
       .prepare(
         mfr
@@ -2681,7 +2708,7 @@ async function sitePages(env, id, url, table) {
              LEFT JOIN products pr ON pr.id = pp.product_id
              WHERE ${where} ORDER BY sp.id LIMIT ?3 OFFSET ?4`
       )
-      .bind(id, like, limit, offset)
+      .bind(id, text, limit, offset)
       .all(),
   ]);
   const pages = rows.results.map((r) => {
@@ -2722,7 +2749,8 @@ const FULL_LIST = 500;
 async function searchIsUseless(env, competitorId, hasPages) {
   const r = await env.DB
     .prepare(
-      `SELECT (SELECT COUNT(*) FROM web_misses WHERE competitor_id = ?1 AND tried_at > datetime('now', '-14 days')) AS misses,
+      `SELECT (SELECT COUNT(*) FROM web_misses WHERE competitor_id = ?1 AND tried_at > datetime('now', '-14 days')
+           AND product_id NOT IN (SELECT product_id FROM product_pages WHERE competitor_id = ?1)) AS misses,
          EXISTS (SELECT 1 FROM product_pages WHERE competitor_id = ?1 AND found_via = 'search') AS found,
          (SELECT COUNT(*) FROM (SELECT 1 FROM site_pages WHERE competitor_id = ?1 LIMIT ${FULL_LIST})) AS stored`
     )
@@ -2752,6 +2780,7 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     const since = new Date(Date.parse(feedDay(env)) - days * 86400000).toISOString().slice(0, 10);
     if (last && last.day >= since) return { price: last.price, url: last.url, method: last.day === feedDay(env) ? 'already-today' : 'recent', checkedDay: last.day };
     // a page set or matched since then is still read
+    if (missed && mapped0 && !mapped0.manual && mapped0.found_at < missed) return { error: 'its page showed no price in the last 3 days, skipped (use Check on the product page to try again)', skipped: true };
     if (missed && !mapped0) return { error: 'not found in the last 3 days, skipped (use Check on the product page to try again)', skipped: true };
   }
   const base = baseOf(c);
@@ -2821,6 +2850,7 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
             }
             return { ...res, ...(land.moved ? { redirectedFrom: mapped.url } : {}) };
           } else {
+            if (opts.bulk) await noteMiss(env, p.id, c.id);
             return { error: 'indexed page found but it shows no price', url: land.url, tried: [land.url] };
           }
         }
@@ -2830,7 +2860,10 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
         if (mapped.manual) return { error: `manually set page could not be loaded: ${e.message}. Edit or clear it on the product page.`, url: mapped.url, manual: true };
         // page gone: forget it and look again
         if (e.status === 404 || e.status === 410) await unclaimPage(env, p.id, c.id);
-        else return { error: `indexed page could not be loaded: ${e.message}`, url: mapped.url };
+        else {
+          if (opts.bulk) await noteMiss(env, p.id, c.id);
+          return { error: `indexed page could not be loaded: ${e.message}`, url: mapped.url };
+        }
         tried.push(`${mapped.url}: gone (${e.status}), searching again`);
       }
     }
@@ -2843,16 +2876,16 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     let justIndexed = false;
     if (opts.bulk && !hasPages && !recipe?.indexedAt) {
       const idx = await indexSitemap(env, c.id, 'competitors');
-      if (idx.blocked) return { blocked: true, until: idx.until };
+      if (idx.blocked) return { blocked: true, until: idx.until, limit: idx.limit };
+      if (idx.later) return { error: idx.error, skipped: true, later: true };
       hasPages = await anyPages();
       justIndexed = true;
     }
     if (hasPages) {
       let sp = await findSitePage(env, c.id, p, rejected);
       if (sp && isListingUrl(sp.url)) sp = null;
-      if (sp && sp.fetched_at?.slice(0, 10) === today()) {
-        // already fetched today: reuse the stored price, never fetch again
-        if (sp.last_price != null && sp.known) return await found(sp.last_price, sp.url, 'sitemap-cached', 'sitemap');
+      // a price stored by Crawl was read without knowing the product (it may be another variant's): that page is read again
+      if (sp && sp.fetched_at?.slice(0, 10) === today() && !(sp.last_price != null && sp.known)) {
         tried.push(`${sp.url}: fetched today, no price`);
       } else if (sp && !allowed(robots, sp.url)) {
         await markFetched(env, sp.id);
@@ -2882,7 +2915,7 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     }
 
     // reading the sitemap used up this request's fetches: searching waits for the next pull, and no miss is recorded
-    if (justIndexed) return { error: 'sitemap read first, no page matched in it yet; pull again to search', skipped: true };
+    if (justIndexed) return { error: 'sitemap read first, no page matched in it yet; pull again to search', skipped: true, later: true };
 
     // a site whose own search never finds our products is not searched again and again by bulk pulls: those requests
     // bring nothing and are what gets us blocked. The count covers two weeks, so it is tried again after that.
@@ -2978,7 +3011,7 @@ async function checkPrice(env, productId, competitorId, opts = {}) {
     };
   } catch (e) {
     if (e.limit) return { blocked: true, limit: true, until: e.until, error: e.message };
-    if (e.busy) return { error: e.message, skipped: true };
+    if (e.busy) return { error: e.message, skipped: true, later: true };
     if (!e.blocked) throw e;
     return { blocked: true, until: await saveBlock(env, competitorId, e) };
   }
@@ -3212,8 +3245,16 @@ async function ensureLoginTable(env) {
 async function login(env, request) {
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   await ensureLoginTable(env);
-  const row = await env.DB.prepare('SELECT count, locked_until FROM login_fails WHERE ip = ?').bind(ip).first();
-  if (row?.locked_until && Date.parse(row.locked_until) > Date.now()) {
+  // counted before the password is looked at, in one statement, so many tries at once cannot slip past the limit
+  const row = await env.DB.prepare(
+    `INSERT INTO login_fails (ip, count, locked_until) VALUES (?1, 1, NULL)
+     ON CONFLICT(ip) DO UPDATE SET count = CASE WHEN locked_until <= ?2 THEN 1 ELSE count + 1 END,
+       locked_until = CASE WHEN locked_until > ?2 THEN locked_until END
+     RETURNING count, locked_until`
+  ).bind(ip, new Date(Date.now()).toISOString()).first();
+  const lock = () => env.DB.prepare('UPDATE login_fails SET locked_until = ? WHERE ip = ?').bind(new Date(Date.now() + LOCK_MS).toISOString(), ip).run();
+  if (row.locked_until || row.count > MAX_FAILS) {
+    if (!row.locked_until) await lock();
     return json({ error: 'too many failed attempts, try again later' }, 429);
   }
   const b = await request.json().catch(() => ({}));
@@ -3227,13 +3268,10 @@ async function login(env, request) {
     );
     return res;
   }
-  const count = (row?.count || 0) + 1;
-  const lock = count >= MAX_FAILS ? new Date(Date.now() + LOCK_MS).toISOString() : null;
-  await env.DB
-    .prepare('INSERT OR REPLACE INTO login_fails (ip, count, locked_until) VALUES (?,?,?)')
-    .bind(ip, lock ? 0 : count, lock)
-    .run();
-  if (lock) return json({ error: 'too many failed attempts, try again later' }, 429);
+  if (row.count >= MAX_FAILS) {
+    await lock();
+    return json({ error: 'too many failed attempts, try again later' }, 429);
+  }
   return json({ error: 'wrong password' }, 401);
 }
 
@@ -3260,7 +3298,19 @@ async function addProduct(env, request) {
   const price = hasPrice ? num(b.price) : null;
   if (!(r.ean || r.mpn || r.sku)) return json({ error: 'ean, mpn or sku required' }, 400);
   if (hasPrice && price == null) return json({ error: 'price must be a number' }, 400);
-  const id = await upsertProduct(env.DB, r, true);
+  await ensureFeedCols(env);
+  const known = productIndex((await env.DB.prepare('SELECT id, ean, mpn, sku, added_via FROM products ORDER BY id').all()).results, true).find(r);
+  let id = known?.id;
+  if (id) {
+    // already listed: only blanks are filled in
+    await env.DB.prepare(
+      `UPDATE products SET ean = COALESCE(ean, ?), mpn = COALESCE(mpn, ?), sku = COALESCE(sku, ?),
+       name = COALESCE(name, ?), brand = COALESCE(brand, ?) WHERE id = ?`
+    ).bind(r.ean, r.mpn, r.sku, r.name, r.brand, id).run();
+  } else {
+    id = (await env.DB.prepare('INSERT INTO products (ean, mpn, sku, name, brand) VALUES (?,?,?,?,?)')
+      .bind(r.ean, r.mpn, r.sku, r.name, r.brand).run()).meta.last_row_id;
+  }
   if (price != null) {
     await env.DB
       .prepare('INSERT OR REPLACE INTO own_prices (product_id, day, price) VALUES (?,?,?)')
@@ -3412,14 +3462,17 @@ async function updateProduct(env, id, request) {
 // a stored product page from any competitor, matched like findSitePage but across all competitors
 async function findAnySitePage(env, p) {
   const gtin = normGtin(p.ean), mpn = normText(p.mpn), sku = normText(p.sku);
-  const hit = await env.DB
+  await ensureWebMisses(env);
+  const no = new Set((await env.DB.prepare('SELECT competitor_id, url FROM page_rejects WHERE product_id = ?').bind(p.id).all()).results.map((r) => `${r.competitor_id}|${r.url}`));
+  const ok = (r) => !no.has(`${r.competitor_id}|${pageKey(r.url)}`);
+  const hit = (await env.DB
     .prepare(
       `SELECT competitor_id, url FROM site_pages WHERE
          (?1 IS NOT NULL AND gtin = ?1) OR (?2 IS NOT NULL AND mpn = ?2) OR (?3 IS NOT NULL AND sku = ?3)
-       LIMIT 1`
+       LIMIT 40`
     )
     .bind(gtin, mpn, sku)
-    .first();
+    .all()).results.find(ok);
   if (hit) return hit;
   const likes = urlLikes(p);
   if (!likes.length) return null;
@@ -3427,7 +3480,7 @@ async function findAnySitePage(env, p) {
     .prepare(`SELECT competitor_id, url FROM site_pages WHERE ${likeAny(likes, 1)} ORDER BY ${likeRank(likes, 1)} LIMIT 60`)
     .bind(...likes)
     .all()).results;
-  return rows.find((r) => !isListingUrl(r.url) && namedIn(p, slugTokens(r.url))?.ok) || null;
+  return rows.find((r) => ok(r) && !isListingUrl(r.url) && namedIn(p, slugTokens(r.url))?.ok) || null;
 }
 
 // a paced, robots-aware fetcher for one competitor; resolves to html or null (throws only when the site is busy, see Busy)
@@ -3442,8 +3495,12 @@ async function fetcherFor(env, c) {
       try {
         const page = await get(env, url);
         fetchPage.lastUrl = page.url || url;
+        fetchPage.answered = true;
+        fetchPage.status = 200;
         return page.html;
       } catch (e) {
+        fetchPage.status = e.status || null;
+        if (e.status < 500) fetchPage.answered = true;
         if (e.blocked) {
           stopped = true;
           fetchPage.blockedUntil = await saveBlock(env, c.id, e, c._table);
@@ -3833,9 +3890,9 @@ async function searchProducts(env, url) {
   const where = [];
   const bind = [];
   if (q) {
-    const like = `%${q}%`;
-    where.push('(sku LIKE ? OR name LIKE ? OR mpn LIKE ? OR ean LIKE ? OR brand LIKE ? OR description LIKE ?)');
-    bind.push(like, like, like, like, like, like);
+    const cols = ['sku', 'name', 'mpn', 'ean', 'brand', 'description'];
+    where.push(has(cols, '?'));
+    bind.push(...cols.map(() => lowerAscii(q)));
   }
   if (brand) {
     if (brand === NO_BRAND) where.push("(brand IS NULL OR TRIM(brand) = '')");
@@ -3973,7 +4030,7 @@ async function putSetting(env, key, request) {
   if (!SETTING_KEYS.has(key)) return json({ error: 'unknown setting' }, 404);
   const b = await request.json().catch(() => ({}));
   const v = b.value;
-  if (!Array.isArray(v) || v.length > 100 || !v.every((x) => typeof x === 'string' && x.length <= 40)) {
+  if (!Array.isArray(v) || v.length > 100 || !v.every((x) => typeof x === 'string' && x.length <= 200)) {
     return json({ error: 'value must be a list of column keys' }, 400);
   }
   await env.DB.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)').bind(key, JSON.stringify(v)).run();
@@ -4010,8 +4067,47 @@ async function listManufacturers(env) {
   return json({ manufacturers: rows.map(mfrOut) });
 }
 
+// recipe values changed by the user are marked as typed by hand, so Re-map and price checks never replace them
+const HAND_KEYS = ['searchUrl', 'linkPattern', 'priceSpot', 'priceRegex', 'sitemaps', 'sitemapRoots'];
+function markManual(old, recipe) {
+  const manual = new Set(recipe.manual || old.manual || []), auto = new Set(recipe.auto || old.auto || []);
+  for (const k of HAND_KEYS) {
+    if (JSON.stringify(old[k]) === JSON.stringify(recipe[k])) continue;
+    auto.delete(k);
+    if (recipe[k] === undefined || recipe[k] === null) manual.delete(k); else manual.add(k);
+  }
+  if (manual.size || recipe.manual) recipe.manual = [...manual];
+  if (auto.size || recipe.auto) recipe.auto = [...auto];
+  return recipe;
+}
+
+// the website address changed to another site: what was learned about the old one is dropped, along with its stored pages.
+// Pages set by hand and saved prices stay.
+const movedSite = (from, to) => !!normalHost(to) && hostKey(normalHost(from) || '') !== hostKey(normalHost(to));
+function recipeForNewSite(recipe, domain) {
+  const manual = (recipe.manual || []).filter((k) => ['searchUrl', 'linkPattern', 'priceSpot', 'priceRegex'].includes(k) && recipe[k] !== undefined
+    && (k !== 'searchUrl' || sameSite(recipe.searchUrl, baseOf({ domain }))));
+  const out = {};
+  for (const k of [...manual, 'regionPath', 'recheckDays']) if (recipe[k] !== undefined) out[k] = recipe[k];
+  if (manual.includes('priceRegex')) out.method = 'regex';
+  if (manual.length) out.manual = manual;
+  return out;
+}
+const forgetSite = (env, table, id) => table === 'manufacturers' ? [
+  env.DB.prepare('DELETE FROM manufacturer_site_pages WHERE manufacturer_id = ?').bind(id),
+  env.DB.prepare('DELETE FROM manufacturer_pages WHERE manufacturer_id = ? AND manual = 0').bind(id),
+  env.DB.prepare('DELETE FROM manufacturer_misses WHERE manufacturer_id = ?').bind(id),
+  env.DB.prepare("DELETE FROM sitemap_progress WHERE site_table = 'manufacturers' AND site_id = ?").bind(id),
+] : [
+  env.DB.prepare('DELETE FROM site_pages WHERE competitor_id = ?').bind(id),
+  env.DB.prepare('DELETE FROM product_pages WHERE competitor_id = ? AND manual = 0').bind(id),
+  env.DB.prepare('DELETE FROM web_misses WHERE competitor_id = ?').bind(id),
+  env.DB.prepare("DELETE FROM sitemap_progress WHERE site_table = 'competitors' AND site_id = ?").bind(id),
+];
+
 // searchUrl must be an http(s) URL with a {q} placeholder; blank clears
 function recipePatch(recipe, b) {
+  const old = { ...recipe };
   if ('searchUrl' in b) {
     const v = clean(b.searchUrl);
     if (v && !(/^https?:\/\//i.test(v) && v.includes('{q}'))) throw Object.assign(new Error('searchUrl must start with http(s):// and contain {q}'), { userError: true });
@@ -4030,7 +4126,7 @@ function recipePatch(recipe, b) {
     else delete recipe.regionPath;
   }
   if (b.unblock === true) delete recipe.blockedUntil;
-  return recipe;
+  return markManual(old, recipe);
 }
 
 async function createManufacturer(env, request) {
@@ -4053,14 +4149,19 @@ async function updateManufacturer(env, id, request) {
   const b = (await request.json().catch(() => null)) || {};
   const m = await env.DB.prepare('SELECT * FROM manufacturers WHERE id = ?').bind(id).first();
   if (!m) return json({ error: 'not found' }, 404);
-  const recipe = recipePatch(m.recipe ? JSON.parse(m.recipe) : {}, b);
+  let recipe = recipePatch(m.recipe ? JSON.parse(m.recipe) : {}, b);
   if (b.unblock === true) await liftPause(env, m.domain);
   let domain = m.domain;
   if ('domain' in b) {
     domain = clean(b.domain);
     if (domain !== m.domain) {
-      delete recipe.robots; // new site: fetch its robots.txt again
+      delete recipe.robots; // fetch its robots.txt again
       delete recipe.discovered; // typed in by hand, no longer a guess
+    }
+    if (movedSite(m.domain, domain)) {
+      recipe = recipeForNewSite(recipe, domain);
+      await ensureSitemapProgress(env);
+      await env.DB.batch(forgetSite(env, 'manufacturers', id));
     }
   }
   await env.DB
@@ -4114,15 +4215,14 @@ function brandDomainGuesses(brand) {
 // one polite look at a candidate's home page: robots.txt first, paced and paused like every other site
 async function probeSite(env, host) {
   const base = `https://${host}`;
-  const failed = (e) => ({ host, error: e.blocked ? `asked us to back off (${e.message})` : e.busy ? e.message : /no answer/.test(e.message) ? 'no answer' : 'does not exist or cannot be reached' });
-  let robots = { disallow: [] };
+  const failed = (e) => ({ host, busy: !!e.busy, error: e.blocked ? `asked us to back off (${e.message})` : e.busy ? e.message : /no answer/.test(e.message) ? 'no answer' : 'does not exist or cannot be reached' });
   let r;
   try {
-    r = await siteFetch(env, `${base}/robots.txt`, 1000, DISCOVER_TIMEOUT_MS);
-    if (r.ok) robots = parseRobots(await r.text());
-    // robots.txt for another host after a redirect is checked on that host below
+    const robots = await fetchRobots(env, base, DISCOVER_TIMEOUT_MS);
+    if (robots.failed) return { host, error: 'does not exist or cannot be reached' };
     if (!allowed(robots, `${base}/`)) return { host, error: 'robots.txt disallows the home page' };
-    r = await siteFetch(env, `${base}/`, 1000, DISCOVER_TIMEOUT_MS);
+    r = await siteFetch(env, `${base}/`, DISCOVER_TIMEOUT_MS);
+    await noteResponse(env, `${base}/`, r.status);
   } catch (e) {
     return failed(e);
   }
@@ -4199,14 +4299,16 @@ async function discoverBrand(env, request) {
   if (!brand) return json({ error: 'brand required' }, 400);
   const guesses = brandDomainGuesses(brand);
   const tried = [];
-  let best = null;
+  let best = null, unasked = false;
   for (const host of guesses) {
     const s = scoreProbe(brand, await probeSite(env, host));
+    if (s.busy) unasked = true;
     tried.push({ host, finalHost: s.finalHost || null, title: s.title || s.siteName || null, confidence: s.confidence, reason: s.reason });
     if (s.confidence && (!best || CONF_RANK[s.confidence] > CONF_RANK[best.confidence])) best = s;
     if (best?.confidence === 'high') break;
   }
-  await env.DB
+  // an address that was never asked (busy, or its daily limit) does not make this brand "not found" for a week
+  if (best || !unasked) await env.DB
     .prepare('INSERT OR REPLACE INTO manufacturer_discovery (brand, tried_at, found) VALUES (?, ?, ?)')
     .bind(brand, new Date().toISOString(), best ? normalHost(best.finalHost) : null)
     .run();
@@ -4343,13 +4445,11 @@ async function checkDomainSitemap(env, request) {
   if (!host || !base) return json({ error: 'not a website address' }, 400);
   let fetches = 0;
   const tried = [];
-  const step = async (url, xml) => {
+  const step = async (url) => {
     if (fetches >= 6) return null;
     fetches++;
     try {
-      if (xml) return await fetchXml(env, url);
-      const r = await siteFetch(env, url, 500);
-      return r.ok ? await r.text() : null;
+      return await fetchXml(env, url);
     } catch (e) {
       if (e.blocked || e.busy) throw e;
       tried.push(`${url} (${String(e.message || e).slice(0, 60)})`);
@@ -4357,9 +4457,10 @@ async function checkDomainSitemap(env, request) {
     }
   };
   try {
-    const robotsTxt = (await step(`${base}/robots.txt`, false)) || '';
-    const lines = [...robotsTxt.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]);
-    const roots = (lines.length ? lines : [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`])
+    fetches++;
+    const robots = await fetchRobots(env, base);
+    const lines = robotsSitemaps(robots, base);
+    const roots = (lines.length ? lines : [`${base}/sitemap.xml`, `${base}/sitemap_index.xml`].filter((u) => allowed(robots, u)))
       .filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } })
       .sort((x, y) => isProductSitemap(y) - isProductSitemap(x));
     let total = 0, productLike = 0, used = null;
@@ -4374,7 +4475,7 @@ async function checkDomainSitemap(env, request) {
       }
     };
     for (const root of roots.slice(0, 3)) {
-      const xml = await step(root, true);
+      const xml = await step(root);
       if (!xml) continue;
       const locs = sitemapLocs(xml);
       if (!locs.length) continue;
@@ -4383,7 +4484,7 @@ async function checkDomainSitemap(env, request) {
         const kids = locs.filter(isChildSitemap).filter((u) => { try { return !NON_PRODUCT_SITEMAP.test(new URL(u).pathname); } catch { return false; } })
           .sort((x, y) => isProductSitemap(y) - isProductSitemap(x));
         for (const k of kids.slice(0, 2)) {
-          const y = await step(k, true);
+          const y = await step(k);
           if (y) count(sitemapLocs(y), isProductSitemap(k));
         }
         // an index with a product-named child counts as listing products even if only two children were opened
@@ -4414,8 +4515,9 @@ async function importDomains(env, request) {
 
   if (target === 'manufacturers') {
     const [mfrs, brandRows] = await Promise.all([
-      env.DB.prepare('SELECT id, brand, domain FROM manufacturers').all(),
+      env.DB.prepare('SELECT id, brand, domain, recipe FROM manufacturers').all(),
       env.DB.prepare("SELECT TRIM(brand) AS brand, COUNT(*) AS n FROM products WHERE brand IS NOT NULL AND TRIM(brand) != '' GROUP BY TRIM(brand) COLLATE NOCASE").all(),
+      ensureSitemapProgress(env),
     ]);
     const byHost = new Map(), byBrand = new Map();
     for (const m of mfrs.results) {
@@ -4453,9 +4555,13 @@ async function importDomains(env, request) {
         row.note = `${sameBrand.brand} already has ${sameBrand.domain} (tick "replace" to use this one)`;
         continue;
       }
+      if (sameBrand && !sameBrand.id) { row.note = `${sameBrand.brand} is already on another line`; continue; }
       if (sameBrand) {
         row.action = 'update';
-        stmts.push(env.DB.prepare('UPDATE manufacturers SET domain = ?, recipe = NULL WHERE id = ?').bind(e.host, sameBrand.id));
+        const recipe = recipeForNewSite(sameBrand.recipe ? JSON.parse(sameBrand.recipe) : {}, e.host);
+        stmts.push(env.DB.prepare('UPDATE manufacturers SET domain = ?, recipe = ? WHERE id = ?').bind(e.host, Object.keys(recipe).length ? JSON.stringify(recipe) : null, sameBrand.id),
+          ...forgetSite(env, 'manufacturers', sameBrand.id));
+        byBrand.set(row.name.toLowerCase(), { brand: sameBrand.brand, domain: e.host });
       } else {
         row.action = 'add';
         byBrand.set(row.name.toLowerCase(), { brand: row.name, domain: e.host });
@@ -4543,6 +4649,7 @@ async function manufacturerLookup(env, productId, request) {
   const tried = [];
   let fetches = 0;
   const read = async (url) => {
+    fetchPage.status = null;
     if (fetches >= MFR_MAX_FETCHES || fetchPage.blockedUntil) return null;
     if (!allowed(fetchPage.robots, url)) {
       tried.push(`${url} (robots.txt disallows)`);
@@ -4575,7 +4682,9 @@ async function manufacturerLookup(env, productId, request) {
       .first();
     if (stored && !isListingUrl(stored.url)) {
       const html = await read(stored.url);
-      if (html) { page = { url: stored.url, html }; via = 'stored'; }
+      // redirected to the home page or another site: the product is gone there
+      if (html && landing(stored.url, fetchPage.lastUrl).gone) tried.push(`${stored.url}: now redirects to ${fetchPage.lastUrl}`);
+      else if (html) { page = { url: stored.url, html }; via = 'stored'; }
     }
     storedManual = !!stored?.manual;
     if (!page && stored && b.storedOnly) {
@@ -4598,13 +4707,23 @@ async function manufacturerLookup(env, productId, request) {
     if (!page && terms.length && !b.storedOnly) {
       const gone = new Set();
       const recipe = m.recipe ? JSON.parse(m.recipe) : {};
-      const searches = recipe.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.map((s) => base + s);
+      // a guessed search address that keeps answering "not found" is dropped for this site
+      const dead = { ...(recipe.deadSearch || {}) };
+      const searches = recipe.searchUrl ? [recipe.searchUrl] : SEARCH_GUESSES.filter((g) => (dead[g] || 0) < DEAD_SEARCH_AFTER).map((s) => base + s);
       search: for (const term of terms) {
         for (const tpl of searches) {
           if (gone.has(tpl)) continue;
           const searchUrl = tpl.replace('{q}', encodeURIComponent(term));
           const html = await read(searchUrl);
-          if (!html) { gone.add(tpl); continue; }
+          if (!html) {
+            gone.add(tpl);
+            if (!recipe.searchUrl && [404, 410].includes(fetchPage.status) && !fetchPage.blockedUntil) {
+              const guess = tpl.slice(base.length);
+              dead[guess] = (dead[guess] || 0) + 1;
+              await env.DB.prepare("UPDATE manufacturers SET recipe = json_set(COALESCE(recipe, '{}'), '$.deadSearch', json(?)) WHERE id = ?").bind(JSON.stringify(dead), m.id).run();
+            }
+            continue;
+          }
           const landed = fetchPage.lastUrl || searchUrl;
           // a search that redirects straight to the product page
           if (hasTerm(html, term) && productPage(html, landed)) {
@@ -4626,8 +4745,8 @@ async function manufacturerLookup(env, productId, request) {
 
   if (!page) {
     const until = fetchPage.blockedUntil;
-    // remembered so a bulk index does not ask the site again for a while
-    if (!until) {
+    // remembered so a bulk index does not ask the site again for a while; not when the site never answered
+    if (!until && fetchPage.answered) {
       await env.DB
         .prepare('INSERT OR REPLACE INTO manufacturer_misses (product_id, manufacturer_id, tried_at) VALUES (?, ?, ?)')
         .bind(p.id, m.id, new Date().toISOString())
@@ -4686,12 +4805,11 @@ async function manufacturerLookup(env, productId, request) {
            url = CASE WHEN ?6 = 1 THEN url ELSE ?3 END,
            manual = CASE WHEN ?6 = 1 THEN 1 ELSE ?5 END`
       )
-      .bind(p.id, m.id, page.url, now, via === 'url' ? 1 : 0, storedManual && via !== 'url' && via !== 'stored' ? 1 : 0),
+      .bind(p.id, m.id, page.url, now, via === 'url' || (via === 'stored' && storedManual) ? 1 : 0, storedManual && via !== 'url' && via !== 'stored' ? 1 : 0),
     env.DB.prepare('DELETE FROM manufacturer_misses WHERE product_id = ?').bind(p.id),
   ];
   if (learned && !JSON.parse(m.recipe || '{}').searchUrl) {
-    const recipe = { ...JSON.parse(m.recipe || '{}'), searchUrl: learned };
-    stmts.push(env.DB.prepare('UPDATE manufacturers SET recipe = ? WHERE id = ?').bind(JSON.stringify(recipe), m.id));
+    stmts.push(env.DB.prepare("UPDATE manufacturers SET recipe = json_set(COALESCE(recipe, '{}'), '$.searchUrl', ?) WHERE id = ?").bind(learned, m.id));
   }
   await env.DB.batch(stmts);
   const updated = await env.DB.prepare('SELECT * FROM products WHERE id = ?').bind(p.id).first();
@@ -4804,6 +4922,7 @@ async function pullExtras(env, id, request) {
     return json({ error: until ? `${host} asked us to back off; paused until ${until}.` : `Could not read ${target}.`, blocked: !!until, until }, until ? 409 : 404);
   }
   const landed = fetchPage.lastUrl || target;
+  if (landing(target, landed).gone) return json({ error: `The saved page now redirects to ${landed}, so there is nothing to read. Save its new link first.` }, 404);
   const ex = extrasFromHtml(html, landed);
   const old = parseSpecs(p.extras) || {};
   // newest documents first, earlier ones kept (a hand-collected link is never dropped)
@@ -4968,11 +5087,13 @@ async function retailerList(env) {
   return json({ retailers: AU_TECH_RETAILERS.map((r) => ({ ...r, added: known.has(r.domain) })) });
 }
 
-// one DuckDuckGo search per press: result sites not already in Retail websites, one row per host
+// one search per press: result sites not already in Retail websites, one row per host
 async function retailerSearch(env, b) {
   const q = clean(b.q);
   if (!q) throw userError('Type something to search for.');
-  const results = await ddgSearch(env, q.slice(0, 200));
+  env = await withSearchKeys(env);
+  const { results, used, failures } = await searchWeb(env, q.slice(0, 200));
+  if (!used) throw userError(failures.join(' '));
   const known = await knownHosts(env);
   const seen = new Set();
   const out = [];
@@ -4986,12 +5107,10 @@ async function retailerSearch(env, b) {
   return json({ query: q, results: out });
 }
 
-// Default source: DuckDuckGo's keyless HTML endpoint. Brave (BRAVE_SEARCH_KEY) or Google Programmable Search
-// (GOOGLE_CSE_KEY + GOOGLE_CSE_CX) are optional fallbacks when DuckDuckGo blocks or fails; the site's own search is the last.
+// Search engines with a saved key are asked first, in the order below. DuckDuckGo's keyless page is the fallback: it is
+// not an API and blocks quickly. The site's own search is the last. Every search is paced like a site (paceHost).
 const SEARCH_RESULTS = 10;
 const SEARCH_TIMEOUT_MS = 10000;
-const SEARCH_MIN_GAP_MS = 1200;
-let lastSearchAt = 0;
 
 const userError = (msg) => Object.assign(new Error(msg), { userError: true });
 
@@ -5004,13 +5123,16 @@ function searchProviders(env) {
   return out;
 }
 
+// free: searches a month the app allows itself, so a free plan is never exceeded (total: the allowance is given once).
+// Allowances checked 2026-12-24 on each provider's pricing page.
 const SEARCH_APIS = {
-  serper: { label: 'Serper (Google results)', signup: 'https://serper.dev', note: 'Real Google results, cheap, 2,500 free searches on signup.' },
-  tavily: { label: 'Tavily (AI search)', signup: 'https://tavily.com', note: 'Search API built for AI; 1,000 free searches a month.' },
-  exa: { label: 'Exa (AI search)', signup: 'https://exa.ai', note: 'Neural search; good at finding product pages by description.' },
-  perplexity: { label: 'Perplexity Search API', signup: 'https://www.perplexity.ai/settings/api', note: 'Ranked web results from Perplexity.' },
-  brave: { label: 'Brave Search', signup: 'https://brave.com/search/api/', note: 'Independent index, free monthly allowance.' },
-  google: { label: 'Google Programmable Search', signup: 'https://programmablesearch.google.com', note: 'Needs the API key and a search engine ID (cx).', cx: true },
+  keenable: { label: 'Keenable', signup: 'https://keenable.ai', free: 100000, note: 'Free: 100,000 searches a month, no card needed. Searches one website and exact codes.' },
+  tavily: { label: 'Tavily', signup: 'https://tavily.com', free: 1000, note: 'Free: 1,000 searches a month, no card needed. Stops when they are used up, never bills.' },
+  exa: { label: 'Exa', signup: 'https://exa.ai', free: 1400, note: 'Free: $10 of credit a month (about 1,400 searches). It may ask for a card to verify the account.' },
+  serper: { label: 'Serper (Google results)', signup: 'https://serper.dev', free: 2500, total: true, note: 'Google results. 2,500 free searches once, no card needed; paid after that.' },
+  brave: { label: 'Brave Search', signup: 'https://brave.com/search/api/', free: 1000, note: 'About 1,000 free searches a month, but a card is required to sign up.' },
+  perplexity: { label: 'Perplexity Search API', signup: 'https://www.perplexity.ai/settings/api', paid: true, note: 'Paid: no free allowance.' },
+  google: { label: 'Google Programmable Search', signup: 'https://programmablesearch.google.com', free: 3000, note: 'Closed to new customers, and Google switches it off on 1 January 2027.', cx: true },
 };
 const SEARCH_ENV = { brave: ['BRAVE_SEARCH_KEY'], google: ['GOOGLE_CSE_KEY', 'GOOGLE_CSE_CX'] };
 const PROVIDER_LABEL = { duckduckgo: 'DuckDuckGo', ...Object.fromEntries(Object.entries(SEARCH_APIS).map(([k, v]) => [k, v.label])) };
@@ -5034,6 +5156,22 @@ function searchKey(env, id) {
   // not hydrated: fall back to raw secrets
   const e = SEARCH_ENV[id];
   return !!e && e.every((n) => clean(env[n]));
+}
+
+// searches made per engine and month, so the free allowance is not passed. Counted before asking.
+const searchPeriod = (env, id) => (SEARCH_APIS[id].total ? 'all' : feedDay(env).slice(0, 7));
+async function ensureSearchUse(env) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS search_use (provider TEXT NOT NULL, period TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (provider, period))').run();
+}
+async function countSearch(env, id) {
+  const free = SEARCH_APIS[id].free;
+  if (!free) return;
+  await ensureSearchUse(env);
+  const row = await env.DB.prepare(
+    `INSERT INTO search_use (provider, period, used) VALUES (?1, ?2, 1)
+     ON CONFLICT(provider, period) DO UPDATE SET used = used + 1 WHERE used < ?3 RETURNING used`
+  ).bind(id, searchPeriod(env, id), free).first();
+  if (!row) throw userError(`${PROVIDER_LABEL[id]}: the ${free.toLocaleString('en-AU')} free searches${SEARCH_APIS[id].total ? '' : ' for this month'} are used up, so it was not asked.`);
 }
 
 const bareHost = (d) =>
@@ -5094,35 +5232,73 @@ function parseDdg(html) {
   return out;
 }
 
+const DDG_URL = 'https://html.duckduckgo.com/html/';
+const DDG_PAUSE_S = 3600;
 async function ddgSearch(env, q) {
   let r;
   try {
-    r = await fetch('https://html.duckduckgo.com/html/', {
+    r = await fetch(DDG_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', 'accept-language': 'en-AU,en;q=0.8', ...uaHeaders(env), accept: 'text/html' },
       body: new URLSearchParams({ q, kl: 'au-en' }).toString(),
       signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
     });
   } catch {
-    throw Object.assign(userError('DuckDuckGo did not answer.'), { blocked: true });
+    throw userError('DuckDuckGo did not answer.');
   }
   const html = await r.text().catch(() => '');
-  const challenged = r.status === 202 || r.status === 403 || r.status === 429 || /anomaly|unusual traffic|captcha|challenge-form/i.test(html);
-  if (challenged) throw Object.assign(userError('DuckDuckGo is rate-limiting or asking for a captcha. It was not retried; try again in a few minutes.'), { blocked: true });
-  if (!r.ok) throw Object.assign(userError(`DuckDuckGo error: HTTP ${r.status}.`), { blocked: true });
-  return parseDdg(html).slice(0, SEARCH_RESULTS);
+  const hits = parseDdg(html).slice(0, SEARCH_RESULTS);
+  // the words are only looked for on a page without results: a result about captchas is not a captcha
+  const challenged = r.status === 202 || r.status === 403 || r.status === 429 || (!hits.length && /anomaly|unusual traffic|captcha|challenge-form/i.test(html));
+  if (challenged) {
+    const b = await blockedBy(env, DDG_URL, r.status, r.headers.get('retry-after') || String(DDG_PAUSE_S));
+    throw userError(`DuckDuckGo is limiting us or asking for a captcha. It is left alone for ${Math.round(b.ms / 60000)} minutes. A free key under References > Search APIs avoids this.`);
+  }
+  if (!r.ok) throw userError(`DuckDuckGo error: HTTP ${r.status}.`);
+  await noteResponse(env, DDG_URL, r.status);
+  return hits;
+}
+
+// "SKU" site:shop.com split up for the engines that take the website as its own setting instead of inside the query
+function splitSite(q) {
+  const site = q.match(/(?:^|\s)site:(\S+)/i)?.[1]?.toLowerCase() || null;
+  const text = q.replace(/(?:^|\s)site:\S+/gi, ' ').replace(/\s+/g, ' ').trim();
+  return { site, text: text || q };
+}
+
+// waits for this engine's turn; one that asked us to back off is not asked again until its pause ends
+async function paceSearch(env, url, label) {
+  try {
+    await paceHost(env, url);
+  } catch (e) {
+    if (e.blocked) throw userError(`${label} asked us to back off; it is not asked again for ${Math.max(1, Math.ceil(e.ms / 60000))} minutes.`);
+    throw e.busy ? userError(e.message) : e;
+  }
+}
+
+// one search: the engines in order until one answers. { results, used, failures }; used is null when none did
+async function searchWeb(env, q) {
+  const failures = [];
+  for (const pv of searchProviders(env)) {
+    try {
+      return { results: (await webSearch(env, q, pv)).results, used: pv, failures };
+    } catch (e) {
+      if (!e.userError) throw e;
+      failures.push(e.message);
+    }
+  }
+  return { results: [], used: null, failures };
 }
 
 async function webSearch(env, q, provider) {
-  const wait = lastSearchAt + SEARCH_MIN_GAP_MS - Date.now();
-  if (wait > 0) await sleep(wait);
-  lastSearchAt = Date.now();
   let raw;
   if (provider === 'duckduckgo') {
+    await paceSearch(env, DDG_URL, 'DuckDuckGo');
     raw = await ddgSearch(env, q);
   } else {
     const sk = env.__sk?.[provider] || { key: clean(env[SEARCH_ENV[provider]?.[0]]), cx: clean(env[SEARCH_ENV[provider]?.[1]]) };
     const q1 = encodeURIComponent(q);
+    const { site, text } = splitSite(q);
     let url, init = { headers: { accept: 'application/json' } };
     if (provider === 'brave') {
       url = `https://api.search.brave.com/res/v1/web/search?q=${q1}&count=${SEARCH_RESULTS}`;
@@ -5131,22 +5307,31 @@ async function webSearch(env, q, provider) {
       url = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(sk.key)}&cx=${encodeURIComponent(sk.cx)}&num=${SEARCH_RESULTS}&q=${q1}`;
     } else {
       const post = (u, headers, body) => { url = u; init = { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }; };
-      if (provider === 'serper') post('https://google.serper.dev/search', { 'x-api-key': sk.key }, { q, num: SEARCH_RESULTS });
-      else if (provider === 'tavily') post('https://api.tavily.com/search', { authorization: `Bearer ${sk.key}` }, { query: q, max_results: SEARCH_RESULTS });
-      else if (provider === 'exa') post('https://api.exa.ai/search', { 'x-api-key': sk.key }, { query: q, numResults: SEARCH_RESULTS, contents: { text: { maxCharacters: 300 } } });
-      else if (provider === 'perplexity') post('https://api.perplexity.ai/search', { authorization: `Bearer ${sk.key}` }, { query: q, max_results: SEARCH_RESULTS });
+      if (provider === 'keenable') post('https://api.keenable.ai/v1/search', { 'x-api-key': sk.key }, { query: text, max_results: SEARCH_RESULTS, ...(site ? { site } : {}) });
+      else if (provider === 'serper') post('https://google.serper.dev/search', { 'x-api-key': sk.key }, { q, num: SEARCH_RESULTS, gl: 'au' });
+      else if (provider === 'tavily') post('https://api.tavily.com/search', { authorization: `Bearer ${sk.key}` }, { query: text, max_results: SEARCH_RESULTS, search_depth: 'basic', ...(site ? { include_domains: [site] } : { country: 'australia' }), ...(/"[^"]+"/.test(text) ? { exact_match: true } : {}) });
+      else if (provider === 'exa') post('https://api.exa.ai/search', { 'x-api-key': sk.key }, { query: text, numResults: SEARCH_RESULTS, userLocation: 'AU', ...(site ? { includeDomains: [site] } : {}) });
+      else if (provider === 'perplexity') post('https://api.perplexity.ai/search', { authorization: `Bearer ${sk.key}` }, { query: text, max_results: SEARCH_RESULTS, country: 'AU', ...(site ? { search_domain_filter: [site] } : {}) });
     }
+    await paceSearch(env, url, PROVIDER_LABEL[provider]);
+    await countSearch(env, provider);
     let r;
     try {
       r = await fetch(url, { ...init, signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS) });
     } catch {
       throw userError(`${PROVIDER_LABEL[provider]} did not answer. Try again in a minute.`);
     }
-    if (r.status === 429) throw userError(`${PROVIDER_LABEL[provider]} says too many searches right now (or the monthly allowance is used up). Try again later.`);
+    if (r.status === 429) {
+      const b = await blockedBy(env, url, 429, r.headers.get('retry-after') || '300');
+      throw userError(`${PROVIDER_LABEL[provider]} says too many searches right now; it is left alone for ${Math.ceil(b.ms / 60000)} minutes.`);
+    }
+    if ([402, 432, 433].includes(r.status)) throw userError(`${PROVIDER_LABEL[provider]}: the free allowance is used up.`);
     if (r.status === 401 || r.status === 403) throw userError(`${PROVIDER_LABEL[provider]} refused the API key (HTTP ${r.status}). Check the secret.`);
     if (!r.ok) throw userError(`${PROVIDER_LABEL[provider]} error: HTTP ${r.status}.`);
+    await noteResponse(env, url, r.status);
     const data = await r.json().catch(() => ({}));
     const pick = {
+      keenable: () => (data.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.snippet })),
       brave: () => (data.web?.results || []).map((x) => ({ url: x.url, title: x.title, snippet: x.description })),
       google: () => (data.items || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet })),
       serper: () => (data.organic || []).map((x) => ({ url: x.link, title: x.title, snippet: x.snippet })),
@@ -5241,10 +5426,12 @@ async function searchApiList(env) {
   const e = await withSearchKeys(env);
   const rows = await env.DB.prepare('SELECT provider, api_key, cx, enabled FROM search_api_keys').all();
   const saved = new Map(rows.results.map((r) => [r.provider, r]));
+  await ensureSearchUse(env);
+  const use = new Map((await env.DB.prepare('SELECT provider, period, used FROM search_use').all()).results.map((r) => [`${r.provider}|${r.period}`, r.used]));
   return json({
     apis: Object.entries(SEARCH_APIS).map(([id, a]) => {
       const r = saved.get(id);
-      return { id, label: a.label, signup: a.signup, note: a.note, needsCx: !!a.cx, saved: !!r, enabled: r ? !!r.enabled : null,
+      return { id, label: a.label, signup: a.signup, note: a.note, free: a.free || null, total: !!a.total, used: use.get(`${id}|${searchPeriod(env, id)}`) || 0, needsCx: !!a.cx, saved: !!r, enabled: r ? !!r.enabled : null,
         masked: r ? maskKey(r.api_key) : null, hasCx: !!r?.cx, fromSecret: !r && searchKey(e, id), active: !!e.__sk[id] };
     }),
     order: searchProviders(e),
@@ -5303,19 +5490,11 @@ async function lookupSearch(env, request) {
   // suggest: only the ready-made queries and links, no search is made
   if (b.suggest === true) return json({ ...base, results: [] });
 
-  // DuckDuckGo first; a keyed engine only if it blocks or fails; the site's own search page last. One engine answers per press.
-  let results = null, source = 'engine', note = null, used = null;
-  const failures = [];
-  for (const pv of providers) {
-    try {
-      ({ results } = await webSearch(env, q, pv));
-      used = pv;
-      break;
-    } catch (e) {
-      if (!e.userError) throw e;
-      failures.push(e.message);
-    }
-  }
+  // engines with a key first, then DuckDuckGo, the site's own search page last. One engine answers per press.
+  let source = 'engine', note = null;
+  const found = await searchWeb(env, q);
+  let results = found.results;
+  const { used, failures } = found;
   if (used) {
     base.provider = used;
     base.providerLabel = PROVIDER_LABEL[used];
@@ -5326,7 +5505,12 @@ async function lookupSearch(env, request) {
     results = r.results;
     note = `${failures.join(' ')} ${r.note}`.trim();
   }
-  results = await enrichResults(env, t, p, results);
+  try {
+    results = await enrichResults(env, t, p, results);
+  } catch (e) {
+    if (!e.busy) throw e; // the search is done: its links are shown even when the pages cannot be read now
+    note = `${note ? `${note} ` : ''}${e.message}`;
+  }
   const current = t.kind === 'web'
     ? await mappedPage(env, p.id, t.site.id)
     : await env.DB.prepare('SELECT url FROM manufacturer_pages WHERE product_id = ?').bind(p.id).first();
@@ -5927,9 +6111,10 @@ async function categoryPending(env, categoryId, url) {
       `SELECT p.id, p.sku, p.brand, p.specs, m.blocked FROM products p
        JOIN (SELECT brand, recipe AS blocked FROM manufacturers WHERE domain IS NOT NULL AND TRIM(domain) != '') m
          ON TRIM(p.brand) = m.brand COLLATE NOCASE
-       WHERE p.category_id = ? ORDER BY p.id`
+       WHERE p.category_id = ? AND NOT EXISTS (SELECT 1 FROM manufacturer_misses x WHERE x.product_id = p.id AND x.tried_at > ?)
+       ORDER BY p.id`
     )
-    .bind(categoryId)
+    .bind(categoryId, new Date(Date.now() - MISS_RETRY_DAYS * 86400000).toISOString())
     .all()).results;
   const missing = rows.filter((p) => {
     const sp = parseSpecs(p.specs) || {};
@@ -6096,7 +6281,10 @@ function xmlRows(root) {
   };
   walk(root);
   if (!counts.size) return { headers: [], rows: [] };
-  const item = [...counts].sort((a, b) => b[1] - a[1])[0][0];
+  // the element that repeats most, but one that carries a price beats one that does not (a product's <attribute> list)
+  const priced = (name) => nodes.filter((n) => n.name === name).slice(0, 20).some((n) => Object.keys(itemRow(n)).some((k) => /price|cost|rrp/i.test(k)));
+  const names = [...counts].sort((a, b) => b[1] - a[1]).map((x) => x[0]);
+  const item = names.find(priced) || names[0];
   const rows = nodes.filter((n) => n.name === item).map(itemRow);
   return { headers: uniqueHeaders(rows), rows };
 }
@@ -6380,7 +6568,7 @@ async function pullFeed(env, feed) {
     const own = feed.kind === 'own';
     const val = (raw, f) => (mapping[f] ? raw[mapping[f]] : null);
     // find() gives a product ref { id }; id stays null until a pending new product is inserted
-    const { find, register } = productIndex((await env.DB.prepare('SELECT id, ean, mpn, sku FROM products ORDER BY id').all()).results, own);
+    const { find, register } = productIndex((await env.DB.prepare('SELECT id, ean, mpn, sku, added_via FROM products ORDER BY id').all()).results, own);
 
     const rows = parsed.rows;
     let matched = 0, skipped = 0;
@@ -6409,7 +6597,7 @@ async function pullFeed(env, feed) {
         let ref = find(r);
         if (!ref && !addNew) { skipped++; continue; } // this feed is set to attach to known products only
         if (!ref) {
-          ref = { id: null, ins: { ...r, ...x, specs: x.specs === '{}' ? null : x.specs } };
+          ref = { id: null, ours: own, ins: { ...r, ...x, specs: x.specs === '{}' ? null : x.specs } };
           created.push(ref);
         } else if (ref.id != null) {
           writes.push(
@@ -6502,7 +6690,7 @@ async function productSuggestions(env, id) {
          WHERE id != ?1 AND ((?2 IS NOT NULL AND TRIM(brand) = ?2 COLLATE NOCASE)
            OR (?3 IS NOT NULL AND category_id = ?3) OR (?4 IS NOT NULL AND name LIKE ?4)) LIMIT 2000`
       )
-      .bind(id, clean(p.brand), p.category_id ?? null, hook ? `%${hook}%` : null)
+      .bind(id, clean(p.brand), p.category_id ?? null, hook ? `%${hook.slice(0, 40)}%` : null)
       .all()
   ).results;
   const sameBrand = (c) => !!p.brand && !!c.brand && p.brand.trim().toLowerCase() === c.brand.trim().toLowerCase();
@@ -6529,9 +6717,11 @@ async function addProductsFromSites(env, request) {
   const b = (await request.json().catch(() => null)) || {};
   const cid = b.competitor_id ? +b.competitor_id : null;
   const limit = Math.min(Math.max(+b.limit || 500, 1), 2000);
+  // barcodes without leading zeros; a shop's part number may be what we call the SKU, so those two are one set
+  const codesOf = (ean, mpn, sku) => [normGtin(ean) && `e:${normGtin(ean)}`, ...[mpn, sku].map((v) => normText(v) && `c:${normText(v)}`)].filter(Boolean);
   const have = new Set();
   for (const r of (await env.DB.prepare('SELECT ean, mpn, sku FROM products').all()).results) {
-    for (const [t, v] of [['e', r.ean], ['m', r.mpn], ['s', r.sku]]) if (v) have.add(`${t}:${String(v).toLowerCase()}`);
+    codesOf(r.ean, r.mpn, r.sku).forEach((k) => have.add(k));
   }
   const pages = (
     await env.DB
@@ -6546,7 +6736,7 @@ async function addProductsFromSites(env, request) {
   const stmts = [];
   let candidates = 0;
   for (const r of pages) {
-    const keys = [['e', r.gtin], ['m', r.mpn], ['s', r.sku]].filter(([, v]) => v).map(([t, v]) => `${t}:${String(v).toLowerCase()}`);
+    const keys = codesOf(r.gtin, r.mpn, r.sku);
     if (!keys.length || keys.some((k) => have.has(k))) continue;
     candidates++;
     if (stmts.length >= limit) continue;
@@ -6680,12 +6870,20 @@ export default {
       if ((m = path.match(/^\/api\/competitors\/(\d+)$/)) && method === 'PUT') {
         // a field left out is kept; null (or an empty domain) clears it
         const b = (await request.json().catch(() => null)) || {};
+        const cur = await env.DB.prepare('SELECT domain, recipe FROM competitors WHERE id = ?').bind(+m[1]).first();
+        if (!cur) return json({ error: 'not found' }, 404);
         const sets = [], vals = [];
+        const old = cur.recipe ? JSON.parse(cur.recipe) : {};
+        let recipe = 'recipe' in b ? b.recipe && markManual(old, b.recipe) : old;
+        const moved = 'domain' in b && movedSite(cur.domain, clean(b.domain));
+        if (moved) recipe = recipeForNewSite(recipe || {}, clean(b.domain));
         if ('domain' in b) { sets.push('domain = ?'); vals.push(clean(b.domain)); }
-        if ('recipe' in b) { sets.push('recipe = ?'); vals.push(b.recipe == null ? null : JSON.stringify(b.recipe)); }
+        if ('recipe' in b || moved) { sets.push('recipe = ?'); vals.push(recipe == null ? null : JSON.stringify(recipe)); }
         if (!sets.length) return json({ ok: true });
         const r = await env.DB.prepare(`UPDATE competitors SET ${sets.join(', ')} WHERE id = ?`).bind(...vals, +m[1]).run();
         if (!r.meta.changes) return json({ error: 'not found' }, 404);
+        await ensureSitemapProgress(env);
+        if (moved) await env.DB.batch(forgetSite(env, 'competitors', +m[1]));
         await forgetMisses(env, +m[1]);
         return json({ ok: true });
       }
@@ -6749,6 +6947,7 @@ export default {
       if ((m = path.match(/^\/api\/sites\/(\d+)$/)) && method === 'GET') return await siteStatus(env, +m[1]);
       return json({ error: 'not found' }, 404);
     } catch (e) {
+      if (e.busy) return json({ error: e.message, busy: true, limit: !!e.limit, until: e.until }, 409);
       return json({ error: String(e.message || e) }, e.userError ? 400 : 500);
     }
   },

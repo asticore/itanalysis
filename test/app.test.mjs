@@ -326,3 +326,154 @@ test('two first requests after an upgrade do not trip over each other adding col
   const got = await Promise.all(workers.map((w) => w.fetch(new Request('https://app.test/api/brands', { headers: { cookie, 'x-requested-with': 'fetch' } }), env)));
   assert.deepEqual(got.map((r) => r.status), [200, 200]);
 });
+
+// ---------- request delays ----------
+test('every request waits: a lead before the first one, then 5 to 10 seconds between requests to a site', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: page('ABC-1001', 10) });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  for (const n of [1, 2, 3, 4]) { addProduct(a, n, `ABC-100${n}`); addPage(a, 1, `https://shop.test/product/abc-100${n}`); }
+  const start = a.clock.now;
+  for (const n of [1, 2, 3, 4]) await check(a, n);
+  assert.equal(a.log.length, 5);
+  assert.ok(a.log[0].at - start >= 1000);
+  for (let i = 1; i < a.log.length; i++) {
+    const gap = a.log[i].at - a.log[i - 1].at;
+    assert.ok(gap >= 4990 && gap <= 14100, `gap ${gap}`);
+  }
+});
+
+test('a site that never answers is paused after three tries', async (t) => {
+  const a = await app(t, (u) => { if (u.endsWith('/robots.txt')) return { status: 404 }; throw Object.assign(new Error('t'), { name: 'TimeoutError' }); });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  for (const n of [1, 2, 3, 4]) { addProduct(a, n, `ABC-100${n}`); addPage(a, 1, `https://shop.test/product/abc-100${n}`); a.DB.raw.prepare("INSERT INTO product_pages (product_id, competitor_id, url) VALUES (?,1,?)").run(n, `https://shop.test/product/abc-100${n}`); }
+  await check(a, 1); await check(a, 2);
+  assert.equal((await check(a, 3)).blocked, true);
+  const sent = a.log.length;
+  assert.equal((await check(a, 4)).blocked, true);
+  assert.equal(a.log.length, sent);
+});
+
+test('an ordinary page with a Cloudflare script or contact form widget is not taken for a bot wall', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 }
+    : { body: '<html><head><title>ABC-1001</title><meta property="og:type" content="product"></head><body><h1>Acme ABC-1001</h1><span class="price">$10.00</span><div class="cf-turnstile"></div><script src="/cdn-cgi/challenge-platform/x.js"></script></body></html>' });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  addProduct(a, 1, 'ABC-1001'); addPage(a, 1, 'https://shop.test/product/abc-1001');
+  const r = await check(a, 1);
+  assert.equal(r.blocked, undefined);
+  assert.equal(r.price, 10);
+});
+
+test('a page without a price is not asked again on the next bulk pull', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: '<html><head><title>ABC-1001</title><meta property="og:type" content="product"></head><body><h1>Acme ABC-1001</h1></body></html>' });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  addProduct(a, 1, 'ABC-1001');
+  a.DB.raw.prepare("INSERT INTO product_pages (product_id, competitor_id, url, found_at) VALUES (1,1,'https://shop.test/product/abc-1001','2026-01-01 00:00:00')").run();
+  await check(a, 1);
+  const sent = a.log.length;
+  assert.equal((await check(a, 1)).skipped, true);
+  assert.equal(a.log.length, sent);
+});
+
+test('index turned away by the daily limit does not count the site as indexed', async (t) => {
+  const a = await app(t, () => ({ status: 404 }));
+  addSite(a, 1, 'shop.test', { robots: { fetchedAt: new Date(Date.now()).toISOString(), disallow: [], allow: [], crawlDelay: 0, sitemaps: ['https://shop.test/s.xml'] } });
+  a.DB.raw.prepare('INSERT INTO site_throttle (host, on_day, used) VALUES (?,?,600)').run('shop.test', today(a));
+  const r = await a.call('/api/sites/1/index', 'POST', {});
+  assert.equal(r.limit, true);
+  assert.equal(recipeOf(a, 1).indexedAt, undefined);
+  assert.equal(a.log.length, 0);
+});
+
+// ---------- search engines ----------
+const ddgPage = (urls) => `<html>${urls.map((u) => `<div class="result results_links"><a class="result__a" href="${u}">captcha tester</a></div>`).join('')}</html>`;
+test('DuckDuckGo: a result about captchas is fine; a real captcha pauses it for an hour, over every button', async (t) => {
+  let captcha = false;
+  const a = await app(t, (u) => u.includes('duckduckgo') ? { body: captcha ? '<html>anomaly detected</html>' : ddgPage(['https://newshop.test/']) } : null);
+  assert.equal((await a.call('/api/discover/search', 'POST', { q: 'captcha tester' })).results.length, 1);
+  captcha = true;
+  assert.equal((await a.call('/api/discover/search', 'POST', { q: 'x' })).status, 400);
+  const sent = a.log.length;
+  assert.match((await a.call('/api/discover/search', 'POST', { q: 'x' })).error, /not asked again/);
+  assert.equal(a.log.length, sent);
+  captcha = false; a.clock.now += 3700000;
+  assert.equal((await a.call('/api/discover/search', 'POST', { q: 'x' })).results.length, 1);
+});
+
+test('a saved key is used before DuckDuckGo, gets the website as a filter, and stops at the free allowance', async (t) => {
+  const a = await app(t, (u) => u.includes('keenable') ? { body: JSON.stringify({ results: [{ url: 'https://shop.test/product/abc-1001', title: 'ABC-1001', snippet: '' }] }) }
+    : u.includes('duckduckgo') ? { body: ddgPage(['https://shop.test/product/ddg']) } : u.endsWith('/robots.txt') ? { status: 404 } : { body: page('ABC-1001', 10) });
+  const sent = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = (u, i) => { if (String(u).includes('keenable')) sent.push(JSON.parse(i.body)); return inner(u, i); };
+  addSite(a, 1, 'shop.test'); addProduct(a, 1, 'ABC-1001');
+  assert.equal((await a.call('/api/search-apis/keenable', 'PUT', { key: 'k1' })).ok, true);
+  const r = await a.call('/api/lookup/search', 'POST', { productId: 1, target: 'web', siteId: 1 });
+  assert.equal(r.provider, 'keenable');
+  assert.equal(r.results[0].page.price, 10);
+  assert.deepEqual(sent[0], { query: '"ABC-1001"', max_results: 10, site: 'shop.test' });
+  assert.equal((await a.call('/api/search-apis')).apis[0].used, 1);
+  a.DB.raw.exec('UPDATE search_use SET used = 100000');
+  const r2 = await a.call('/api/lookup/search', 'POST', { productId: 1, target: 'web', siteId: 1 });
+  assert.equal(r2.provider, 'duckduckgo');
+  assert.equal(sent.length, 1);
+});
+
+// ---------- audit 2026-12-24 ----------
+test('a product can be added by hand; adding it again only fills blanks', async (t) => {
+  const a = await app(t, () => null);
+  const r = await a.call('/api/products', 'POST', { sku: 'NEW-1', price: 5 });
+  assert.equal(r.status, 200);
+  assert.equal((await a.call('/api/products', 'POST', { sku: 'new-1', name: 'Thing' })).id, r.id);
+  assert.deepEqual({ ...a.DB.raw.prepare('SELECT sku, name FROM products').get() }, { sku: 'NEW-1', name: 'Thing' });
+  assert.equal(a.log.length, 0);
+});
+
+test('a new SKU in our feed that shares a barcode becomes its own product', async (t) => {
+  const a = await app(t, () => null);
+  addProduct(a, 1, 'M1'); a.DB.raw.exec("UPDATE products SET sku = 'A', ean = '9310000000017'");
+  await a.call('/api/upload', 'POST', { kind: 'own', day: '2026-01-01', rows: [{ sku: 'B', ean: '9310000000017', price: 50 }, { sku: 'A', price: 10 }] });
+  assert.deepEqual(a.DB.raw.prepare('SELECT p.sku, o.price FROM own_prices o JOIN products p ON p.id = o.product_id ORDER BY 1').all().map((x) => [x.sku, x.price]), [['A', 10], ['B', 50]]);
+});
+
+test('values typed by hand are marked and survive a price check and an address change', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: page('ABC-1001', 10) });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x', searchUrl: 'https://shop.test/a?q={q}', auto: ['searchUrl'] });
+  addProduct(a, 1, 'ABC-1001'); addPage(a, 1, 'https://shop.test/product/abc-1001');
+  const spot = { type: 'css', tag: 'span', cls: 'price' };
+  await a.call('/api/competitors/1', 'PUT', { recipe: { ...recipeOf(a, 1), searchUrl: 'https://shop.test/b?q={q}', priceSpot: spot } });
+  assert.deepEqual([recipeOf(a, 1).manual.sort(), recipeOf(a, 1).auto], [['priceSpot', 'searchUrl'], []]);
+  assert.equal((await check(a, 1)).price, 10);
+  assert.deepEqual(recipeOf(a, 1).priceSpot, spot);
+  await a.call('/api/competitors/1', 'PUT', { domain: 'other.test' });
+  assert.deepEqual(recipeOf(a, 1), { priceSpot: spot, manual: ['priceSpot'] });
+  assert.equal(a.DB.raw.prepare('SELECT COUNT(*) AS n FROM site_pages').get().n, 0);
+});
+
+test('long search text works, and variants inside an AggregateOffer keep their own price', async (t) => {
+  const offers = { '@type': 'AggregateOffer', lowPrice: 10, offers: [{ sku: 'ABC-1001', price: 10 }, { sku: 'ABC-1002', price: 25 }] };
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: `<title>ABC-1002</title><script type="application/ld+json">${JSON.stringify({ '@type': 'Product', name: 'Acme ABC-1002', offers })}</script>` });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  addProduct(a, 2, 'ABC-1002'); addPage(a, 1, 'https://shop.test/product/abc-1002');
+  assert.equal((await check(a, 2)).price, 25);
+  const long = 'Acme ABC-1002 '.repeat(5).trim();
+  a.DB.raw.prepare('UPDATE products SET name = ? WHERE id = 2').run(long);
+  assert.equal((await a.call(`/api/dashboard?all=1&q=${encodeURIComponent(long.toUpperCase())}`)).products.length, 1);
+});
+
+test('login locks after five wrong passwords, also when they arrive together', async (t) => {
+  const a = await app(t, () => null);
+  const got = await Promise.all(Array.from({ length: 12 }, () => a.call('/api/login', 'POST', { password: 'no' })));
+  assert.equal(got.filter((r) => r.status === 401).length, 4);
+  assert.equal((await a.call('/api/login', 'POST', { password: 'x' })).status, 429);
+  a.clock.now += 16 * 60000;
+  assert.equal((await a.call('/api/login', 'POST', { password: 'x' })).status, 200);
+});
+
+test('xml feed: the product element wins over a repeated attribute list', async (t) => {
+  const item = (n) => `<product><sku>S${n}</sku><price>${n}</price><attrs>${'<attribute><name>a</name><value>b</value></attribute>'.repeat(4)}</attrs></product>`;
+  const a = await app(t, () => ({ body: `<?xml version="1.0"?><feed>${item(1)}${item(2)}</feed>`, headers: { 'content-type': 'text/xml' } }));
+  const f = await a.call('/api/feeds', 'POST', { name: 'Ours', kind: 'own', url: 'https://feed.test/a.xml' });
+  const r = await a.call(`/api/feeds/${f.id}/pull`, 'POST');
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(a.DB.raw.prepare('SELECT COUNT(*) AS n FROM own_prices').get().n, 2);
+});
