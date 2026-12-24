@@ -235,7 +235,7 @@ let dashUI = null;
 const PULL_BATCH = 20;
 // Lanes (one per site) start staggered and walk products in a random order, so no site sees a fixed rhythm
 // and all sites are not hit in the same instant. Consecutive misses slow a lane down.
-const LANE_STAGGER_MS = 1500;
+const LANE_STAGGER_MS = 300;
 const MISS_SLOW_AFTER = 3;
 const MISS_SLOW_STEP_MS = 3000;
 const MISS_SLOW_MAX_MS = 20000;
@@ -1311,7 +1311,7 @@ function paintBulk() {
       el('div', { class: 'muted small', text: `${pull.running ? 'Pulling' : 'Last pull'}: ${pull.label}` }),
       el('progress', { class: 'pull-progress', max: pull.total, value: pull.done, 'aria-label': 'Pull progress' }),
       el('div', { class: 'small', text:
-        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced (${pull.reused || 0} reused from the last 3 days, no request sent) · ${pull.indexed} new pages indexed · ${pull.failed} not found · ${pull.skipped || 0} skipped (searched without luck recently)` }),
+        `${pull.done} of ${pull.total} checks (${pct}%) · ${pull.priced} priced (${pull.reused || 0} reused from the last 3 days, no request sent) · ${pull.indexed} new pages indexed · ${pull.failed} not found · ${pull.skipped || 0} skipped (nothing sent: not found recently, or the site's search never finds our products)` }),
       el('ul', { class: 'lanes small' }, pull.lanes.map(l => el('li', {},
         el('strong', { text: l.name }), ' ',
         l.blocked
@@ -1754,12 +1754,30 @@ async function checkOne(productId, comp, btn) {
   render();
 }
 
+const CHECK_ALL_LANES = 10;
 async function checkAll(productId, btn) {
   btn.disabled = true;
   btn.replaceChildren(spinner(), ' Checking…');
   try {
-    const r = await api('/api/check', { method: 'POST', body: { product_id: numOrStr(productId) } });
-    const results = r.results || [];
+    // one request per site, a few sites at a time: a single slow or failing site no longer holds up or breaks the rest
+    const sites = (await api('/api/competitors')).filter(c => c.kind === 'web' && String(c.domain || '').trim());
+    const results = [];
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(CHECK_ALL_LANES, sites.length) }, async () => {
+      while (next < sites.length) {
+        const c = sites[next++];
+        let r;
+        try {
+          r = await api('/api/check', { method: 'POST', body: { product_id: numOrStr(productId), competitor_id: c.id } });
+        } catch (e) {
+          if (e.status === 401) throw e;
+          r = { error: e.message };
+        }
+        results.push({ name: c.name, ...r, error: r.blocked ? `paused by the site until ${fmtWhen(r.until)}` : r.error });
+        btn.replaceChildren(spinner(), ` Checking ${results.length}/${sites.length}…`);
+      }
+    }));
+    results.sort((a, b) => a.name.localeCompare(b.name));
     const failed = results.filter(x => x.error || x.price === null || x.price === undefined);
     notify(failed.length ? 'warn' : 'ok',
       `Checked ${results.length} websites: ${results.length - failed.length} priced, ${failed.length} failed.`,

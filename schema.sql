@@ -180,5 +180,15 @@ CREATE TABLE IF NOT EXISTS manufacturer_discovery (
   found TEXT
 );
 
--- one row per website host: next free request slot, robots Crawl-delay and consecutive 5xx count (created on first use too)
-CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0);
+-- one row per website (www. dropped): next free request slot, robots Crawl-delay, consecutive 5xx count,
+-- extra gap after a block (slow, ms) and blocks since it last behaved well (strikes)
+CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0, slow INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0);
+
+-- products searched for on a website without luck; bulk pulls skip them for 3 days
+CREATE TABLE IF NOT EXISTS web_misses (product_id INTEGER NOT NULL, competitor_id INTEGER NOT NULL, tried_at TEXT NOT NULL, PRIMARY KEY (product_id, competitor_id));
+
+CREATE INDEX IF NOT EXISTS idx_own_prices_day ON own_prices(day);
+CREATE INDEX IF NOT EXISTS idx_web_prices_day ON web_prices(day);
+CREATE INDEX IF NOT EXISTS idx_wholesale_prices_day ON wholesale_prices(day);
+CREATE INDEX IF NOT EXISTS idx_site_pages_competitor ON site_pages(competitor_id);
+CREATE INDEX IF NOT EXISTS idx_web_misses_competitor ON web_misses(competitor_id, tried_at);
