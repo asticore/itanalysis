@@ -158,3 +158,157 @@ test('upload: creates, matches and fills blanks; wholesale only attaches', async
   assert.equal(pd.own[0].price, 10);
   assert.equal(pd.wholesale.length, 1);
 });
+
+
+// ---------- matching: real wrong matches found in the live data ----------
+const own = (a, id, day, price) => a.DB.raw.prepare('INSERT INTO own_prices (product_id, day, price) VALUES (?,?,?)').run(id, day, price);
+const product = (a, id, p) => a.DB.raw.prepare('INSERT INTO products (id, brand, sku, mpn, ean, description) VALUES (?,?,?,?,?,?)').run(id, p.brand, p.sku || null, p.mpn || p.sku || null, p.ean || null, p.description || null);
+const today = (a, back = 0) => new Date(a.clock.now - back * 86400000).toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
+const links = (a) => a.DB.raw.prepare('SELECT product_id AS p, url FROM product_pages ORDER BY 1').all().map((x) => `${x.p} ${x.url.split('/').pop()}`);
+
+test('accessories, neighbouring models, variants and used items are not linked; the product itself is', async (t) => {
+  const a = await app(t, () => null);
+  addSite(a, 1, 'shop.test');
+  product(a, 1, { brand: 'Synology', sku: 'DS725+', description: 'Synology DiskStation DS725+ 2-Bay NAS' });
+  product(a, 2, { brand: 'Synology', sku: 'RS1626XS+', description: 'Synology RackStation RS1626xs+ 4-Bay NAS' });
+  product(a, 3, { brand: 'Ubiquiti', sku: 'U7-Pro', description: 'Ubiquiti UniFi U7 Pro WiFi 7 Access Point' });
+  product(a, 4, { brand: 'Philips', sku: '27B1U7903', description: 'Philips 27 inch monitor' });
+  product(a, 5, { brand: 'Logitech', sku: '920-008233', description: 'Logitech K400 keyboard' });
+  for (const u of ['ac-adapter-for-synology-ds725', 'synology-rail-kit-for-rs1626xs', 'ubiquiti-u7-pro-xg', 'open-box-philips-27b1u7903', 'logitech-920-003057', 'logitech-920-008233-keyboard', 'synology-ds725-plus-2-bay-nas']) addPage(a, 1, `https://shop.test/product/${u}`);
+  const r = await a.call('/api/sites/1/match', 'POST', {});
+  assert.deepEqual(links(a), ['1 synology-ds725-plus-2-bay-nas', '5 logitech-920-008233-keyboard']);
+  assert.equal(r.matched, 2);
+  assert.equal(a.log.length, 0, 'no shop is contacted');
+});
+
+test('matching again drops old doubtful links that were never read, not manual ones', async (t) => {
+  const a = await app(t, () => null);
+  addSite(a, 1, 'shop.test');
+  product(a, 1, { brand: 'Ubiquiti', sku: 'U7-Pro', description: 'UniFi U7 Pro' });
+  product(a, 2, { brand: 'Ubiquiti', sku: 'U6-Pro', description: 'UniFi U6 Pro' });
+  const link = a.DB.raw.prepare("INSERT INTO product_pages (product_id, competitor_id, url, found_via, manual) VALUES (?,1,?,'sitemap',?)");
+  link.run(1, 'https://shop.test/product/ubiquiti-u7-pro-xg', 0);
+  link.run(2, 'https://shop.test/product/ubiquiti-u6-pro-max', 1);
+  addPage(a, 1, 'https://shop.test/product/ubiquiti-u7-pro');
+  assert.equal((await a.call('/api/sites/1/match', 'POST', {})).dropped, 1);
+  assert.deepEqual(links(a), ['1 ubiquiti-u7-pro', '2 ubiquiti-u6-pro-max']);
+});
+
+test('the price of a related product or another variant is never taken', async (t) => {
+  const ld = (...x) => `<html><head><title>Acme ABC-1001</title>${x.map((o) => `<script type="application/ld+json">${JSON.stringify(o)}</script>`).join('')}</head><body><h1>Acme ABC-1001</h1></body></html>`;
+  const offer = (sku, price) => ({ '@type': 'Product', name: `Acme ${sku}`, sku, mpn: sku, offers: { '@type': 'Offer', price, priceCurrency: 'AUD' } });
+  let html = ld({ ...offer('ABC-1001', 500), isRelatedTo: [offer('ABC-9', 20)] });
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: html });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' }); addSite(a, 2, 'other.test', { indexedAt: 'x' });
+  addProduct(a, 1, 'ABC-1001');
+  addPage(a, 1, 'https://shop.test/product/abc-1001'); addPage(a, 2, 'https://other.test/product/abc-1001');
+  assert.equal((await check(a, 1)).price, 500);
+  html = ld({ '@type': 'ProductGroup', name: 'Acme', hasVariant: [offer('ABC-1000', 90), offer('ABC-1001', 510)] });
+  assert.equal((await a.call('/api/check', 'POST', { product_id: 1, competitor_id: 2 })).price, 510);
+});
+
+test('refresh reads pages linked by matching, and only the page linked to the product', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: page('ABC-1001', 30) });
+  addSite(a, 1, 'shop.test'); addProduct(a, 1, 'ABC-1001');
+  addPage(a, 1, 'https://shop.test/product/acme-abc-1001');
+  assert.equal((await a.call('/api/sites/1/match', 'POST', {})).matched, 1);
+  a.DB.raw.prepare("INSERT INTO site_pages (competitor_id, url, mpn) VALUES (1, 'https://shop.test/product/old-1', 'ABC1001')").run();
+  assert.equal((await a.call('/api/sites/1/refresh', 'POST', {})).refreshed, 1);
+  assert.deepEqual(a.log.filter((x) => x.url.includes('/product/')).map((x) => x.url), ['https://shop.test/product/acme-abc-1001']);
+});
+
+// ---------- dashboard numbers and matches to check ----------
+const seed = async (t) => {
+  const a = await app(t, () => null);
+  for (const [i, d] of [[1, 'one.test'], [2, 'two.test'], [3, 'three.test']]) addSite(a, i, d);
+  product(a, 1, { brand: 'Synology', sku: 'DS725+', description: 'Synology DiskStation DS725+ 2-Bay NAS' });
+  own(a, 1, today(a, 2), 900);
+  const web = a.DB.raw.prepare('INSERT INTO web_prices (product_id, competitor_id, day, price, url) VALUES (1,?,?,?,?)');
+  web.run(1, today(a, 1), 880, 'https://one.test/product/synology-ds725-plus');
+  web.run(1, today(a, 5), 700, 'https://one.test/product/synology-ds725-plus');
+  web.run(2, today(a, 0), 60, 'https://two.test/product/ac-adapter-for-synology-ds725');
+  web.run(3, today(a, 30), 500, 'https://three.test/product/synology-ds725-plus');
+  return a;
+};
+
+test('the dashboard shows the newest recent prices and leaves doubtful matches out', async (t) => {
+  const a = await seed(t);
+  const d = await a.call('/api/dashboard');
+  assert.equal(d.priceDay, today(a, 2));
+  const p = d.products[0];
+  assert.equal(p.own, 900);
+  assert.equal(p.web.low, 880, 'not the adapter, not the older price, not the month old price');
+  assert.equal(p.webDay, today(a, 1));
+  assert.equal(p.doubts, 1);
+  const pd = await a.call('/api/products/1');
+  assert.ok(pd.web.find((w) => w.competitor_id === 2).doubt);
+  assert.equal(pd.web.find((w) => w.competitor_id === 1).doubt, null);
+});
+
+test('a wrong match is removed for good; a right one is kept', async (t) => {
+  const a = await seed(t);
+  const [item, ...rest] = (await a.call('/api/matches/review')).items;
+  assert.equal(rest.length, 0);
+  assert.equal(item.competitor_id, 2);
+  addPage(a, 2, item.url);
+  await a.call('/api/matches/review', 'POST', { ...item, right: true });
+  assert.equal((await a.call('/api/dashboard')).products[0].web.low, 60);
+  assert.equal((await a.call('/api/matches/review')).items.length, 0);
+  await a.call('/api/matches/review', 'POST', { ...item, right: false });
+  assert.equal((await a.call('/api/dashboard')).products[0].web.low, 880);
+  assert.equal(a.DB.raw.prepare('SELECT COUNT(*) AS n FROM product_pages').get().n, 0);
+  // even a page that names the product exactly is not linked again once it was called wrong
+  const url = 'https://two.test/product/synology-ds725-plus';
+  addPage(a, 2, url);
+  await a.call('/api/matches/review', 'POST', { product_id: 1, competitor_id: 2, url, right: false });
+  assert.equal((await a.call('/api/sites/2/match', 'POST', {})).matched, 0);
+  assert.equal((await a.call('/api/matches/review', 'POST', { product_id: 1 })).status, 400);
+});
+
+test('our own feed goes by SKU first: products sharing a barcode keep their own prices', async (t) => {
+  const a = await app(t, () => null);
+  product(a, 1, { brand: 'NEC', sku: 'PF238W9EM', ean: '9310000000017' });
+  product(a, 2, { brand: 'NEC', sku: 'PF238W9EM/+Q', ean: '9310000000017' });
+  await a.call('/api/upload', 'POST', { kind: 'own', day: '2026-01-01', rows: [{ sku: 'PF238W9EM/+Q', ean: '9310000000017', price: 200 }, { sku: 'pf238w9em', ean: '9310000000017', price: 100 }] });
+  assert.deepEqual(a.DB.raw.prepare('SELECT product_id, price FROM own_prices ORDER BY 1').all().map((x) => [x.product_id, x.price]), [[1, 100], [2, 200]]);
+});
+
+// ---------- blocks ----------
+test('a pause covers every entry of the same site, and clearing it keeps the site slow', async (t) => {
+  let status = 403;
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : status === 200 ? { body: page('ABC-1001', 10) } : { status });
+  addSite(a, 1, 'shop.test'); addSite(a, 2, 'www.shop.test');
+  addProduct(a, 1, 'ABC-1001');
+  for (const s of [1, 2]) addPage(a, s, 'https://shop.test/product/abc-1001');
+  assert.equal((await check(a, 1)).blocked, true);
+  const sent = a.log.length;
+  assert.equal((await a.call('/api/check', 'POST', { product_id: 1, competitor_id: 2 })).blocked, true);
+  assert.equal(a.log.length, sent, 'the second entry sends nothing while the site is paused');
+  status = 200;
+  await a.call('/api/sites/1/unblock', 'POST', {});
+  assert.equal((await check(a, 1)).price, 10);
+  assert.ok(a.DB.raw.prepare("SELECT slow FROM site_throttle WHERE host = 'shop.test'").get().slow > 0);
+});
+
+test('a site gets a limited number of requests a day', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: page('ABC-1001', 10) });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x' });
+  addProduct(a, 1, 'ABC-1001'); addPage(a, 1, 'https://shop.test/product/abc-1001');
+  a.DB.raw.prepare('INSERT INTO site_throttle (host, on_day, used) VALUES (?,?,600)').run('shop.test', today(a));
+  const r = await check(a, 1);
+  assert.equal(r.limit, true);
+  assert.ok(Date.parse(r.until) > a.clock.now && Date.parse(r.until) <= a.clock.now + 86400000);
+  assert.equal(a.log.length, 0);
+  // the next day the count starts again
+  a.DB.raw.exec("UPDATE site_throttle SET on_day = '2020-01-01'");
+  assert.equal((await check(a, 1)).price, 10);
+});
+
+test('a site with a full page list whose search never helped is not searched by bulk pulls', async (t) => {
+  const a = await app(t, (u) => u.endsWith('/robots.txt') ? { status: 404 } : { body: '<html><body>No results</body></html>' });
+  addSite(a, 1, 'shop.test', { indexedAt: 'x', searchUrl: 'https://shop.test/search?q={q}' });
+  for (let i = 0; i < 500; i++) addPage(a, 1, `https://shop.test/product/thing-${i}`);
+  addProduct(a, 1, 'ABC-1001');
+  assert.equal((await check(a, 1)).skipped, true);
+  assert.equal(a.log.filter((x) => x.url.includes('/search')).length, 0);
+});
