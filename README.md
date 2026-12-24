@@ -7,6 +7,9 @@ Price comparison dashboard. Cloudflare Worker + static assets + D1.
 - Product match order: EAN, then MPN, then SKU. Own feed creates products; competitor feeds only attach to known products.
 - Website price check button per product: tries the saved recipe for the domain, otherwise guesses common search URLs and reads JSON-LD / meta price. A working recipe is saved on the competitor and reused.
 - Sitemap crawl only opens URLs that look like one of our products: a SKU/MPN/EAN in the URL, or brand + product type / model (e.g. `hp` + `mouse`). Each site's URL style is learned on Index (does it put brands / types in its URLs?) and the brand or type becomes required where the site uses it. Tag, category, brand and blog sitemaps are not downloaded.
+- Pacing and blocks: every request to a site goes through one queue per site (`siteFetch`; `www.` or not is the same site), spaced by its robots.txt Crawl-delay or 2s+. A block pauses the site for as long as it asks, else 6h, doubled each time it blocks again (max 72h), and later requests are spaced further apart until it answers well again. robots.txt is read once a day.
+- Bulk pulls stop using a site's own search when it has not led to any page for 5+ products in two weeks (12+ with no sitemap stored). A single Check still searches, and editing the recipe or Re-map starts the count again.
+- Tests: `node --test --experimental-sqlite test/app.test.mjs` (fake database and websites, nothing is sent).
 - Redirects: when a page moves, the final URL is stored for the SKU (a redirect to the home page or another site counts as gone).
 - Where the price sits on a site's pages (JSON-LD, `<meta product:price:amount>`, `itemprop="price"`, a `data-price` attribute or a CSS class) is saved on the competitor recipe as `priceSpot` and read first next time.
 
