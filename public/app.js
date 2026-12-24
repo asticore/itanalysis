@@ -254,8 +254,8 @@ const shuffled = (n) => {
 const missPause = (misses) => misses >= MISS_SLOW_AFTER ? idleMs(Math.min(MISS_SLOW_MAX_MS, MISS_SLOW_STEP_MS * (misses - MISS_SLOW_AFTER + 1))) : null;
 const pull = {
   running: false,
-  key: '',        // which products the remaining list belongs to (the ids the table showed)
-  remaining: [],  // product ids not pulled yet in this round
+  pulled: new Set(), // product ids every site has been asked about in this round; the table's filter may change meanwhile
+  day: '',           // the day the round belongs to; a new day starts a new round
   stop: false,
   total: 0,
   done: 0,
@@ -1178,6 +1178,13 @@ function manufacturerPicker(initialBrand, onChange0) {
   return Object.assign(api0, { node: el('div', { class: 'stack-form' }, input, status, results), input, get: () => picked });
 }
 
+// the server takes 5,000 products at a time; adds up the counts of the answers
+async function inChunks(ids, size, send) {
+  let last = {}, n = 0;
+  for (let i = 0; i < ids.length; i += size) { last = await send(ids.slice(i, i + size)); n += last.retagged ?? last.updated ?? 0; }
+  return { ...last, n };
+}
+
 // set the brand (manufacturer) on every product the table currently shows, picked from the saved manufacturers
 async function openRetagModal() {
   const rows = visibleProducts();
@@ -1192,9 +1199,9 @@ async function openRetagModal() {
       if (!m) return;
       btn.disabled = true;
       try {
-        const r = await api('/api/products/retag', { method: 'POST', body: { ids: rows.map(p => p.id), brand: m.brand } });
+        const r = await inChunks(rows.map(p => p.id), 5000, ids => api('/api/products/retag', { method: 'POST', body: { ids, brand: m.brand } }));
         closeRefModal();
-        notify('ok', `${r.retagged} product${r.retagged === 1 ? '' : 's'} now tagged ${r.brand}.`);
+        notify('ok', `${r.n} product${r.n === 1 ? '' : 's'} now tagged ${r.brand}.`);
         loadBrands();
         loadDashboard();
       } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
@@ -1221,9 +1228,9 @@ function openStatusModal() {
       e.preventDefault();
       btn.disabled = true;
       try {
-        const r = await api('/api/products/lifecycle', { method: 'POST', body: { ids: rows.map(p => p.id), status: sel.value } });
+        const r = await inChunks(rows.map(p => p.id), 5000, ids => api('/api/products/lifecycle', { method: 'POST', body: { ids, status: sel.value } }));
         closeRefModal();
-        notify('ok', `${r.updated} product${r.updated === 1 ? '' : 's'} set to ${sel.value ? lifecycleLabel(sel.value) : 'normal'}.`);
+        notify('ok', `${r.n} product${r.n === 1 ? '' : 's'} set to ${sel.value ? lifecycleLabel(sel.value) : 'normal'}.`);
         loadDashboard();
       } catch (ex) { notify('error', ex.message, ex.details); btn.disabled = false; }
     },
@@ -1290,16 +1297,11 @@ function filterLabel() {
   return parts.length ? parts.join(', ') : 'all shown products';
 }
 
-function pullKey(list) {
-  return list.map(p => p.id).join(',');
-}
-
-// products still to pull in this round; a new round starts when the table shows different products
+// products in the table still to pull in this round
 function pullQueue() {
+  if (pull.day !== todayStr()) { pull.day = todayStr(); pull.pulled.clear(); }
   const list = visibleProducts();
-  const key = pullKey(list);
-  if (key !== pull.key) return { list, key, ids: list.map(p => p.id), fresh: true };
-  return { list, key, ids: pull.remaining, fresh: false };
+  return { list, ids: list.map(p => p.id).filter(id => !pull.pulled.has(id)) };
 }
 
 function paintBulk() {
@@ -1316,7 +1318,7 @@ function paintBulk() {
       el('details', { class: 'how small muted' },
         el('summary', { text: 'How it avoids blocks' }),
         el('ul', {},
-          el('li', { text: 'One request at a time per site, with a pause between them.' }),
+          el('li', { text: 'One request at a time per site, with a random 5 to 10 second wait before each one (longer when the site asks for it, or after it has pushed back).' }),
           el('li', { text: 'A site gets a limited number of requests a day, and fewer after it has pushed back.' }),
           el('li', { text: 'A price from the last 3 days is reused, and a product not found recently is not looked for again.' }),
           el('li', { text: 'A site that says stop is left alone until its pause ends.' })))),
@@ -1324,8 +1326,8 @@ function paintBulk() {
       ? el('button', { type: 'button', class: 'btn danger', disabled: pull.stop, onclick: () => { pull.stop = true; paintBulk(); } },
         pull.stop ? 'Stopping…' : 'Stop')
       : el('div', { class: 'actions' },
-        !q.fresh && left < n
-          ? el('button', { type: 'button', class: 'btn ghost', onclick: () => { pull.key = ''; pull.remaining = []; paintBulk(); } }, 'Start over')
+        left < n
+          ? el('button', { type: 'button', class: 'btn ghost', onclick: () => { pull.pulled.clear(); paintBulk(); } }, 'Start over')
           : null,
         el('button', { type: 'button', class: 'btn', disabled: !left, onclick: startBulkPull },
           !n ? 'No products shown'
@@ -1345,7 +1347,7 @@ function paintBulk() {
         l.blocked
           ? el('span', { class: 'bad', text: `${stopText(l)}; skipped the rest` })
           : el('span', { class: 'muted', text: `${l.done}/${l.total} · ${l.priced} priced · ${l.indexed} new pages` })))));
-    if (pull.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs. Sites are paced politely, so this takes a few seconds per product per site.' }));
+    if (pull.running) body.push(el('p', { class: 'muted small', text: 'Keep this tab open while it runs. Every site waits 5 to 10 seconds between requests, so 20 products take a few minutes.' }));
   }
   dashUI.bulk.replaceChildren(head, ...body);
 }
@@ -1360,20 +1362,22 @@ async function startBulkPull() {
   const batchIds = q.ids.slice(0, PULL_BATCH);
   const products = batchIds.map(id => byId.get(id)).filter(Boolean);
   if (!products.length) return;
+  pull.running = true; // set before the first wait, so a double press cannot start two runs
   let comps;
   try {
     comps = (await api('/api/competitors')).filter(c => c.kind === 'web' && String(c.domain || '').trim());
   } catch (e) {
+    pull.running = false;
     notify('error', e.message);
     return;
   }
   if (!comps.length) {
+    pull.running = false;
     notify('warn', 'No website competitors with a domain yet. Add them on the References page (Retail website feeds tab).');
     return;
   }
   Object.assign(pull, {
     running: true, stop: false, done: 0, priced: 0, indexed: 0, failed: 0, skipped: 0, reused: 0, errors: [],
-    key: q.key, remaining: q.ids.slice(),
     total: products.length * comps.length,
     label: `${products.length} of ${q.list.length} products (${filterLabel()}) × ${comps.length} sites`,
     lanes: comps.map(c => ({ id: c.id, name: c.name, done: 0, total: products.length, priced: 0, indexed: 0, failed: 0, blocked: null })),
@@ -1381,7 +1385,7 @@ async function startBulkPull() {
   paintBulk();
 
   // one lane per site, run side by side; each lane checks one product at a time so a site sees one request at a time
-  const finished = products.map(() => 0);   // lanes done per product; a product leaves the queue once every lane has done it
+  const finished = products.map(() => new Set());   // sites that gave an answer per product; it leaves the queue once every site has
   await Promise.all(pull.lanes.map(async (lane, li) => {
     await laneStart(li);
     let misses = 0;
@@ -1394,7 +1398,7 @@ async function startBulkPull() {
       try {
         r = await api('/api/check', { method: 'POST', body: { product_id: p.id, competitor_id: lane.id, bulk: true } });
       } catch (e) {
-        r = { error: e.message };
+        r = { error: e.message, later: !e.status }; // no answer from the app itself: asked again next time
         if (e.status === 401) pull.stop = true;
       }
       lane.done++;
@@ -1415,22 +1419,22 @@ async function startBulkPull() {
         pull.errors.push(`${lane.name} · ${p.sku || nameOfProduct(p) || p.id}: ${r?.error || 'no price found'}`);
       }
       if (!(r && (r.skipped || r.method === 'already-today' || r.method === 'recent'))) misses = r && r.price !== null && r.price !== undefined ? 0 : misses + 1;
-      finished[i]++;
+      if (!r?.blocked && !r?.later) finished[i].add(lane.id);
       paintBulk();
     }
   }));
 
   // a product counts as pulled once every site that was not paused has checked it
-  const lanesRun = pull.lanes.filter(l => !l.blocked).length;
-  const pulled = new Set(products.filter((p, i) => lanesRun > 0 && finished[i] >= lanesRun).map(p => p.id));
-  pull.remaining = pull.remaining.filter(id => !pulled.has(id));
+  const open = pull.lanes.filter(l => !l.blocked);
+  products.forEach((p, i) => { if (open.length && open.every(l => finished[i].has(l.id))) pull.pulled.add(p.id); });
+  const left = pullQueue().ids.length;
   const stopped = pull.stop;
   pull.running = false;
   pull.stop = false;
   paintBulk();
   notify(pull.failed ? 'warn' : 'ok',
     `${stopped ? 'Stopped' : 'Batch done'}: ${pull.priced} prices, ${pull.indexed} new product pages, ${pull.failed} not found.` +
-      (pull.remaining.length ? ` ${pull.remaining.length} products left: press the button again for the next batch.` : ''),
+      (left ? ` ${left} products left: press the button again for the next batch.` : ''),
     pull.errors.slice(0, 50));
   if (dashUI) loadDashboard();
 }
@@ -1865,6 +1869,7 @@ async function checkOne(productId, comp, btn) {
       method: 'POST',
       body: { product_id: numOrStr(productId), competitor_id: numOrStr(comp.id) },
     });
+    if (r && r.blocked) throw new ApiError(stopText({ blocked: r.until || true, limit: r.limit }));
     if (r && r.error) throw new ApiError(String(r.error), r.tried);
     notify('ok', `${comp.name}: ${money(r.price)}` +
       (r.method === 'sitemap' ? ' (via sitemap)' : r.method === 'indexed' ? ' (indexed page)' : r.method === 'manual' ? ' (manually set page)' : r.method ? ` (via ${r.method})` : '') +
@@ -2390,21 +2395,23 @@ async function doUpload() {
   const u = state.upload;
   const rows = mapRows();
   const totals = { ok: 0, skipped: 0, unmatched: 0 };
+  // fixed for the whole upload: the form can still be changed while it runs
+  const type = u.type, day = u.day, competitorId = u.competitorId;
   u.busy = true;
   paintUpload();
   try {
     for (let i = 0; i < rows.length; i += 500) {
       u.progress = `Uploading ${Math.min(i + 500, rows.length)} of ${rows.length}…`;
       paintUpload();
-      const body = { kind: u.type, day: u.day, rows: rows.slice(i, i + 500) };
-      if (u.type === 'wholesale') body.competitor_id = numOrStr(u.competitorId);
+      const body = { kind: type, day, rows: rows.slice(i, i + 500) };
+      if (type === 'wholesale') body.competitor_id = numOrStr(competitorId);
       const r = await api('/api/upload', { method: 'POST', body });
       totals.ok += Number(r.ok) || 0;
       totals.skipped += Number(r.skipped) || 0;
       totals.unmatched += Number(r.unmatched) || 0;
     }
     u.progress = `Done: ${totals.ok} ok, ${totals.skipped} skipped, ${totals.unmatched} unmatched.`;
-    notify('ok', `Upload for ${u.day} finished.`, [u.progress]);
+    notify('ok', `Upload for ${day} finished.`, [u.progress]);
   } catch (e) {
     u.progress = `Stopped. ${totals.ok} ok, ${totals.skipped} skipped, ${totals.unmatched} unmatched so far.`;
     notify('error', e.message, e.details);
@@ -2603,7 +2610,7 @@ function domainImportSection(target) {
     stopCheck.hidden = false;
     let i = 0;
     for (const x of todo) {
-      if (stopChecking) break;
+      if (stopChecking || !ta.isConnected) break; // stopped, or the page was left
       i++;
       x.checking = true;
       previewBtn.replaceChildren(spinner(), ` Checking ${i} of ${todo.length}…`);
@@ -2619,7 +2626,7 @@ function domainImportSection(target) {
     }
     stopCheck.hidden = true;
     const left = todo.filter(x => !x.check).length;
-    if (left) notify('error', `Stopped: ${left} site${left === 1 ? '' : 's'} not checked yet. Unchecked sites are still imported; press Preview again to start over.`);
+    if (left && ta.isConnected) notify('error', `Stopped: ${left} site${left === 1 ? '' : 's'} not checked yet. Unchecked sites are still imported; press Preview again to start over.`);
   };
 
   const run = async dryRun => {
@@ -2638,10 +2645,14 @@ function domainImportSection(target) {
       const r = await api('/api/import/domains', { method: 'POST', body: { target, text: ta.value, dryRun: true, replace: replace.checked } });
       current = r;
       paintRows();
-      if (checkBox.checked) await checkSites();
+      if (checkBox.checked) {
+        ta.disabled = file.disabled = true; // changing the list now would drop the rows being checked
+        await checkSites();
+      }
     } catch (e) {
       notify('error', e.message, e.details);
     } finally {
+      ta.disabled = file.disabled = false;
       previewBtn.disabled = false;
       previewBtn.textContent = 'Preview';
       importBtn.disabled = false;
@@ -2711,7 +2722,7 @@ function paintMfrIndex() {
       el('p', { class: 'muted small', text:
         'Finds each product’s own page on its brand’s website and fills in blank details (name, description, image, specs). ' +
         'Only real product pages are kept: search results, categories and “featured” listings are skipped. ' +
-        'Each site gets one request at a time, at least 2 seconds apart (longer if its robots.txt asks), and the run stops for a site that asks us to back off. ' +
+        'Each site gets one request at a time, 5 to 10 seconds apart (longer if its robots.txt asks), and the run stops for a site that asks us to back off. ' +
         `Each press indexes up to ${MFR_BATCH_TOTAL} products (${MFR_BATCH_PER_SITE} per site) and then stops; press again for more.` })),
     mfrIndex.running
       ? el('button', { type: 'button', class: 'btn danger', disabled: mfrIndex.stop, onclick: () => { mfrIndex.stop = true; paintMfrIndex(); } },
@@ -3114,7 +3125,7 @@ function openMatchModal(mfrs) {
   if (!list.length) { notify('error', 'These brands have no manufacturer website yet.'); return; }
   const title = list.length === 1 ? `Match products: ${list[0].brand}` : `Match products: ${list.length} brands`;
   const host = el('div', {});
-  const modal = openRefModal(title, host, { wide: true });
+  const modal = openRefModal(title, host, { wide: true, onClose: () => { S.stop = true; } }); // closing the popup ends the run
   const S = { loading: true, brands: [], rows: [], running: false, stop: false, only: 'todo', done: 0, total: 0, found: 0, missed: 0, errors: [], note: '' };
 
   async function load() {
@@ -3185,14 +3196,15 @@ function openMatchModal(mfrs) {
     if (S.running) return;
     const rows = S.rows.filter(r => r.tick && chosenUrl(r).url);
     if (!rows.length) { notify('error', 'Tick at least one product with a page.'); return; }
+    S.running = true; S.stop = false; paint();
     try {
       const res = await save(rows);
       if (res.rejected.length) notify('warn', `${res.rejected.length} link${res.rejected.length === 1 ? '' : 's'} not saved.`, res.rejected.map(x => `Product ${x.product_id}: ${x.reason}`));
-    } catch (e) { notify('error', e.message); return; }
+    } catch (e) { S.running = false; paint(); notify('error', e.message); return; }
     // one lane per brand: its products one after another, MATCH_PULL_PER_SITE at most per press
     const lanes = list.map(m => ({ m, rows: rows.filter(r => r.m.id === m.id).slice(0, MATCH_PULL_PER_SITE), done: 0, found: 0, blocked: false }))
       .filter(l => l.rows.length);
-    Object.assign(S, { running: true, stop: false, done: 0, found: 0, missed: 0, errors: [], lanes, total: lanes.reduce((n, l) => n + l.rows.length, 0) });
+    Object.assign(S, { done: 0, found: 0, missed: 0, errors: [], lanes, total: lanes.reduce((n, l) => n + l.rows.length, 0) });
     paint();
     await Promise.all(lanes.map(async (lane, li) => {
       await laneStart(li);
@@ -3211,7 +3223,7 @@ function openMatchModal(mfrs) {
         } catch (e) {
           misses++;
           if (e.status === 401) S.stop = true;
-          if (e.status === 409) { lane.blocked = true; r.status = 'Site asked us to back off'; }
+          if (e.status === 409) { lane.blocked = true; r.status = e.message; }
           else { r.status = `Failed: ${e.message}`; S.missed++; S.errors.push(`${lane.m.brand} · ${r.p.sku || r.p.id}: ${e.message}`); }
         }
         lane.done++; S.done++;
@@ -3394,16 +3406,16 @@ function competitorFeedForm(c) {
   const passIn = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'password (optional)', 'aria-label': 'Feed password' });
   const msg = el('p', { class: 'muted small', role: 'status' });
   const btn = el('button', { type: 'button', class: 'btn' }, 'Save and pull now');
+  let savedId = null; // pressed again after a failed pull: the same feed is changed, not added twice
   btn.addEventListener('click', async () => {
     const url = urlIn.value.trim();
     if (!/^https?:\/\//i.test(url)) { msg.textContent = 'Enter an address starting with http:// or https://'; return; }
     btn.disabled = true;
     try {
-      const made = await api('/api/feeds', { method: 'POST', body: {
-        name: c.name, kind: 'wholesale', competitor_id: c.id, url,
-        username: userIn.value.trim() || undefined, password: passIn.value || undefined,
-      } });
-      const r = await api(`/api/feeds/${made.id}/pull`, { method: 'POST' });
+      const login = { username: userIn.value.trim() || undefined, password: passIn.value || undefined };
+      if (savedId) await api(`/api/feeds/${savedId}`, { method: 'PUT', body: { url, ...login } });
+      else savedId = (await api('/api/feeds', { method: 'POST', body: { name: c.name, kind: 'wholesale', competitor_id: c.id, url, ...login } })).id;
+      const r = await api(`/api/feeds/${savedId}/pull`, { method: 'POST' });
       msg.textContent = r.ok ? `Saved. ${r.status}` : `Saved, but the pull failed: ${r.status}. Open the feed to fix the column mapping.`;
       notify(r.ok ? 'ok' : 'warn', msg.textContent);
       feedsState.list = await api('/api/feeds');
@@ -3594,7 +3606,7 @@ function structureBlock(kind, id, name, recipeObj, onDone) {
     el('div', { class: 'actions' }, btn),
     el('details', {},
       el('summary', { class: 'small', text: 'Not working or not mapped? Re-map' }),
-      el('p', { class: 'muted small', text: 'Forgets what was learned automatically (anything you typed by hand is kept) and tries other ways: sitemap addresses (yours first, then robots.txt and common places), category pages, a DuckDuckGo site: search, and every price location (JSON-LD, meta tags, microdata, data attributes, CSS class). Shows what worked and why the rest failed. Paced, at most 14 requests, only when you press the button.' }),
+      el('p', { class: 'muted small', text: 'Forgets what was learned automatically (anything you typed by hand is kept) and tries other ways: sitemap addresses (yours first, then robots.txt and common places), category pages, a search engine site: search, and every price location (JSON-LD, meta tags, microdata, data attributes, CSS class). Shows what worked and why the rest failed. Paced, at most 14 requests, only when you press the button.' }),
       el('label', { class: 'field' }, el('span', { text: 'Sitemap address (optional)' }), sitemapIn),
       el('label', { class: 'field' }, el('span', { text: 'Price selector (optional)' }), priceIn),
       el('div', { class: 'actions' }, remapBtn)),
@@ -4013,7 +4025,7 @@ function discoverView(existingList) {
   async function search() {
     const q = qIn.value.trim();
     if (busy || !q) return; // never search on empty input or while a search is running
-    busy = true; syncBtn(); errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching DuckDuckGo…';
+    busy = true; syncBtn(); errEl.textContent = ''; resHost.replaceChildren(); msg.textContent = 'Searching…';
     try {
       const r = await api('/api/discover/search', { method: 'POST', body: { q } });
       const fresh = r.results.filter(x => !x.added);
@@ -4043,7 +4055,7 @@ function discoverView(existingList) {
 // between sites. The limits are per site (the server paces each site and caps its requests and pages); there is no
 // cap on how many sites one press handles. A Stop button ends it after the current site. Sites already done are
 // skipped unless "Do again" is ticked. It only runs while this tab is open and only because a button was pressed.
-const BULK_GAP_MS = 2000;
+const BULK_GAP_MS = 3000;
 
 function siteState(kind, x) {
   const r = kind === 'manufacturer'
@@ -4065,8 +4077,12 @@ function siteState(kind, x) {
   };
 }
 
+// one run per kind of site, shared by every drawing of the table: leaving the page and coming back shows Stop again
+const siteRun = { manufacturer: { busy: false, stopping: false, paint: null, out: null }, retail: { busy: false, stopping: false, paint: null, out: null } };
+
 // registry for one table: add(x, tr) once per row, then tools() returns the bar to show above the table
 function bulkSiteTools(kind, tbody) {
+  const run_ = siteRun[kind === 'manufacturer' ? 'manufacturer' : 'retail'];
   const rows = new Map();   // id -> { x, st, tr, check, statusTd }
   const label = kind === 'manufacturer' ? 'manufacturers' : 'websites';
   const nameOf = x => (kind === 'manufacturer' ? x.brand : x.name);
@@ -4080,7 +4096,7 @@ function bulkSiteTools(kind, tbody) {
     const r = { x, st, tr, check, statusTd };
     rows.set(x.id, r);
     paintRow(r);
-    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); handled.setup.clear(); paintCount(); });
+    check.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); handled.setup.clear(); run_.paint(); });
     return { checkTd: el('td', {}, check), statusTd };
   }
 
@@ -4088,6 +4104,10 @@ function bulkSiteTools(kind, tbody) {
   const failed = new Set();
   const countEl = el('span', { class: 'muted small', role: 'status' });
   const outEl = el('div', { class: 'small', role: 'status' });
+  // a run started before this table was drawn carries on here, with its progress text and Stop
+  if (run_.busy && run_.out) outEl.append(...run_.out.childNodes);
+  run_.out = outEl;
+  run_.paint = paintCount;
   const forceBox = el('input', { type: 'checkbox', 'aria-label': 'Do again for sites already done' });
   const setupBtn = el('button', { type: 'button', class: 'btn small primary', title: 'Recipe, then sitemap index, for every site in turn, paced to avoid blocks. Sites with no sitemap are listed for you to review.' }, 'Set up sites');
   const reviewBtn = el('button', { type: 'button', class: 'btn small ghost', title: 'Sites where no sitemap was found: pick or type where it is' }, 'Sitemaps to review');
@@ -4100,9 +4120,7 @@ function bulkSiteTools(kind, tbody) {
     : el('button', { type: 'button', class: 'btn small primary', title: 'Links your products to the pages stored from each site’s sitemap. No shop is contacted.' }, 'Match products to stored pages');
   if (kind !== 'manufacturer') matchBtn.addEventListener('click', runMatch);
   else matchBtn.addEventListener('click', () => { const t = targets(); if (t.length) openMatchModal(t.map(r => r.x)); });
-  let stopping = false;
   const headCheck = el('input', { type: 'checkbox', 'aria-label': `Select all shown ${label}` });
-  let busy = false;
 
   const shown = () => [...rows.values()].filter(r => !r.tr.hidden);
   // ticked rows win; with nothing ticked, whatever the filter currently shows
@@ -4127,7 +4145,7 @@ function bulkSiteTools(kind, tbody) {
     const left = a => t.filter(r => needs(a, r, f)).length;
     countEl.textContent = (ticked ? `${ticked} selected` : `${t.length} shown (nothing ticked, so the current filter applies)`) +
       ` · ${left('setup')} not set up yet · ${left('recipe')} need a recipe · ${left('index')} need a sitemap index · ${left('remap')} could use a re-map`;
-    const idle = !busy;
+    const idle = !run_.busy;
     const review = [...rows.values()].filter(r => r.st.needsSitemap && r.x.domain);
     reviewBtn.hidden = !review.length;
     reviewBtn.textContent = `Sitemaps to review (${review.length})`;
@@ -4142,22 +4160,22 @@ function bulkSiteTools(kind, tbody) {
 
   const ACT = { recipe: ['analyze', 'Recipe'], index: ['index', 'Sitemap index'], remap: ['remap', 'Re-map'] };
   async function run(act) {
-    if (busy) return;
+    if (run_.busy) return;
     const force = forceBox.checked;
     const batch = targets().filter(r => needs(act, r, force));
-    if (!batch.length) { paintCount(); return; }
-    busy = true; stopping = false; paintCount();
+    if (!batch.length) { run_.paint(); return; }
+    run_.busy = true; run_.stopping = false; run_.paint();
     const btn = { recipe: recipeBtn, index: indexBtn, remap: remapBtn }[act];
     const idle = btn.textContent;
     let ok = 0, paused = 0, done = 0, more = 0;
     const errs = [];
     try {
       for (let i = 0; i < batch.length; i++) {
-        if (stopping) break;
+        if (run_.stopping) break;
         const r = batch[i];
         const msg = `${ACT[act][1]}: ${nameOf(r.x)} (${i + 1} of ${batch.length})…`;
         btn.replaceChildren(spinner(), ` ${i + 1}/${batch.length}`);
-        outEl.replaceChildren(el('p', { class: 'muted', role: 'status', text: msg + ' One site at a time; press Stop to end after this one.' }));
+        run_.out.replaceChildren(el('p', { class: 'muted', role: 'status', text: msg + ' One site at a time; press Stop to end after this one.' }));
         try {
           const base = `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(r.x.id)}`;
           const res = await api(`${base}/${ACT[act][0]}`, { method: 'POST' });
@@ -4185,37 +4203,37 @@ function bulkSiteTools(kind, tbody) {
           done++;
         }
         paintRow(r);
-        paintCount();
-        if (i < batch.length - 1 && !stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS));
+        run_.paint();
+        if (i < batch.length - 1 && !run_.stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS));
       }
     } finally {
-      busy = false;
+      run_.busy = false;
       btn.textContent = idle;
-      paintCount();
+      run_.paint();
     }
     const left = targets().filter(r => needs(act, r, force)).length;
-    outEl.replaceChildren(
+    run_.out.replaceChildren(
       el('p', { class: errs.length || paused ? 'bad' : 'ok', text:
-        `${ACT[act][1]} ${stopping ? 'stopped' : 'finished'}: ${ok} of ${done} ${label} done` +
+        `${ACT[act][1]} ${run_.stopping ? 'stopped' : 'finished'}: ${ok} of ${done} ${label} done` +
         `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${errs.length ? `, ${errs.length} failed or still not working` : ''}. ` +
         (more ? `${more} site${more === 1 ? ' has' : 's have'} more sitemaps to read: press Index sitemap again to continue them. ` : '') +
         (left ? `${left} left, press the button again to continue.` : 'None left.') }),
       ...errs.map(m => el('p', { class: 'muted small', text: m })));
-    stopping = false;
+    run_.stopping = false;
   }
 
 
   // links products to stored pages for every ticked (or shown) site; works on saved data only, so paused sites are fine too
   async function runMatch() {
-    if (busy) return;
+    if (run_.busy) return;
     const batch = targets().filter(r => r.st.pages);
-    if (!batch.length) { outEl.replaceChildren(el('p', { class: 'muted', text: 'No stored pages yet: press Set up sites first.' })); return; }
-    busy = true; stopping = false; paintCount();
+    if (!batch.length) { run_.out.replaceChildren(el('p', { class: 'muted', text: 'No stored pages yet: press Set up sites first.' })); return; }
+    run_.busy = true; run_.stopping = false; run_.paint();
     const idle = matchBtn.textContent;
     let linked = 0, dropped = 0, done = 0;
     const lines = [];
     for (const r of batch) {
-      if (stopping) break;
+      if (run_.stopping) break;
       matchBtn.replaceChildren(spinner(), ` ${++done}/${batch.length}`);
       try {
         const m = await api(`/api/sites/${encodeURIComponent(r.x.id)}/match`, { method: 'POST' });
@@ -4223,37 +4241,37 @@ function bulkSiteTools(kind, tbody) {
         if (m.matched || m.dropped) lines.push(`${nameOf(r.x)}: ${m.matched} linked${m.dropped ? `, ${m.dropped} doubtful removed` : ''}`);
       } catch (e) { lines.push(`${nameOf(r.x)}: ${e.message}`); }
     }
-    busy = false;
+    run_.busy = false;
     matchBtn.textContent = idle;
-    paintCount();
-    outEl.replaceChildren(
-      el('p', { class: 'ok', text: `${stopping ? 'Stopped' : 'Done'}: ${linked.toLocaleString()} product pages linked on ${done} ${label}${dropped ? `, ${dropped} doubtful links removed` : ''}. No shop was contacted. Next: pull prices from the dashboard.` }),
+    run_.paint();
+    run_.out.replaceChildren(
+      el('p', { class: 'ok', text: `${run_.stopping ? 'Stopped' : 'Done'}: ${linked.toLocaleString()} product pages linked on ${done} ${label}${dropped ? `, ${dropped} doubtful links removed` : ''}. No shop was contacted. Next: pull prices from the dashboard.` }),
       ...lines.map(m => el('p', { class: 'muted small', text: m })));
-    stopping = false;
+    run_.stopping = false;
   }
 
   // one button: for each site in turn (random order, jittered pause between sites) work out the recipe, then read one
   // batch of its sitemap. A site with no sitemap is not guessed at: it goes on the review list with suggested
   // addresses. Stops by itself when 3 sites in a row push back. Nothing runs unless this button was pressed.
   async function runSetup() {
-    if (busy) return;
+    if (run_.busy) return;
     const force = forceBox.checked;
     const batch = targets().filter(r => needs('setup', r, force)).sort(() => Math.random() - 0.5);
-    if (!batch.length) { paintCount(); return; }
-    busy = true; stopping = false; paintCount();
+    if (!batch.length) { run_.paint(); return; }
+    run_.busy = true; run_.stopping = false; run_.paint();
     const idle = setupBtn.textContent;
     const base = r => `${kind === 'manufacturer' ? '/api/manufacturers' : '/api/sites'}/${encodeURIComponent(r.x.id)}`;
     let ok = 0, paused = 0, noMap = 0, more = 0, pushback = 0, aborted = false;
     const errs = [];
     try {
       for (let i = 0; i < batch.length; i++) {
-        if (stopping) break;
+        if (run_.stopping) break;
         const r = batch[i];
         setupBtn.replaceChildren(spinner(), ` ${i + 1}/${batch.length}`);
         let hitBlock = false;
         try {
           if (!r.st.hasRecipe || force) {
-            outEl.replaceChildren(el('p', { class: 'muted', role: 'status', text: `Recipe: ${nameOf(r.x)} (${i + 1} of ${batch.length})… Press Stop to end after this site.` }));
+            run_.out.replaceChildren(el('p', { class: 'muted', role: 'status', text: `Recipe: ${nameOf(r.x)} (${i + 1} of ${batch.length})… Press Stop to end after this site.` }));
             const a = await api(`${base(r)}/analyze`, { method: 'POST' });
             if (a.blocked) { r.st.paused = true; paused++; hitBlock = true; }
             else if (a.error) { errs.push(`${nameOf(r.x)}: ${a.error}`); }
@@ -4267,8 +4285,7 @@ function bulkSiteTools(kind, tbody) {
             paintRow(r);
           }
           if (!hitBlock && r.st.hasRecipe && !r.st.needsSitemap && !errs.some(m => m.startsWith(`${nameOf(r.x)}:`))) {
-            outEl.replaceChildren(el('p', { class: 'muted', role: 'status', text: `Sitemap: ${nameOf(r.x)} (${i + 1} of ${batch.length})… Press Stop to end after this site.` }));
-            await new Promise(res => setTimeout(res, 1500 + Math.random() * 1500));
+            run_.out.replaceChildren(el('p', { class: 'muted', role: 'status', text: `Sitemap: ${nameOf(r.x)} (${i + 1} of ${batch.length})… Press Stop to end after this site.` }));
             const res = await api(`${base(r)}/index`, { method: 'POST' });
             if (res.blocked) { r.st.paused = true; paused++; hitBlock = true; }
             else if (res.error) errs.push(`${nameOf(r.x)}: ${res.error}`);
@@ -4287,26 +4304,26 @@ function bulkSiteTools(kind, tbody) {
           handled.setup.add(r.x.id);
           hitBlock = /429|403|block|back off/i.test(e.message);
         }
-        paintRow(r); paintCount();
+        paintRow(r); run_.paint();
         pushback = hitBlock ? pushback + 1 : 0;
         if (pushback >= 3) { aborted = true; break; }
-        if (i < batch.length - 1 && !stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS + Math.random() * 3000));
+        if (i < batch.length - 1 && !run_.stopping) await new Promise(res => setTimeout(res, BULK_GAP_MS + Math.random() * 3000));
       }
     } finally {
-      busy = false;
+      run_.busy = false;
       setupBtn.textContent = idle;
-      paintCount();
+      run_.paint();
     }
     const left = targets().filter(r => needs('setup', r, force)).length;
-    outEl.replaceChildren(
+    run_.out.replaceChildren(
       el('p', { class: errs.length || paused || aborted ? 'bad' : 'ok', text:
-        `Set up ${aborted ? 'stopped (3 sites in a row pushed back, so it paused to stay safe)' : stopping ? 'stopped' : 'finished'}: ${ok} ${label} indexed` +
+        `Set up ${aborted ? 'stopped (3 sites in a row pushed back, so it paused to stay safe)' : run_.stopping ? 'stopped' : 'finished'}: ${ok} ${label} indexed` +
         `${paused ? `, ${paused} paused (site asked us to back off)` : ''}${noMap ? `, ${noMap} with no sitemap found (use Sitemaps to review)` : ''}${errs.length ? `, ${errs.length} failed` : ''}. ` +
         (more ? `${more} have more sitemaps to read: press Set up sites again. ` : '') +
         (left ? `${left} left, press the button again to continue.` : 'None left.') }),
       ...errs.map(m => el('p', { class: 'muted small', text: m })));
-    stopping = false;
-    if (noMap) openSitemapReview([...rows.values()].filter(r => r.st.needsSitemap && r.x.domain));
+    run_.stopping = false;
+    if (noMap && outEl.isConnected) openSitemapReview([...rows.values()].filter(r => r.st.needsSitemap && r.x.domain));
   }
 
   // popup: for each site with no sitemap, likely addresses to tick, a box to type one, Test (one paced request) and Save
@@ -4366,7 +4383,7 @@ function bulkSiteTools(kind, tbody) {
   recipeBtn.addEventListener('click', () => run('recipe'));
   indexBtn.addEventListener('click', () => run('index'));
   remapBtn.addEventListener('click', () => run('remap'));
-  stopBtn.addEventListener('click', () => { stopping = true; stopBtn.disabled = true; setTimeout(() => { stopBtn.disabled = false; }, 1500); });
+  stopBtn.addEventListener('click', () => { run_.stopping = true; stopBtn.disabled = true; setTimeout(() => { stopBtn.disabled = false; }, 1500); });
   forceBox.addEventListener('change', () => { handled.recipe.clear(); handled.index.clear(); handled.remap.clear(); handled.setup.clear(); paintCount(); });
   headCheck.addEventListener('change', () => {
     for (const r of shown()) r.check.checked = headCheck.checked;
@@ -5115,8 +5132,9 @@ function productDetails(id, product, data = {}) {
     relookBtn.disabled = true;
     relookBtn.replaceChildren(spinner(), ' Looking up…');
     try {
-      await api(`/api/products/${encodeURIComponent(id)}/enrich`, { method: 'POST' });
-      notify('ok', 'Details refreshed.');
+      const r = await api(`/api/products/${encodeURIComponent(id)}/enrich`, { method: 'POST' });
+      if (r?.enriched) notify('ok', 'Details refreshed.');
+      else notify('warn', 'No page with this product’s details was found. Nothing was changed.');
     } catch (e) {
       notify('error', e.message, e.details);
     }
@@ -5516,6 +5534,7 @@ async function setFeedEnabled(f, box, label) {
 
 async function pullFeed(f, opts = {}) {
   const key = String(f.id);
+  if (feedsState.pulling.has(key)) return { ok: true }; // already being pulled by its own button
   feedsState.pulling.add(key);
   feedsState.results.delete(key);
   paintFeedList();
@@ -5648,9 +5667,7 @@ async function submitFeed() {
     f.addBtn.setAttribute('aria-expanded', 'false');
     f.addBtn.textContent = 'New feed';
     await loadFeeds();
-    const feed = created && created.id !== undefined && created.id !== null
-      ? { ...created, mapping: created.mapping ?? null }
-      : feedsState.list.find(x => x.name === name);
+    const feed = feedsState.list.find(x => String(x.id) === String(created?.id)) || feedsState.list.find(x => x.name === name);
     if (feed) await openMapping(feed);
   } catch (e) {
     notify('error', e.message, e.details);
@@ -5967,6 +5984,7 @@ function searchApisSection(data) {
     return el('div', { class: 'card-block' },
       el('div', {}, el('strong', { text: a.label }), ' · ', status, ' · ', el('a', { href: a.signup, target: '_blank', rel: 'noopener noreferrer', text: 'get a key' })),
       el('div', { class: 'muted small', text: a.note }),
+      a.free && (a.saved || a.fromSecret) ? el('div', { class: 'small', text: `Used ${Number(a.used).toLocaleString()} of ${Number(a.free).toLocaleString()} free searches${a.total ? '' : ' this month'}. The app stops there, so a free plan is never exceeded.` }) : null,
       el('div', { class: 'inline-form' }, keyIn, cxIn),
       el('div', { class: 'actions' },
         btn(a.saved ? 'Save changes' : 'Save key', '', save(a.saved ? a.enabled : true)),
@@ -5977,12 +5995,12 @@ function searchApisSection(data) {
   });
   const names = data.order.map(id => id === 'duckduckgo' ? 'DuckDuckGo' : data.apis.find(a => a.id === id)?.label || id);
   return el('section', { class: 'ref-block' },
-    el('p', { class: 'muted small', text: 'Add search or AI search APIs to find product page links on manufacturer and retail websites. Used by Find page on a product, one search per press, never automatically. Keys stay on the server and are shown masked.' }),
+    el('p', { class: 'muted small', text: 'One free key here is enough: searches then go through a real search service instead of DuckDuckGo’s web page, which blocks quickly. Start with the first one in the list. Used by Find page, Find new websites and Re-map, only when you press a button. Keys stay on the server and are shown masked.' }),
     el('p', { class: 'small', text: `Order tried: ${names.join(' → ')}. The next one is used only if the first fails or is rate-limited.` }),
     ...rows);
 }
 
-const catPull = { running: false, after: {} };   // category id -> last product id handled
+const catPull = { running: false, stop: false, after: {} };   // category id -> last product id handled
 
 function categoriesSection(data) {
   const host = el('div', {});
@@ -6113,9 +6131,9 @@ function openCategoryModal(c, reload) {
 
   const pullBtn = el('button', { type: 'button', class: 'btn' }, 'Pull specs from manufacturer sites');
   pullBtn.addEventListener('click', async () => {
-    if (catPull.running) return;
-    catPull.running = true;
-    pullBtn.disabled = true;
+    if (catPull.running) { catPull.stop = true; pullBtn.disabled = true; return; }
+    catPull.running = true; catPull.stop = false;
+    pullBtn.textContent = 'Stop';
     try {
       const after = catPull.after[c.id] || 0;
       const q = await api(`/api/categories/${c.id}/pending?after=${after}`);
@@ -6125,6 +6143,7 @@ function openCategoryModal(c, reload) {
       } else {
         let ok = 0, miss = 0, stopped = null;
         for (let i = 0; i < q.products.length; i++) {
+          if (catPull.stop || !pullBtn.isConnected) { stopped = 'by you.'; break; } // Stop, or the popup was closed
           const p = q.products[i];
           say(`Reading manufacturer site ${i + 1} of ${q.products.length} (${p.sku || p.id})…`);
           try {
@@ -6142,6 +6161,7 @@ function openCategoryModal(c, reload) {
     } catch (e) { say(e.message); notify('error', e.message); }
     catPull.running = false;
     pullBtn.disabled = false;
+    pullBtn.textContent = 'Pull specs from manufacturer sites';
   });
 
   const delCat = el('button', { type: 'button', class: 'btn ghost small' }, 'Delete category');
