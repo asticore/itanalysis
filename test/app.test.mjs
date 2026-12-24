@@ -312,3 +312,17 @@ test('a site with a full page list whose search never helped is not searched by 
   assert.equal((await check(a, 1)).skipped, true);
   assert.equal(a.log.filter((x) => x.url.includes('/search')).length, 0);
 });
+
+test('two first requests after an upgrade do not trip over each other adding columns', async (t) => {
+  const a = await app(t, () => null);
+  const worker = async () => (await import(`../src/index.js?${Math.random()}`)).default;
+  // like the real database, every answer takes a moment, so the two requests overlap
+  const slow = (st) => ({ ...st, bind: (...x) => slow(st.bind(...x)), ...Object.fromEntries(['all', 'run', 'first'].map((k) => [k, async () => { await new Promise((r) => setTimeout(r)); return st[k](); }])) });
+  const env = { DB: { ...a.DB, prepare: (sql) => slow(a.DB.prepare(sql)) }, APP_PASSWORD: 'x', CONTACT: 'test' };
+  const login = await (await worker()).fetch(new Request('https://app.test/api/login', { method: 'POST', headers: { 'x-requested-with': 'fetch', 'content-type': 'application/json' }, body: '{"password":"x"}' }), env);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  a.DB.raw.exec("DELETE FROM app_settings; DROP TABLE site_throttle; CREATE TABLE site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0)");
+  const workers = [await worker(), await worker()];
+  const got = await Promise.all(workers.map((w) => w.fetch(new Request('https://app.test/api/brands', { headers: { cookie, 'x-requested-with': 'fetch' } }), env)));
+  assert.deepEqual(got.map((r) => r.status), [200, 200]);
+});

@@ -416,15 +416,17 @@ const MAX_SLOT_WAIT_MS = 65000; // above the largest gap (60s), so a slot is nev
 const SERVER_ERR_PAUSE_MS = 3600 * 1000;
 const SLOW_FIRST_MS = 3000, SLOW_MAX_MS = 15000, SLOW_DECAY_MS = 150;
 const FETCH_TIMEOUT_MS = 20000;
+// two first requests after a deploy can both find a column missing; the second one to add it has nothing left to do
+const alterTable = (env, sql) => env.DB.prepare(sql).run().catch((e) => { if (!/duplicate column/i.test(e.message)) throw e; });
 let throttleReady = false;
 async function ensureThrottle(env) {
   if (throttleReady) return;
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS site_throttle (host TEXT PRIMARY KEY, next_at INTEGER NOT NULL DEFAULT 0, gap_ms INTEGER NOT NULL DEFAULT 0, errs INTEGER NOT NULL DEFAULT 0)').run();
   const cols = (await env.DB.prepare('PRAGMA table_info(site_throttle)').all()).results.map((c) => c.name);
   for (const k of ['slow', 'strikes', 'paused_until', 'used']) {
-    if (!cols.includes(k)) await env.DB.prepare(`ALTER TABLE site_throttle ADD COLUMN ${k} INTEGER NOT NULL DEFAULT 0`).run();
+    if (!cols.includes(k)) await alterTable(env, `ALTER TABLE site_throttle ADD COLUMN ${k} INTEGER NOT NULL DEFAULT 0`);
   }
-  if (!cols.includes('on_day')) await env.DB.prepare('ALTER TABLE site_throttle ADD COLUMN on_day TEXT').run();
+  if (!cols.includes('on_day')) await alterTable(env, 'ALTER TABLE site_throttle ADD COLUMN on_day TEXT');
   throttleReady = true;
 }
 const throttleHost = (url) => { try { return new URL(url).hostname.toLowerCase().replace(/^www\./, ''); } catch { return null; } };
@@ -1507,7 +1509,7 @@ async function createProductPages(env) {
   // tables made before manual pages existed get the column added
   const cols = (await env.DB.prepare('PRAGMA table_info(product_pages)').all()).results;
   if (!cols.some((c) => c.name === 'manual')) {
-    await env.DB.prepare('ALTER TABLE product_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0').run();
+    await alterTable(env, 'ALTER TABLE product_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0');
   }
   await ensureExtraTables(env);
 }
@@ -3365,8 +3367,8 @@ let lifecycleReady = false;
 async function ensureLifecycle(env) {
   if (lifecycleReady) return;
   const pc = (await env.DB.prepare('PRAGMA table_info(products)').all()).results.map((c) => c.name);
-  if (!pc.includes('lifecycle')) await env.DB.prepare('ALTER TABLE products ADD COLUMN lifecycle TEXT').run();
-  if (!pc.includes('extras')) await env.DB.prepare('ALTER TABLE products ADD COLUMN extras TEXT').run();
+  if (!pc.includes('lifecycle')) await alterTable(env, 'ALTER TABLE products ADD COLUMN lifecycle TEXT');
+  if (!pc.includes('extras')) await alterTable(env, 'ALTER TABLE products ADD COLUMN extras TEXT');
   lifecycleReady = true;
 }
 const lifecycleOf = (v) => (LIFECYCLES.includes(v) ? v : null);
@@ -3683,7 +3685,7 @@ async function ensureExtraTablesOnce(env) {
   );
   const mcols = (await env.DB.prepare('PRAGMA table_info(manufacturer_pages)').all()).results;
   if (!mcols.some((c) => c.name === 'manual')) {
-    await env.DB.prepare('ALTER TABLE manufacturer_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0').run();
+    await alterTable(env, 'ALTER TABLE manufacturer_pages ADD COLUMN manual INTEGER NOT NULL DEFAULT 0');
   }
   await ensureFeedCols(env);
   await dropListingPages(env);
@@ -5562,7 +5564,7 @@ async function ensureCategoryTables(env) {
   ]);
   const cols = (await env.DB.prepare('PRAGMA table_info(products)').all()).results;
   if (!cols.some((c) => c.name === 'category_id')) {
-    await env.DB.prepare('ALTER TABLE products ADD COLUMN category_id INTEGER').run();
+    await alterTable(env, 'ALTER TABLE products ADD COLUMN category_id INTEGER');
   }
   if (await env.DB.prepare('SELECT 1 FROM app_settings WHERE key = ?').bind(CATEGORY_SEED_KEY).first()) return;
   // first use: create the starter categories and their attributes (kept, edited or deleted by the user afterwards)
@@ -6240,7 +6242,7 @@ async function ensureFeedCols(env) {
   if (!fc.includes('last_added')) add.push('ALTER TABLE feed_sources ADD COLUMN last_added INTEGER');
   const pc = (await env.DB.prepare('PRAGMA table_info(products)').all()).results.map((c) => c.name);
   if (!pc.includes('added_via')) add.push('ALTER TABLE products ADD COLUMN added_via TEXT');
-  for (const q of add) await env.DB.prepare(q).run();
+  for (const q of add) await alterTable(env, q);
   feedColsReady = true;
 }
 
